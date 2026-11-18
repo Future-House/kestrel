@@ -352,8 +352,8 @@ def test_heron_task_maps_summary_not_nested_state():
         answer=None,
         formatted_answer=None,
         task_summary="short heron summary",
-        task_id="08eafe6a-ed45-4625-869b-ceeac109935d",
-        project_id="e4d8ad8e-1e91-48b1-9745-036bd4c27705",
+        task_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        project_id="dddddddd-dddd-dddd-dddd-dddddddddddd",
         session_id=None,
         started_at="2026-10-21T18:49:46Z",
         agent_state=[{"step": i, "state": {"secret": "do-not-copy"}} for i in range(3)],
@@ -367,14 +367,14 @@ def test_heron_task_maps_summary_not_nested_state():
     assert mapped.metadata["agent_state_len"] == 3
     assert mapped.metadata["has_tool_history"] is False
     assert "session_id" not in mapped.metadata
-    assert mapped.metadata["project_id"].startswith("e4d8ad8e")
+    assert mapped.metadata["project_id"].startswith("dddddddd")
     assert "long nested" not in mapped.answer
     assert "do-not-copy" not in str(mapped.metadata)
 
 
 def test_conversation_page_maps_tool_calls_and_may_have_empty_answer():
     conv = SimpleNamespace(
-        session_id="44c1df08-b965-44e5-a2a5-8fc50d6e797e",
+        session_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         has_more=True,
         messages=[
             {

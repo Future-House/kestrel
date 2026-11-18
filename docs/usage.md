@@ -6,7 +6,7 @@ budget (`BuilderBudget` / `BudgetMeter` / `LMIMeter`), which meters the evaluati
 
 ## AUT cost cap for scientists [built]
 
-Paid **Kosmos** / **Edison** runs always have a provider-USD cap so a trait-scale AUT cannot
+Paid **Kosmos** / **Edison** runs always have a provider-USD cap so a long-running AUT cannot
 run open-ended. This is **not** the builder `eff.*` / `BuilderBudget` cap.
 
 Set it (first match wins for the number; wall is separate):
@@ -45,7 +45,7 @@ min runtime as over cap: unknown is not under-budget). Not an invoice.
   task can still overshoot. Confirmed `stopped` is recorded only if a caller passes
   `stop_confirmed=True` into `evaluate_budget`. The Kosmos AUT additionally POSTs
   `cancel_task` when its own USD/token/wall cap trips; that is **not** a hard preempt of
-  an in-flight LLM token stream (live stop effect unverified).
+  an in-flight LLM token stream. Trajectory-id cancel has been observed; session-id cancel 404s.
 - Core metrics in dimension `resource_use` (`aut.wall_time_s`, `aut.input_tokens`,
   `aut.output_tokens`, `aut.token_subtotal`, `aut.cost`, `aut.run_complete`) report
   `not_applicable` / `missing_label` when data is absent. They are not aggregated with
@@ -71,64 +71,41 @@ Ordinary Kestrel tests do not import `edison-client` and do not need Edison cred
 
 `kestrel.integrations.edison.EdisonAgentUnderTest` implements `AgentUnderTest`. `resolve_agent("edison", ...)` and `kestrel run-agent --agent edison` are wired. Live construction uses `EdisonClient()` (`EDISON_PLATFORM_API_KEY`, from the process env or a local `.env` loaded by the CLI). Live still requires `--allow-paid-api`. Tests pass a fake client and do not load `.env`.
 
-Each `run()` calls `create_task` **once**, polls `get_task`, maps `answer` / `formatted_answer` into `AgentResponse`, and attaches `UsageSnapshot` through `get_job_event_usage` + the existing mapper. Parent and `subagent_*` totals stay separate. The adapter does not call `cancel_task`. Timeouts raise `AgentIncomplete` (run `status=incomplete`); remaining local tasks are `not_run`. A terminal `fail`/`cancelled`/`truncated` is an agent error, not a silent retry.
+Each `run()` calls `create_task` **once**, polls `get_task`, maps `answer` / `formatted_answer` into `AgentResponse`, and attaches `UsageSnapshot` through `get_job_event_usage` + the existing mapper. Parent and `subagent_*` totals stay separate. USD cap or timeout POSTs `cancel_task` once on the trajectory id, then raises `AgentIncomplete` (run `status=incomplete`); remaining local tasks are `not_run`. A terminal `fail`/`cancelled`/`truncated` is an agent error, not a silent retry.
 
 `aut.*` core metrics stay visible. Opt-in `aut.quality_per_usd` (`QualityPerUsd`, example profile `src/kestrel/examples/profiles/quality_per_usd.profile.yaml`) is `quality / cost` when both exist; missing or $0 cost → `missing_label`, never $0. It is **not** a default score and is not an `AggregationPolicy` (USD is not in [0, 1]).
 
-One live LITERATURE ping was run (2026-11-17, ~101 s wall, ~$0.046 provider USD). Kosmos is
-still not a `JobNames` value; DTO submitters use chat/persona (`session_id`, no trajectory on
-`send_chat_message`). Collect AUT usage **after** `success`: mid-run usage was all zeros
-while the job was `in progress`. Historical Aries/Heron GET recovery is below.
+Kosmos is not a `JobNames` value; chat uses persona/project/`send_chat_message` and a
+`session_id` that is **not** a trajectory. Collect AUT usage **after** `success`: mid-run
+usage is often all zeros while the job is `in progress`. The 0.18.0 response models require
+`ge=0` token and USD fields, so a successful parse cannot represent those as missing; mapped
+zeros are **observed zeros**, not unknown.
 
-## Live Edison probe [done, 2026-11-17; one LITERATURE ping]
+Live named-job (Crow / LITERATURE) notes, without platform ids:
 
-Job `job-futurehouse-paperqa3`, query “Reply with the single word: pong”. Trajectory id
-equals task id. No `session_id` on the verbose task payload. `cancel_task` was **not**
-called.
+- `get_job_event_usage(trajectory_id, trajectory)` works; trajectory id equals task id.
+- Totals stay 0 until `success`, then jump. Do not treat mid-run zeros as a finished bill.
+- `cost_usd` is provider-observed, not an invoice. Cached/reasoning fields are absent.
+- `cancel_task` on that **trajectory** id has been observed to return `cancelled`.
 
-1. `get_job_event_usage(trajectory_id, trajectory)` succeeded throughout. Session usage was
-   not tried (no session id on this response).
-2. Totals stayed **0** on every in-progress sample (~15 s). At `success` they jumped to
-   input 89507, completion 2084, `cost_usd` 0.046314. Do not treat mid-run zeros as a
-   finished bill.
-3. `subagent_*` stayed 0. `executions[]` had one parent row; `by_model` summed to the parent
-   totals. Overlap with children remains unknown on jobs that actually spawn subagents.
-4. `cost_usd` is present and USD. Kind is provider-observed, **not** matched to an invoice.
-5. Cached and reasoning token fields are absent from the usage payload.
-6. SDK `cancel_task` exists; this probe did not call it. The job finished without cancel.
-7. Store at least `trajectory_id` (same as `task_id` here), `job_name`, `project_id` if
-   present, client wall clock. Session id was missing on this job.
-8. This path is named API jobs only. Kosmos/DTO was not available through this client.
+## Aries / heron usage shape [built]
 
-The 0.18.0 response models require `ge=0` token and USD fields, so a successful parse cannot
-represent those as missing; mapped zeros are **observed zeros**, not unknown. Mid-run zeros
-on this probe were not “unknown”; they lagged until completion.
-
-## Live DTO / Aries+Heron GET probe [done, 2026-11-17; read-only]
-
-No `create_task` / `send_chat_message`. Cerebellar discovery project
-`e4d8ad8e-1e91-48b1-9745-036bd4c27705`, large session `44c1df08-…`, three heron children
-including verifier `08eafe6a-…`. Numeric unions stay in the DTO telemetry note; this
-section is return *shape* for a Kestrel AUT.
+Read-only GETs against Aries chat sessions with heron children (no ids in this document):
 
 | Call | Result |
 |---|---|
-| `check_credentials` | ok |
-| `get_session(large)` | **1 row**; `type=project`, `type_id` = project UUID, `job_name=job-futurehouse-data-analysis-aries`. Trajectories did **not** share the session id on this list. |
-| `get_job_event_usage(session, SESSION)` | 200. Parent = that Aries session; `subagent_*` = 346 heron trajectories; `executions[]` length 347 (parent session + herons). Sibling session `258dc80a-…` **absent**. Field names: `input_token_count`, `completion_token_count`, `cost_usd`, `subagent_*`, `executions[].agent` / `by_model.{model,input,completion,cost_usd}`. No cached/reasoning, no `started_at`/`ended_at`. |
-| `get_job_event_usage(session, TRAJECTORY)` | **404** (`Trajectory with ID … not found`) |
-| `get_job_event_usage(heron child, TRAJECTORY)` | 200 for all three samples. Unprefixed totals = **that child**. `subagent_*` = **the other 345 herons**, not descendants. `executions[]` = **346 heron rows** (does not collapse; Aries sessions absent). Child parent+`subagent_*` equals the session `subagent_*` heron union. |
-| `get_task(child, history=True, verbose=True)` | 200 `TaskResponseVerbose`, `status=success`, `job_name=…-heron`, `project_id` present, **no `session_id`**. `task_summary` non-empty (length ~84–119). No `answer` / `formatted_answer` / `tool_history` / `ended_at`. `agent_state` is a **list of steps** (86 / 214 / 406). Nested `environment_frame.state.state.answer` exists; not mapped into `AgentResponse.answer`. |
-| `get_conversation(session, limit=5)` | 200, 5 messages, `has_more=true`. Roles `tool` (3) / `assistant` (2). Content was **string**, not blocks. Assistant rows had **empty** content + `tool_calls`; tool rows named `view_docs` / `run_cell` / `send_message` (lengths only). |
-| Project file list | **skipped**: `list_files` is per-trajectory and returns provenance plus `data_storage` objects; `search_data_storage` can return content. |
+| `get_session` | Project-scoped row; `job_name=job-futurehouse-data-analysis-aries`. Session id is not a trajectory id. |
+| `get_job_event_usage(session, SESSION)` | Parent = that Aries session; `subagent_*` = other trajectories in the usage tree; `executions[]` lists those rows. Sibling sessions can share the same heron set. |
+| `get_job_event_usage(session, TRAJECTORY)` | **404** |
+| `get_job_event_usage(heron child, TRAJECTORY)` | Unprefixed totals = **that child**. `subagent_*` = the rest of the tree, **not** descendants. |
+| `get_task(child, history=False, verbose=True)` | `job_name=…-heron`, `project_id` present, **no `session_id`**. `task_summary` may be set; `answer` / `formatted_answer` often empty. `agent_state` is a step list. |
+| `get_conversation` | String content. Assistant rows may have empty content plus `tool_calls`. |
 
-**Overlap:** unprefixed vs `subagent_*` did not share tokens on these calls (API: “requested” vs “every other trajectory”). That is **not** `child_overlap=disjoint` for an AUT total: sibling sessions share the heron set, and a child query’s `subagent_*` is the rest of the tree. Unique cost is union-by-`execution_id`. Mapper still does not add parent+subagent.
+Unique cost is union-by-`execution_id`. The mapper does **not** add parent+`subagent_*`.
+`AgentResponse.answer` ← `formatted_answer` / `answer` / `task_summary`. Optional `trace` is a
+thin index (ids, lengths, paths), not full `agent_state`.
 
-**`AgentResponse` today:** `answer` ← `formatted_answer` / `answer` / `task_summary` (heron: summary only). `tool_calls` ← conversation page if fetched. `code` / `citations` not present on these payloads. `metadata` holds ids, `agent_state_len`, `trace_fetched`. Optional `trace` is a **thin index** (ids, lengths, relative paths) on the Kosmos AUT — not full `agent_state`. Project files remain the scientific deliverable, not the five-message chat tail.
-
-Helpers: `response_from_edison_task`, `response_from_edison_conversation` (offline fakes). Live `EdisonAgentUnderTest.run` is still `create_task` + poll (Crow/LITERATURE). Kosmos chat is a separate AUT.
-
-## Kosmos / Aries chat AUT [built, offline fakes; live ping this session]
+## Kosmos / Aries chat AUT [built, offline fakes]
 
 `kestrel.integrations.kosmos.KosmosAgentUnderTest` (`kind: kosmos` / `--agent kosmos`) is the
 **chat/persona** path: POST `/v0.1/personas` if needed, `create_project`, one
@@ -144,8 +121,10 @@ On cap or timeout the AUT POSTs SDK **`cancel_task`** (`POST /v0.1/trajectories/
 once for known in-flight child trajectories; if only a session id exists it still tries
 (session-as-trajectory **404 is expected** and recorded). Local remaining Kestrel tasks are
 `not_run`. That is the hardest stop this API exposes: polling **cannot** abort an in-flight
-token stream; do not claim Edison cancel works until a live POST is observed to stop work.
-Wired + faked; **live cancel unverified** (no second paid prompt this session).
+token stream. **Trajectory-id** cancel has been observed (`status_after=cancelled` on a
+heron in the same project). **Session-id** cancel 404s (SDK lite `get_task` first; POST not
+reached). `send_message` (`channel=app`) does not create a trajectory. Harvest skips
+`executions[]` rows whose `project_id` is not this chat’s project.
 
 `run_artifact` always records wall clock, maps usage via `EdisonUsageCollector` semantics
 (unsummed parent vs `subagent_*`; `subagent_*` is the tree remainder, not descendants), and
@@ -162,7 +141,7 @@ gitignored `data/kosmos_logs/<run_id>/` (override with `KESTREL_KOSMOS_LOG_DIR`)
 | `project_tasks.json` | paginated `get_tasks(project_id=...)` (this project only, not org-wide) |
 | `discoveries.json` | `list_discoveries_for_project` if implemented |
 | `trajectories/<id>.json` | `get_task(id, history=False, verbose=True)` for `executions[]` ∪ project task ids; session-as-trajectory 404 recorded |
-| `trajectories/<id>.history.json` | optional sampled `history=True` (max N + p90 USD child); **not** 346 by default |
+| `trajectories/<id>.history.json` | optional sampled `history=True` (off by default; never every child on a large tree) |
 | `files/<id>.json` | provenance `list_files` / raw GET (`include_entry_data=false` if it works) |
 | `files/project_search.json` | `search_data_storage` `project_id` EQUALS (`equals`), **index only** (content keys stripped) |
 | `files/project_entries/<id>.json` | `get_data_storage_entry` bodies (gitignored, separate from the index) |
@@ -177,47 +156,6 @@ Watchdog ≠ builder `eff.*`. `BudgetThresholds.max_usd` also looks at `child_co
 (still does not add parent+subagent). Hard stop = `cancel_task` + local skip; not a hard cap
 on Edison if cancel is ignored.
 
-### Live Kosmos ping [done, 2026-11-17; one chat session]
-
-Persona/project/chat once (`job-futurehouse-data-analysis-aries`). Prompt theme: evaluate
-`17*19` in a notebook cell; optional one-line helper confirm; no papers. Cap **$5**, timeout
-720 s, concurrency 1. `cancel_task` **not** called on that ping. Dump:
-`data/kosmos_logs/live-watchdog-1/` (gitignored).
-
-Manifest (ids/counts only): session `59c285c2-…`, project `84ad2e29-…`, persona `a18f9cc3-…`.
-`n_messages=11`, `n_executions=1` (the session row; agent name Aries), `n_child_execution_ids=0`,
-`n_trajectories_fetched=0`, `n_files=0`. Tool-name counts: `run_cell` 2, `send_message` 2.
-Provider USD **0.014601** on the session row; `subagent_*` **0**. Session id as TRAJECTORY
-`get_task` → **404** (recorded, not faked). Two mid-run usage GETs on that ping were all
-zeros (since removed from the harvest). A later GET-only reharvest (~80 s) did not add child
-rows. Conversation shows `send_message`, but SESSION
-`executions[]` never listed a peer trajectory on this job — **no child harvest**. First live
-`run_artifact` then failed locally: `EdisonUsageCollector` passed a string `execution_type`
-into SDK `.value` (fixed; no second POST).
-
-Do not treat this as “all Kosmos runs” or an invoice. Trait run still not done.
-
-### Live Kosmos cancel + complete-log ping [done, 2026-11-17; one chat session]
-
-Reuse watchdog persona `a18f9cc3-…`, **new** project, one `send_chat_message`
-(`job-futurehouse-data-analysis-aries`). Prompt theme: notebook cells for `17*19`, `18*19`,
-`19*19`; optional one-line helper confirm; no papers. Cap **$5**, AUT timeout **35 s**
-(to force `cancel_task` while in flight), concurrency 1. Dump:
-`data/kosmos_logs/live-watchdog-cancel-1/` (gitignored).
-
-Manifest (ids/counts only): session `d92bd3e4-…`, project `c0c35e7a-…`. `n_messages=15`,
-`n_executions=1`, children/files/search hits **0**, `project_task_ids=[]` (`get_tasks` 200,
-empty list — this Aries chat did not show up as a trajectory). Tool-name counts:
-`run_cell` 6, `send_message` 2. Provider USD **0.017555**; `subagent_*` **0**. Harvest GETs
-`session` / `project` / `usage_session` / `conversation` / `sandbox_claim` / `get_tasks` /
-`discoveries` / `project_search` **200**. Session-as-trajectory `get_task` **404**.
-
-`cancel_task` **was called once** on the session id at timeout. SDK first `get_task(lite)`
-**404** (`/v0.2/trajectories/{session}?lite=true`); the cancel POST was **not reached**.
-`cancel.observed_stop=false`. No child trajectory id was known (`executions[]` length 1;
-`get_tasks` empty). Runner then marked the artifact run incomplete on wall (`wall_s` ~47 >
-35, including harvest). **Do not claim Edison cancel stops Kosmos work** from this ping.
-
 ## Planned or unsupported watchdog behavior
 
 | Behavior | Status |
@@ -225,22 +163,20 @@ empty list — this Aries chat did not show up as a trajectory). Tool-name count
 | Read-only collect + client wall clock | [built] |
 | Soft threshold → `alert` / `stop_requested`; skip remaining local tasks | [built, local runner only] |
 | Hard cap that preempts an in-flight LLM call | **unsupported** (honest overshoot; cancel cannot abort a token stream) |
-| Edison/Kosmos job cancellation | **[built, fakes + one live timeout]**: session-id `cancel_task` → SDK lite GET **404**, cancel POST not reached; no child id on this Aries chat. **Child-trajectory cancel POST unverified** |
+| Edison/Kosmos job cancellation | **[built]**: trajectory-id `cancel_task` observed; Aries session-id cancel **404** |
 | Wait until SESSION usage posts, then harvest | **[built]** (mid-run zeros not written) |
 | `get_tasks(project_id)` ∪ `executions[]`; last-state `get_task` | **[built]** (this project only) |
 | Project `search_data_storage` + entry bodies | **[built]** (index vs gitignored bodies) |
-| Sampled `history=True` (max N / p90 USD) | **[built]** (off by default; never 346) |
+| Sampled `history=True` (max N / p90 USD) | **[built]** (off by default; not every child) |
 | Confirmed provider-side stop | only if the caller confirms; Kestrel never infers it |
 | Automatic resubmit after an ambiguous API outcome | **unsupported** (would risk duplicate charges) |
-| Real-time subagent accounting | **lagging on LITERATURE ping**: zeros until `success`; no subagents |
-| Kosmos chat submit + raw complete log on disk | **[built]** (`data/kosmos_logs/`; fakes + one live ping) |
+| Real-time subagent accounting | **lagging**: zeros until `success` on named jobs that have not spawned children |
+| Kosmos chat submit + raw complete log on disk | **[built]** (`data/kosmos_logs/`; gitignored) |
 | `AgentResponse.trace` full `agent_state` / stuffing trajectories into `answer` | **[planned]** / **unsupported** (thin index **[built]** on Kosmos) |
 | Invoice equality / org-wide Kosmos listing | **unsupported** |
 | Other AUTs implementing `complete_log` | **[planned]** (generic hook exists) |
-| Trace diagnostics (repeated searches, retry loops, duplicate ownership, growing context) | **[planned]** as `AgentResponse.trace`. Heron `get_task(history=True, verbose=True)` **does** return `agent_state` step lists on this account; Kestrel stores **length + ids only** on `AgentResponse` and the **full JSON** under `data/kosmos_logs/`. Do not reconstruct traces from DTO ZIP artifacts. |
-| DTO claim matching / scientific quality vs Alex-reviewed archives | **not implemented** (needs reference contracts and adjudication; see DTO experiment notes) |
+| Trace diagnostics (repeated searches, retry loops, duplicate ownership, growing context) | **[planned]** as `AgentResponse.trace`. Full `agent_state` stays in gitignored harvest files; the AUT stores length + ids only. |
 | Resource use per independently validated claim | **[planned]** once a quality denominator exists; do not optimize that ratio alone |
-| Real trait/ontology Kosmos run | **forbidden** until collection is shown reliable |
 
 ## Schema versioning
 

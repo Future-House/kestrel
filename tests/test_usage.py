@@ -289,8 +289,8 @@ def test_edison_mapper_keeps_subagents_separate(monkeypatch):
 
 
 def test_edison_child_usage_tree_is_not_summed_or_marked_disjoint():
-    requested = "08eafe6a-ed45-4625-869b-ceeac109935d"
-    peer = "0059783c-a1b9-443c-a910-c82737aa2e7d"
+    requested = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    peer = "cccccccc-cccc-cccc-cccc-cccccccccccc"
     resp = SimpleNamespace(
         execution_id=requested,
         execution_type="trajectory",
