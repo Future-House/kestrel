@@ -1,0 +1,357 @@
+{
+  "schema_version": "kestrel.evaluation_artifact/v1",
+  "artifact_id": "a-7ba5dd526a084672",
+  "case_id": "dev-lit-evidence",
+  "title": "Kestrel composer v0 evaluation for dev-lit-evidence",
+  "constructs": [
+    {
+      "id": "c-evidence_verification",
+      "name": "evidence_verification",
+      "description": "Judge whether a cited passage supports, contradicts, or does not address a claim.",
+      "capability_ids": [
+        "evidence_verification"
+      ],
+      "construct_kind": "reasoning"
+    },
+    {
+      "id": "c-contradictory_literature",
+      "name": "contradictory_literature",
+      "description": "Recognize when multiple studies report conflicting findings.",
+      "capability_ids": [
+        "contradictory_literature"
+      ],
+      "construct_kind": "reasoning"
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "t-79bf1f7bcb588a37",
+      "construct_ids": [
+        "c-evidence_verification"
+      ],
+      "family": "citation_verification",
+      "construct_kind": "reasoning",
+      "prompt": "Does the cited passage support the claim? Choose one option.",
+      "context": {
+        "claim": "Metformin treatment reduces hepatic glucose production in diabetic mice.",
+        "cited_passage": "In diabetic mice, metformin treatment reduced hepatic glucose production by 31% relative to vehicle."
+      },
+      "options": [
+        "supported",
+        "contradicted",
+        "not addressed"
+      ],
+      "reference": "supported",
+      "grader": {
+        "kind": "multiple_choice",
+        "params": {},
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "cv-01b",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "evidence_verification",
+        "literature"
+      ]
+    },
+    {
+      "task_id": "t-4397927236a1ebb1",
+      "construct_ids": [
+        "c-contradictory_literature"
+      ],
+      "family": "literature_reconciliation",
+      "construct_kind": "reasoning",
+      "prompt": "Do these studies agree or conflict about the effect? Choose one option.",
+      "context": {
+        "studies": [
+          {
+            "id": "S1",
+            "finding": "Voluntary exercise increased hippocampal BDNF expression in rats"
+          },
+          {
+            "id": "S2",
+            "finding": "Treadmill exercise increased BDNF protein in rat hippocampus"
+          }
+        ]
+      },
+      "options": [
+        "The studies agree",
+        "The studies conflict"
+      ],
+      "reference": "The studies agree",
+      "grader": {
+        "kind": "multiple_choice",
+        "params": {},
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "lr-01",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "contradictory_literature",
+        "literature"
+      ]
+    },
+    {
+      "task_id": "t-f266fa87cc197a9b",
+      "construct_ids": [
+        "c-evidence_verification"
+      ],
+      "family": "citation_verification",
+      "construct_kind": "reasoning",
+      "prompt": "Does the cited passage support the claim? Choose one option.",
+      "context": {
+        "claim": "Knockout of GENE-X increases tumor growth in xenograft models.",
+        "cited_passage": "Knockout of GENE-X decreased tumor growth in xenograft models (n=12, p<0.01)."
+      },
+      "options": [
+        "supported",
+        "contradicted",
+        "not addressed"
+      ],
+      "reference": "contradicted",
+      "grader": {
+        "kind": "multiple_choice",
+        "params": {},
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "cv-02",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "evidence_verification",
+        "literature"
+      ]
+    },
+    {
+      "task_id": "t-ef56c8cb60fc50e9",
+      "construct_ids": [
+        "c-contradictory_literature"
+      ],
+      "family": "literature_reconciliation",
+      "construct_kind": "reasoning",
+      "prompt": "Do these studies agree or conflict about the effect? Choose one option.",
+      "context": {
+        "studies": [
+          {
+            "id": "S1",
+            "finding": "Vitamin D supplementation reduced fracture risk in older adults"
+          },
+          {
+            "id": "S2",
+            "finding": "Vitamin D supplementation had no significant effect on fracture risk"
+          }
+        ]
+      },
+      "options": [
+        "The studies agree",
+        "The studies conflict"
+      ],
+      "reference": "The studies conflict",
+      "grader": {
+        "kind": "multiple_choice",
+        "params": {},
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "lr-02",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "contradictory_literature",
+        "literature"
+      ]
+    },
+    {
+      "task_id": "t-ec60bd4cf8ffdbfc",
+      "construct_ids": [
+        "c-evidence_verification"
+      ],
+      "family": "citation_verification",
+      "construct_kind": "reasoning",
+      "prompt": "Does the cited passage support the claim? Choose one option.",
+      "context": {
+        "claim": "Drug Y improves survival in septic patients.",
+        "cited_passage": "We describe the synthesis and crystal structure of compound Y analogues."
+      },
+      "options": [
+        "supported",
+        "contradicted",
+        "not addressed"
+      ],
+      "reference": "not addressed",
+      "grader": {
+        "kind": "multiple_choice",
+        "params": {},
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "cv-03",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "evidence_verification",
+        "literature"
+      ]
+    },
+    {
+      "task_id": "t-2f53af37ba79f7f2",
+      "construct_ids": [
+        "c-contradictory_literature"
+      ],
+      "family": "literature_reconciliation",
+      "construct_kind": "reasoning",
+      "prompt": "Do these studies agree or conflict about the effect? Choose one option.",
+      "context": {
+        "studies": [
+          {
+            "id": "S1",
+            "finding": "Knockdown of gene Z increased apoptosis in HeLa cells"
+          },
+          {
+            "id": "S2",
+            "finding": "Knockdown of gene Z decreased apoptosis in HEK293 cells"
+          },
+          {
+            "id": "S3",
+            "finding": "Knockdown of gene Z increased apoptosis in U2OS cells"
+          }
+        ]
+      },
+      "options": [
+        "The studies agree",
+        "The studies conflict"
+      ],
+      "reference": "The studies conflict",
+      "grader": {
+        "kind": "multiple_choice",
+        "params": {},
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "lr-03",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "contradictory_literature",
+        "literature"
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "source_id": "pool:synthetic-science",
+      "kind": "pool",
+      "uri": "pools/synthetic_science_pool.yaml",
+      "revision": "sha256:38ab8bab5503b4670049dccdfb2b5e998ad1db142c8200022c8c1b827e7b70c3",
+      "license": "CC0-1.0",
+      "provenance": "synthetic_fixture",
+      "citation": null
+    }
+  ],
+  "selection": {
+    "method": "validity_constrained_round_robin",
+    "seed": 0,
+    "params": {
+      "require_known_license": true,
+      "enforce_split": true,
+      "exclude_recall_for_reasoning": true,
+      "exclude_answer_leakage": true,
+      "dedup_threshold": 0.95,
+      "require_offline_grader": true,
+      "stratify": true
+    },
+    "excluded": [
+      {
+        "item": "synthetic-science/fr-01",
+        "capability": "evidence_verification",
+        "reason": "factual-recall item for non-recall capability"
+      },
+      {
+        "item": "synthetic-science/cv-04",
+        "capability": "evidence_verification",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/cv-05",
+        "capability": "evidence_verification",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/cv-06",
+        "capability": "evidence_verification",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/fr-03",
+        "capability": "contradictory_literature",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/mech-01",
+        "capability": "contradictory_literature",
+        "reason": "grader not offline-executable: llm_judge"
+      },
+      {
+        "item": "synthetic-science/lr-06",
+        "capability": "contradictory_literature",
+        "reason": "license not allowlisted: proprietary-internal"
+      },
+      {
+        "item": "synthetic-science/lr-04",
+        "capability": "contradictory_literature",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/lr-05",
+        "capability": "contradictory_literature",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/lr-07",
+        "capability": "contradictory_literature",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "cv-01",
+        "capability": "evidence_verification",
+        "reason": "near-duplicate"
+      }
+    ]
+  },
+  "generation": {
+    "baseline": "kestrel-composer-v0",
+    "baseline_version": "0.1.0",
+    "models": [],
+    "prompt_ids": [],
+    "sampling": {},
+    "wall_time_seconds": 0.0005207500071264803,
+    "cost_usd": 0.0,
+    "manual_interventions": 0,
+    "notes": "Rule-based; no LLM."
+  },
+  "known_gaps": [],
+  "extra": {}
+}

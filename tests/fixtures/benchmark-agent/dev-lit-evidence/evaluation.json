@@ -1,0 +1,8 @@
+[
+  {"subtask_id": "st_01", "dataset_id": "9155fd9c", "idx": 3, "id": "nli-0003",
+   "sample": {"input": {"question": "Does the premise entail the hypothesis?", "premise": "Drug A lowered blood pressure.", "options": ["entailment", "contradiction", "neutral"]},
+              "output": {"answer": "neutral"}}},
+  {"subtask_id": "st_02", "dataset_id": "2681e85c", "idx": 7, "id": "causal-0007",
+   "sample": {"input": {"question": "Which event caused the other?", "context": "Rain fell; the street got wet."},
+              "output": {"answer": "Rain fell"}}}
+]

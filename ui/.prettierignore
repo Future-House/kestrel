@@ -1,0 +1,10 @@
+dist
+coverage
+node_modules
+package-lock.json
+# Vendored upstream code stays byte-identical to Feathers (modulo import rewrite).
+src/vendor/feathers
+# Generated from the backend (`npm run schema:sync`).
+src/data/schemas/*.json
+src/test/fixtures/*
+public/licenses

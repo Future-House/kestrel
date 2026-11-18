@@ -1,0 +1,23 @@
+{
+ "card_data": {
+  "license": "cc-by-nc-4.0",
+  "task_categories": [
+   "question-answering"
+  ]
+ },
+ "files": [
+  {
+   "path": "README.md",
+   "size": null
+  },
+  {
+   "path": "data/train.jsonl",
+   "size": 2368
+  }
+ ],
+ "gated": false,
+ "license": "cc-by-nc-4.0",
+ "private": false,
+ "repo_id": "kestrel-fixtures/tiny-nc-qa",
+ "sha": "7aef3b3bbb983540ca990341508c29b97c21a95e"
+}

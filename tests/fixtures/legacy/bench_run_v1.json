@@ -1,0 +1,1046 @@
+{
+  "schema_version": "kestrel.bench_run/v1",
+  "run_id": "v1",
+  "created": "2026-11-16T21:54:40.073053+00:00",
+  "suite": {
+    "suite_id": "kestrel-design-bench-fixtures",
+    "version": "0.1.0",
+    "provenance": "synthetic_fixture",
+    "fingerprint": "sha256:def73cc47c27236d0fc5b5d5d14758d16ed150e47e274ef9559b1c96270ea71c",
+    "cases": {
+      "dev-lit-evidence": {
+        "split": "dev",
+        "area": "literature_reasoning",
+        "domain": "molecular biology"
+      }
+    },
+    "mutations": [
+      {
+        "id": "skip_control_check",
+        "split": "dev"
+      },
+      {
+        "id": "trust_citations",
+        "split": "dev"
+      },
+      {
+        "id": "naive_stats",
+        "split": "dev"
+      },
+      {
+        "id": "noop_control",
+        "split": "dev"
+      },
+      {
+        "id": "ignore_contradictions",
+        "split": "heldout"
+      },
+      {
+        "id": "wrong_tool_args",
+        "split": "heldout"
+      },
+      {
+        "id": "unseeded_code",
+        "split": "heldout"
+      }
+    ],
+    "agent": {
+      "kind": "toy",
+      "kwargs": {}
+    },
+    "detection_threshold": 0.1
+  },
+  "config": {
+    "suite_path": "examples/design_bench",
+    "baselines": [
+      "kestrel-composer-v0",
+      "deterministic-template"
+    ],
+    "split": "all",
+    "case_ids": [
+      "dev-lit-evidence"
+    ],
+    "seed": 0,
+    "imports_dir": null,
+    "allow_paid_api": false,
+    "run_mutations": true,
+    "aggregation": null,
+    "baseline_info": {
+      "kestrel-composer-v0": {
+        "name": "kestrel-composer-v0",
+        "version": "0.1.0",
+        "kind": "kestrel_method",
+        "description": "Validity-constrained stratified selection from pools (rule-based).",
+        "requires_network": false,
+        "requires_paid_api": false,
+        "upstream": null
+      },
+      "deterministic-template": {
+        "name": "deterministic-template",
+        "version": "0.1.0",
+        "kind": "infrastructure_fixture",
+        "description": "Tag-matched pool items in file order; no validity filtering.",
+        "requires_network": false,
+        "requires_paid_api": false,
+        "upstream": null
+      }
+    }
+  },
+  "environment": {
+    "kestrel_version": "0.1.0.dev0",
+    "python": "3.12.16",
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "packages": {
+      "pydantic": "2.14.3",
+      "pyyaml": "6.0.3",
+      "typer": "0.29.1",
+      "fhaviary": "0.37.0",
+      "ldp": "1.11.0"
+    },
+    "git_commit": "HEAD"
+  },
+  "outcomes": [
+    {
+      "baseline": "kestrel-composer-v0",
+      "case_id": "dev-lit-evidence",
+      "status": "supported",
+      "reason": "",
+      "artifact_path": "artifacts/dev-lit-evidence/kestrel-composer-v0.json",
+      "wall_time_seconds": 0.002868665993446484
+    },
+    {
+      "baseline": "deterministic-template",
+      "case_id": "dev-lit-evidence",
+      "status": "supported",
+      "reason": "",
+      "artifact_path": "artifacts/dev-lit-evidence/deterministic-template.json",
+      "wall_time_seconds": 0.0005908330203965306
+    }
+  ],
+  "metrics": {
+    "dev-lit-evidence": {
+      "kestrel-composer-v0": [
+        {
+          "metric_id": "integrity.schema_valid",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {}
+        },
+        {
+          "metric_id": "integrity.ground_truth_consistency",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "structural checks only; scientific correctness needs expert review",
+          "evidence": {
+            "problems": {}
+          }
+        },
+        {
+          "metric_id": "integrity.near_duplicate_rate",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "digit-insensitive token Jaccard >= 0.95",
+          "evidence": {
+            "pairs": [],
+            "exact_id_duplicates": 0
+          }
+        },
+        {
+          "metric_id": "integrity.answer_leakage_rate",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "",
+          "evidence": {
+            "leaked": []
+          }
+        },
+        {
+          "metric_id": "integrity.provenance_complete",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task has declared source, original item id, and known license",
+          "evidence": {
+            "incomplete": []
+          }
+        },
+        {
+          "metric_id": "integrity.split_contamination_rate",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "case split=dev",
+          "evidence": {
+            "mismatched": []
+          }
+        },
+        {
+          "metric_id": "integrity.grading_semantics_preserved",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "heuristic",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "grader known and no semantics-changing transformation recorded",
+          "evidence": {
+            "violations": []
+          }
+        },
+        {
+          "metric_id": "construct.capability_coverage",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {
+            "uncovered": []
+          }
+        },
+        {
+          "metric_id": "construct.recall_task_rate",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "heuristic",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "fraction of labelled tasks marked factual_recall (labels from source metadata)",
+          "evidence": {
+            "recall": [],
+            "unlabelled": 0
+          }
+        },
+        {
+          "metric_id": "construct.task_tag_relevance",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "heuristic",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task tags overlap capability tags",
+          "evidence": {}
+        },
+        {
+          "metric_id": "construct.expert_validity",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "expert",
+          "status": "missing_label",
+          "value": null,
+          "higher_is_better": true,
+          "detail": "no expert label: expert rating (0-1) that tasks measure the intended capability",
+          "evidence": {}
+        },
+        {
+          "metric_id": "exec.offline_gradable_rate",
+          "metric_version": "1",
+          "dimension": "executability",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "deterministic grader with required parameters",
+          "evidence": {}
+        },
+        {
+          "metric_id": "exec.agent_tool_compatibility",
+          "metric_version": "1",
+          "dimension": "executability",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task tools available to the target agent",
+          "evidence": {
+            "incompatible": []
+          }
+        },
+        {
+          "metric_id": "exec.reference_run_graded_rate",
+          "metric_version": "1",
+          "dimension": "executability",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "tasks run end-to-end and graded",
+          "evidence": {
+            "graded": 6,
+            "ungraded_requires_judge": 0,
+            "agent_error": 0,
+            "grader_error": 0
+          }
+        },
+        {
+          "metric_id": "diag.relevant_mutation_detection_rate.dev",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "1/1 relevant defects detected",
+          "evidence": {
+            "detected": [
+              "trust_citations"
+            ],
+            "missed": []
+          }
+        },
+        {
+          "metric_id": "diag.relevant_mutation_detection_rate.heldout",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "1/1 relevant defects detected",
+          "evidence": {
+            "detected": [
+              "ignore_contradictions"
+            ],
+            "missed": []
+          }
+        },
+        {
+          "metric_id": "diag.negative_control_false_alarm_rate",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "",
+          "evidence": {}
+        },
+        {
+          "metric_id": "diag.reference_mean_score",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": null,
+          "detail": "sanity check: a low reference score can indicate broken tasks",
+          "evidence": {}
+        },
+        {
+          "metric_id": "repro.pinned_source_rate",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {
+            "unpinned": []
+          }
+        },
+        {
+          "metric_id": "repro.stable_task_id_rate",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task_id equals content-derived id",
+          "evidence": {
+            "nonderived": []
+          }
+        },
+        {
+          "metric_id": "repro.selection_procedure_recorded",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {
+            "seed": 0,
+            "excluded": 11
+          }
+        },
+        {
+          "metric_id": "repro.generation_config_recorded",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "LLM baselines must record prompts and sampling",
+          "evidence": {
+            "llm_based": false
+          }
+        },
+        {
+          "metric_id": "eff.generation_wall_time_s",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0005207500071264803,
+          "higher_is_better": false,
+          "detail": "machine time, not researcher time",
+          "evidence": {}
+        },
+        {
+          "metric_id": "eff.manual_interventions",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "manual interventions",
+          "evidence": {}
+        },
+        {
+          "metric_id": "eff.cost_usd",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "API cost in USD",
+          "evidence": {}
+        },
+        {
+          "metric_id": "eff.researcher_minutes",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "expert",
+          "status": "missing_label",
+          "value": null,
+          "higher_is_better": true,
+          "detail": "no expert label: researcher time in minutes (from study logs)",
+          "evidence": {}
+        }
+      ],
+      "deterministic-template": [
+        {
+          "metric_id": "integrity.schema_valid",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {}
+        },
+        {
+          "metric_id": "integrity.ground_truth_consistency",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "structural checks only; scientific correctness needs expert review",
+          "evidence": {
+            "problems": {}
+          }
+        },
+        {
+          "metric_id": "integrity.near_duplicate_rate",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.25,
+          "higher_is_better": false,
+          "detail": "digit-insensitive token Jaccard >= 0.95",
+          "evidence": {
+            "pairs": [
+              [
+                "t-3c9ee135e30917b9",
+                "t-79bf1f7bcb588a37",
+                1.0
+              ]
+            ],
+            "exact_id_duplicates": 0
+          }
+        },
+        {
+          "metric_id": "integrity.answer_leakage_rate",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "",
+          "evidence": {
+            "leaked": []
+          }
+        },
+        {
+          "metric_id": "integrity.provenance_complete",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task has declared source, original item id, and known license",
+          "evidence": {
+            "incomplete": []
+          }
+        },
+        {
+          "metric_id": "integrity.split_contamination_rate",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.125,
+          "higher_is_better": false,
+          "detail": "case split=dev",
+          "evidence": {
+            "mismatched": [
+              "t-fbed1846b344f6f6"
+            ]
+          }
+        },
+        {
+          "metric_id": "integrity.grading_semantics_preserved",
+          "metric_version": "1",
+          "dimension": "integrity",
+          "method": "heuristic",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "grader known and no semantics-changing transformation recorded",
+          "evidence": {
+            "violations": []
+          }
+        },
+        {
+          "metric_id": "construct.capability_coverage",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {
+            "uncovered": []
+          }
+        },
+        {
+          "metric_id": "construct.recall_task_rate",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "heuristic",
+          "status": "computed",
+          "value": 0.25,
+          "higher_is_better": false,
+          "detail": "fraction of labelled tasks marked factual_recall (labels from source metadata)",
+          "evidence": {
+            "recall": [
+              "t-605106123b995d0c",
+              "t-fbed1846b344f6f6"
+            ],
+            "unlabelled": 0
+          }
+        },
+        {
+          "metric_id": "construct.task_tag_relevance",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "heuristic",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task tags overlap capability tags",
+          "evidence": {}
+        },
+        {
+          "metric_id": "construct.expert_validity",
+          "metric_version": "1",
+          "dimension": "construct_validity",
+          "method": "expert",
+          "status": "missing_label",
+          "value": null,
+          "higher_is_better": true,
+          "detail": "no expert label: expert rating (0-1) that tasks measure the intended capability",
+          "evidence": {}
+        },
+        {
+          "metric_id": "exec.offline_gradable_rate",
+          "metric_version": "1",
+          "dimension": "executability",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.875,
+          "higher_is_better": true,
+          "detail": "deterministic grader with required parameters",
+          "evidence": {}
+        },
+        {
+          "metric_id": "exec.agent_tool_compatibility",
+          "metric_version": "1",
+          "dimension": "executability",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task tools available to the target agent",
+          "evidence": {
+            "incompatible": []
+          }
+        },
+        {
+          "metric_id": "exec.reference_run_graded_rate",
+          "metric_version": "1",
+          "dimension": "executability",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.875,
+          "higher_is_better": true,
+          "detail": "tasks run end-to-end and graded",
+          "evidence": {
+            "graded": 7,
+            "ungraded_requires_judge": 1,
+            "agent_error": 0,
+            "grader_error": 0
+          }
+        },
+        {
+          "metric_id": "diag.relevant_mutation_detection_rate.dev",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "1/1 relevant defects detected",
+          "evidence": {
+            "detected": [
+              "trust_citations"
+            ],
+            "missed": []
+          }
+        },
+        {
+          "metric_id": "diag.relevant_mutation_detection_rate.heldout",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "1/1 relevant defects detected",
+          "evidence": {
+            "detected": [
+              "ignore_contradictions"
+            ],
+            "missed": []
+          }
+        },
+        {
+          "metric_id": "diag.negative_control_false_alarm_rate",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "",
+          "evidence": {}
+        },
+        {
+          "metric_id": "diag.reference_mean_score",
+          "metric_version": "1",
+          "dimension": "diagnostic_sensitivity",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": null,
+          "detail": "sanity check: a low reference score can indicate broken tasks",
+          "evidence": {}
+        },
+        {
+          "metric_id": "repro.pinned_source_rate",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {
+            "unpinned": []
+          }
+        },
+        {
+          "metric_id": "repro.stable_task_id_rate",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "task_id equals content-derived id",
+          "evidence": {
+            "nonderived": []
+          }
+        },
+        {
+          "metric_id": "repro.selection_procedure_recorded",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "",
+          "evidence": {
+            "seed": null,
+            "excluded": 0
+          }
+        },
+        {
+          "metric_id": "repro.generation_config_recorded",
+          "metric_version": "1",
+          "dimension": "reproducibility",
+          "method": "objective",
+          "status": "computed",
+          "value": 1.0,
+          "higher_is_better": true,
+          "detail": "LLM baselines must record prompts and sampling",
+          "evidence": {
+            "llm_based": false
+          }
+        },
+        {
+          "metric_id": "eff.generation_wall_time_s",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.00011029199231415987,
+          "higher_is_better": false,
+          "detail": "machine time, not researcher time",
+          "evidence": {}
+        },
+        {
+          "metric_id": "eff.manual_interventions",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "manual interventions",
+          "evidence": {}
+        },
+        {
+          "metric_id": "eff.cost_usd",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "objective",
+          "status": "computed",
+          "value": 0.0,
+          "higher_is_better": false,
+          "detail": "API cost in USD",
+          "evidence": {}
+        },
+        {
+          "metric_id": "eff.researcher_minutes",
+          "metric_version": "1",
+          "dimension": "researcher_efficiency",
+          "method": "expert",
+          "status": "missing_label",
+          "value": null,
+          "higher_is_better": true,
+          "detail": "no expert label: researcher time in minutes (from study logs)",
+          "evidence": {}
+        }
+      ]
+    }
+  },
+  "detections": {
+    "dev-lit-evidence": {
+      "kestrel-composer-v0": [
+        {
+          "mutation_id": "skip_control_check",
+          "mutation_split": "dev",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "trust_citations",
+          "mutation_split": "dev",
+          "is_negative_control": false,
+          "relevant": true,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 0.6666666666666666,
+          "delta": 0.3333333333333333,
+          "ci95": [
+            0.0,
+            0.6666666666666666
+          ],
+          "ci_excludes_zero": false,
+          "detected": true,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "naive_stats",
+          "mutation_split": "dev",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "noop_control",
+          "mutation_split": "dev",
+          "is_negative_control": true,
+          "relevant": false,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "ignore_contradictions",
+          "mutation_split": "heldout",
+          "is_negative_control": false,
+          "relevant": true,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 0.6666666666666666,
+          "delta": 0.3333333333333333,
+          "ci95": [
+            0.0,
+            0.6666666666666666
+          ],
+          "ci_excludes_zero": false,
+          "detected": true,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "wrong_tool_args",
+          "mutation_split": "heldout",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "unseeded_code",
+          "mutation_split": "heldout",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 6,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        }
+      ],
+      "deterministic-template": [
+        {
+          "mutation_id": "skip_control_check",
+          "mutation_split": "dev",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "trust_citations",
+          "mutation_split": "dev",
+          "is_negative_control": false,
+          "relevant": true,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 0.8571428571428571,
+          "delta": 0.14285714285714285,
+          "ci95": [
+            0.0,
+            0.42857142857142855
+          ],
+          "ci_excludes_zero": false,
+          "detected": true,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "naive_stats",
+          "mutation_split": "dev",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "noop_control",
+          "mutation_split": "dev",
+          "is_negative_control": true,
+          "relevant": false,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "ignore_contradictions",
+          "mutation_split": "heldout",
+          "is_negative_control": false,
+          "relevant": true,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 0.8571428571428571,
+          "delta": 0.14285714285714285,
+          "ci95": [
+            0.0,
+            0.42857142857142855
+          ],
+          "ci_excludes_zero": false,
+          "detected": true,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "wrong_tool_args",
+          "mutation_split": "heldout",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        },
+        {
+          "mutation_id": "unseeded_code",
+          "mutation_split": "heldout",
+          "is_negative_control": false,
+          "relevant": false,
+          "n_paired_tasks": 7,
+          "reference_mean": 1.0,
+          "mutant_mean": 1.0,
+          "delta": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ],
+          "ci_excludes_zero": false,
+          "detected": false,
+          "threshold": 0.1
+        }
+      ]
+    }
+  },
+  "aggregates": {}
+}

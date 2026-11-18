@@ -1,0 +1,14 @@
+# Same request; the user denies, the extension blocks the call with a kestrel-policy reason.
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"tool_execution_start","toolCallId":"call_w","toolName":"write","args":{"path":"suites/bench/cases/new.yaml","content":"case_id: new\n"}},
+ {"type":"extension_ui_request","id":"ui-1","method":"select","title":"{\"kestrel_permission\":{\"kind\":\"write\",\"summary\":\"Create suites/bench/cases/new.yaml\",\"cost\":null}}","options":["allow","deny"]}
+]}
+{"expect":"extension_ui_response","emit":[
+ {"type":"tool_execution_end","toolCallId":"call_w","toolName":"write","result":{"content":[{"type":"text","text":"kestrel-policy: denied by the user"}],"details":{}},"isError":true},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Understood, nothing written."}],"stopReason":"stop"}},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":false}
+]}

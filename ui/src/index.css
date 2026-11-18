@@ -1,0 +1,47 @@
+/* Fonts are bundled locally (no CDN). IBM Plex Mono: SIL OFL 1.1. Helvetica Neue is a system font. */
+@import '@fontsource/ibm-plex-mono/400.css';
+@import '@fontsource/ibm-plex-mono/500.css';
+@import '@fontsource/ibm-plex-mono/600.css';
+@import './vendor/feathers/lib/styles/index.css';
+
+@source './';
+
+/*
+ * Kestrel additions (not part of Feathers): stronger status colours for icons/borders.
+ * Feathers' success/warning/info/error tokens are tuned for dark mode; on the light gray page
+ * they fall below 3:1, so light mode gets darker variants. Status TEXT always uses foreground.
+ */
+:root {
+  --k-good: oklch(0.45 0.14 145);
+  --k-bad: oklch(0.5 0.2 25);
+  --k-warn: oklch(0.5 0.11 75);
+  --k-info: oklch(0.45 0.16 252);
+}
+.dark {
+  --k-good: var(--success);
+  --k-bad: var(--error);
+  --k-warn: var(--warning);
+  --k-info: var(--info);
+}
+
+@theme inline {
+  --color-k-good: var(--k-good);
+  --color-k-bad: var(--k-bad);
+  --color-k-warn: var(--k-warn);
+  --color-k-info: var(--k-info);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}

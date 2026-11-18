@@ -1,0 +1,92 @@
+# SYNTHETIC FIXTURE: static AgentSpec of the deterministic toy agent (kestrel.mutations.toy_agent).
+# Must equal toy_agent_spec(); tests check this.
+name: toy-science-agent
+version: 0.1.0
+summary: Deterministic rule-based toy agent (synthetic fixture; not a real agent).
+framework: custom
+io_contract: TaskInput -> AgentResponse (answer, tool_calls, code).
+components:
+- id: skill:control_identification
+  kind: skill
+  description: Rule-based skill for 'control_identification' tasks.
+  path: null
+  supports:
+  - experimental_controls
+  enabled: true
+  removable: true
+- id: skill:citation_verification
+  kind: skill
+  description: Rule-based skill for 'citation_verification' tasks.
+  path: null
+  supports:
+  - evidence_verification
+  enabled: true
+  removable: true
+- id: skill:literature_reconciliation
+  kind: skill
+  description: Rule-based skill for 'literature_reconciliation' tasks.
+  path: null
+  supports:
+  - contradictory_literature
+  enabled: true
+  removable: true
+- id: skill:stat_test_selection
+  kind: skill
+  description: Rule-based skill for 'stat_test_selection' tasks.
+  path: null
+  supports:
+  - statistics
+  enabled: true
+  removable: true
+- id: skill:tool_argument
+  kind: skill
+  description: Rule-based skill for 'tool_argument' tasks.
+  path: null
+  supports:
+  - tool_arguments
+  enabled: true
+  removable: true
+- id: skill:reproducible_code
+  kind: skill
+  description: Rule-based skill for 'reproducible_code' tasks.
+  path: null
+  supports:
+  - code_reproducibility
+  enabled: true
+  removable: true
+- id: skill:factual_recall
+  kind: skill
+  description: Rule-based skill for 'factual_recall' tasks.
+  path: null
+  supports:
+  - factual_recall
+  enabled: true
+  removable: true
+- id: skill:optogenetic_controls
+  kind: skill
+  description: 'Optional upgrade of control_identification: opsin-negative controls.'
+  path: null
+  supports:
+  - experimental_controls
+  enabled: false
+  removable: true
+- id: tool:gene_lookup
+  kind: tool
+  description: Gene lookup tool (symbol, NCBI taxon id).
+  path: null
+  supports:
+  - tool_arguments
+  enabled: true
+  removable: true
+claimed_capabilities:
+- code_reproducibility
+- contradictory_literature
+- evidence_verification
+- experimental_controls
+- factual_recall
+- statistics
+- tool_arguments
+adapter:
+  kind: toy
+  ref: ''
+  kwargs: {}

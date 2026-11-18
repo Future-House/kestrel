@@ -1,0 +1,11 @@
+# RECORDED REPLAY (synthetic): the agent asks to write a variant *proposal*; the user decides.
+# Allow -> file written, files_touched links into the diff view. Deny -> nothing is written.
+{"type":"assistant_message","turn_id":"$turn","message_id":"m1","text":"I can write a proposal file with the variants I found. May I?"}
+{"type":"permission_request","turn_id":"$turn","id":"p1","kind":"write","summary":"Create suites/bench/variants/proposal.variants.yaml (status: proposed)","cost":null}
+{"_control":"wait_permission","id":"p1"}
+{"_when":"allow","type":"tool_call","turn_id":"$turn","id":"c1","name":"write","args_summary":"suites/bench/variants/proposal.variants.yaml","state":"done","result_summary":"created (status: proposed)"}
+{"_when":"allow","type":"files_touched","turn_id":"$turn","paths":["suites/bench/variants/toy-science-agent.variants.yaml"]}
+{"_when":"allow","type":"assistant_message","turn_id":"$turn","message_id":"m2","text":"Written as status: proposed. Approving is your call: open the variant panel."}
+{"_when":"allow","type":"turn_end","turn_id":"$turn","reason":"complete"}
+{"_when":"deny","type":"assistant_message","turn_id":"$turn","message_id":"m2","text":"Understood, I will not write anything."}
+{"_when":"deny","type":"turn_end","turn_id":"$turn","reason":"complete"}

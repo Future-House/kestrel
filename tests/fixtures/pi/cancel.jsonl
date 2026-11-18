@@ -1,0 +1,14 @@
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"tool_execution_start","toolCallId":"call_b","toolName":"bash","args":{"command":"kestrel bench list --suite suites/bench"}},
+ {"type":"extension_ui_request","id":"ui-9","method":"select","title":"{\"kestrel_permission\":{\"kind\":\"run\",\"summary\":\"Run `kestrel bench list --suite suites/bench`\",\"cost\":null}}","options":["allow","deny"]}
+]}
+{"expect":"abort","emit":[
+ {"id":"$id","type":"response","command":"abort","success":true},
+ {"type":"tool_execution_end","toolCallId":"call_b","toolName":"bash","result":{"content":[{"type":"text","text":"kestrel-policy: denied by the user"}],"details":{}},"isError":true},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"aborted"}},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":true}
+]}

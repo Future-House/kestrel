@@ -1,0 +1,31 @@
+{
+ "ref": "refs/convert/parquet",
+ "sha": "665ceb94c3ed4650d29a032394983a7db2777199",
+ "files": [
+  {
+   "path": ".gitattributes",
+   "size": 940,
+   "sha256": null
+  },
+  {
+   "path": "linnaeus_bigbio_kb/train/0000.parquet",
+   "size": 1440064,
+   "sha256": null
+  },
+  {
+   "path": "linnaeus_filtered_bigbio_kb/train/0000.parquet",
+   "size": 1340757,
+   "sha256": null
+  },
+  {
+   "path": "linnaeus_filtered_source/train/0000.parquet",
+   "size": 1313480,
+   "sha256": null
+  },
+  {
+   "path": "linnaeus_source/train/0000.parquet",
+   "size": 1404071,
+   "sha256": null
+  }
+ ]
+}

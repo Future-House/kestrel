@@ -1,0 +1,11 @@
+# Opt-in AUT quality-per-dollar. SYNTHETIC EXAMPLE. Not a default score.
+# AggregationPolicy is not used: raw USD is not in [0, 1], and missing cost must
+# not become $0. Enable via `kestrel bench run --profile ...`.
+schema_version: kestrel.metric_profile/v1
+name: quality-per-usd
+description: >
+  Report diag.reference_mean_score / aut.cost when both exist. Missing or zero
+  cost leaves aut.quality_per_usd as missing_label.
+author: fixture:kestrel-maintainers
+extra_metrics:
+  - python:kestrel.metrics.builtin:QualityPerUsd

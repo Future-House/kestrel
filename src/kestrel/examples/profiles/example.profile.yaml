@@ -1,0 +1,12 @@
+# Example MetricProfile (user-tier metrics). SYNTHETIC EXAMPLE written by the maintainers to
+# show the format; it is not a recommended profile and encodes no expert judgment.
+# Core metrics are always reported and cannot be disabled.
+schema_version: kestrel.metric_profile/v1
+name: example
+description: Fail any artifact with near-duplicates or answer leakage; drop the tag heuristic.
+author: fixture:kestrel-maintainers
+disable:
+  - construct.task_tag_relevance
+thresholds:
+  integrity.near_duplicate_rate: {max: 0.0}
+  integrity.answer_leakage_rate: {max: 0.0}

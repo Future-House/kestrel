@@ -1,0 +1,88 @@
+# SYNTHETIC FIXTURE recipe (Kestrel maintainers) for offline tests; mirrors the PubMedQA demo.
+schema_version: kestrel.recipe/v1
+recipe_id: tiny-yesno-v1
+case_id: fixture-yesno-qa
+title: Yes/no/maybe questions from a pinned (fixture) dataset, original grading preserved
+description: SYNTHETIC FIXTURE recipe for offline tests; mirrors the planned PubMedQA
+  demo recipe.
+author:
+  kind: fixture
+  name: kestrel-maintainers
+  models: []
+  notes: ''
+sources:
+- source_id: tiny-yesno
+  kind: hf
+  repo_id: kestrel-fixtures/tiny-yesno-qa
+  revision: 415e090e1e6d924158a1c2c3e6e15cf38ee7eb13
+  config: default
+  split: train
+  files:
+  - data/train.jsonl
+  format: jsonl
+  file_sha256:
+    data/train.jsonl: sha256:bd5669c64adc5a8c4b2c22770296ebe18fdbbde7093bc2a9e292d6fdec428d36
+  content_sha256: sha256:f3195f92d086d4dee1b4a2330bf1401ae156ba8d8501dd0bde3f7f429a885fa8
+  rows: null
+  license: mit
+  citation: null
+  provenance: synthetic_fixture
+  generator: null
+  original_grading:
+    kind: exact_match
+    params: {}
+    description: label accuracy on yes/no/maybe
+builds:
+- source: tiny-yesno
+  steps:
+  - op: filter
+    where:
+    - field: final_decision
+      equals: null
+      in:
+      - 'yes'
+      - 'no'
+      - maybe
+      not_in: null
+      not_empty: null
+      min_length: null
+      max_length: null
+    reason: label must be one of yes/no/maybe
+  map:
+    id_field: pubid
+    prompt: 'Answer the research question with yes, no, or maybe, using the passages.
+
+
+      Question: {question}'
+    context:
+      passages: '{context.contexts}'
+    options:
+    - 'yes'
+    - 'no'
+    - maybe
+    options_field: null
+    reference_field: final_decision
+    family: yesno_research_question
+    construct_kind: reasoning
+    construct_ids:
+    - c-evidence-conclusion
+    tags:
+    - evidence_verification
+    required_tools: []
+    stratum_field: null
+  grader:
+    kind: exact_match
+    params: {}
+    preserves_source_semantics: true
+selection:
+  seed: 0
+  size: 9
+  stratify_by: final_decision
+constructs:
+- id: c-evidence-conclusion
+  name: Draw a yes/no/maybe conclusion from research passages
+  description: ''
+  capability_ids:
+  - evidence_verification
+  construct_kind: reasoning
+known_gaps: []

@@ -1,0 +1,10 @@
+# RECORDED REPLAY (synthetic): a network request. The primary path is the user DENYING it; the
+# agent must carry on without the network. (Allowing also works; nothing real happens in replay.)
+{"type":"tool_call","turn_id":"$turn","id":"c1","name":"read","args_summary":"runs/example/run.json","state":"denied","result_summary":"denied by design-mode policy: runs/ is not readable while designing"}
+{"type":"permission_request","turn_id":"$turn","id":"p1","kind":"network","summary":"Fetch https://example.org/dataset-card (read-only HTTP GET)","cost":{"description":"No model cost; one HTTP request","estimate_usd":null}}
+{"_control":"wait_permission","id":"p1"}
+{"_when":"deny","type":"tool_call","turn_id":"$turn","id":"c2","name":"fetch","args_summary":"https://example.org/dataset-card","state":"denied","result_summary":"you denied this request"}
+{"_when":"deny","type":"assistant_message","turn_id":"$turn","message_id":"m1","text":"Without network access I can only work from files already in the workspace."}
+{"_when":"deny","type":"turn_end","turn_id":"$turn","reason":"complete"}
+{"_when":"allow","type":"tool_call","turn_id":"$turn","id":"c2","name":"fetch","args_summary":"https://example.org/dataset-card","state":"done","result_summary":"(replay: no request was made)"}
+{"_when":"allow","type":"turn_end","turn_id":"$turn","reason":"complete"}

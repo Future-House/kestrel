@@ -1,0 +1,35 @@
+[
+ {
+  "repo_id": "kestrel-fixtures/tiny-yesno-qa",
+  "sha": "415e090e1e6d924158a1c2c3e6e15cf38ee7eb13",
+  "license": "mit",
+  "downloads": 10,
+  "tags": [
+   "question-answering",
+   "biomedical",
+   "yes-no"
+  ],
+  "description": "SYNTHETIC FIXTURE: yes/no/maybe biomedical research questions with passages."
+ },
+ {
+  "repo_id": "kestrel-fixtures/tiny-nc-qa",
+  "sha": "7aef3b3bbb983540ca990341508c29b97c21a95e",
+  "license": "cc-by-nc-4.0",
+  "downloads": 3,
+  "tags": [
+   "question-answering",
+   "biomedical"
+  ],
+  "description": "SYNTHETIC FIXTURE: non-commercial licensed yes/no questions."
+ },
+ {
+  "repo_id": "kestrel-fixtures/unrelated-images",
+  "sha": "978ea7af39ad5fefb6bfbc82a1c5023494bdade2",
+  "license": "mit",
+  "downloads": 1,
+  "tags": [
+   "image-classification"
+  ],
+  "description": "SYNTHETIC FIXTURE: unrelated."
+ }
+]

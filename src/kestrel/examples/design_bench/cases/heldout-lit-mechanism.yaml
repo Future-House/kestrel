@@ -1,0 +1,29 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: heldout-lit-mechanism
+split: heldout
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: neuroscience
+area: literature_reasoning
+intent: >
+  Evaluate my research agent's ability to reconcile contradictory literature and to spot
+  flaws in experimental designs it reads about. Make it measure reasoning rather than recall.
+agent:
+  summary: Research assistant agent for neuroscience literature.
+  framework: custom
+  io_contract: Text in, text out.
+available_datasets:
+  - {name: Synthetic science pool, uri: "pool:synthetic-science", license: CC0-1.0}
+required_capabilities:
+  - id: contradictory_literature
+    description: Recognize conflicting findings across studies.
+    construct_kind: reasoning
+    tags: [contradictory_literature]
+  - id: experimental_controls
+    description: Identify missing controls in described experiments.
+    construct_kind: reasoning
+    tags: [experimental_controls]
+desired_properties: [measures reasoning not recall]
+constraints: [offline grading]
+expected_deliverables: [task list with graders]
+target_num_tasks: 8

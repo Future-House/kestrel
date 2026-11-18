@@ -1,0 +1,9 @@
+# SYNTHETIC FIXTURE suite for recipe-import / review-gate tests (Kestrel maintainers).
+suite_id: kestrel-recipe-fixture
+version: 0.1.0
+provenance: synthetic_fixture
+cases_dir: cases
+experts_dir: null
+agent: {kind: toy}
+designers: [recipe-import]
+detection_threshold: 0.1

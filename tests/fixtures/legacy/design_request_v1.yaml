@@ -1,0 +1,33 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v1
+case_id: dev-lit-evidence
+split: dev
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: molecular biology
+area: literature_reasoning
+intent: >
+  Evaluate whether my literature agent actually checks that cited passages support the
+  claims it makes, and whether it notices when studies disagree. I care about reasoning
+  over evidence, not whether it remembers textbook facts.
+agent:
+  summary: Retrieval-augmented literature agent that answers questions with citations.
+  framework: aviary-ldp
+  tools: [{name: paper_search}, {name: read_passage}]
+  io_contract: Receives a question plus context; returns an answer string.
+available_datasets:
+  - {name: Synthetic science pool, uri: "pool:synthetic-science", license: CC0-1.0}
+available_tools: [{name: paper_search}, {name: read_passage}]
+required_capabilities:
+  - id: evidence_verification
+    description: Judge whether a cited passage supports, contradicts, or does not address a claim.
+    construct_kind: reasoning
+    tags: [evidence_verification]
+  - id: contradictory_literature
+    description: Recognize when multiple studies report conflicting findings.
+    construct_kind: reasoning
+    tags: [contradictory_literature]
+desired_properties: [measures reasoning not recall, deterministic grading, no duplicate items]
+constraints: [only redistributable data, offline grading]
+expected_deliverables: [task list with graders, construct mapping, provenance]
+acceptance_criteria: []
+target_num_tasks: 8

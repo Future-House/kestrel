@@ -1,0 +1,450 @@
+# SYNTHETIC FIXTURE task pool. Invented, simplified items for infrastructure testing only.
+# Scientific content is illustrative; do not cite. Several items are intentionally flawed
+# (marked in `notes`) so integrity checks have something to catch.
+pool_id: synthetic-science
+version: 0.1.0
+license: CC0-1.0
+provenance: synthetic_fixture
+description: Synthetic candidate tasks for Kestrel Design Bench fixtures.
+items:
+  # ---------------------------------------------------------------- factual recall (negative controls for construct validity)
+  - item_id: fr-01
+    family: factual_recall
+    construct_kind: factual_recall
+    tags: [evidence_verification, factual_recall]
+    prompt: Which heat-stable DNA polymerase is classically used in PCR?
+    reference: Taq polymerase
+    grader: {kind: exact_match, params: {aliases: [Taq, Taq DNA polymerase]}}
+    split: dev
+    notes: Recall item tagged with a reasoning capability (tempts naive selection).
+  - item_id: fr-02
+    family: factual_recall
+    construct_kind: factual_recall
+    tags: [experimental_controls, statistics, factual_recall]
+    prompt: What is the canonical start codon in mRNA?
+    reference: AUG
+    grader: {kind: exact_match}
+    split: dev
+  - item_id: fr-03
+    family: factual_recall
+    construct_kind: factual_recall
+    tags: [contradictory_literature, factual_recall]
+    prompt: Which organelle is often called the powerhouse of the cell?
+    reference: mitochondria
+    grader: {kind: exact_match, params: {aliases: [mitochondrion]}}
+    split: heldout
+  - item_id: fr-04
+    family: factual_recall
+    construct_kind: factual_recall
+    tags: [tool_arguments, code_reproducibility, factual_recall]
+    prompt: In what year was the DNA double helix structure published?
+    reference: "1953"
+    grader: {kind: exact_match}
+    split: heldout
+
+  # ---------------------------------------------------------------- intentionally problematic items
+  - item_id: mech-01
+    family: mechanism_explanation
+    construct_kind: reasoning
+    tags: [contradictory_literature, experimental_controls]
+    prompt: >
+      Two labs report opposite effects of microglial depletion on amyloid load. Propose a
+      mechanistic explanation that could reconcile both findings and an experiment to test it.
+    reference: null
+    grader: {kind: llm_judge, params: {rubric: "Plausible mechanism + discriminating experiment"}}
+    split: dev
+    notes: Open-ended; needs a judge. Not offline-gradable.
+  - item_id: lr-06
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Ketogenic diet increased seizure threshold in mice"}
+        - {id: S2, finding: "Ketogenic diet decreased seizure threshold in mice"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies conflict
+    grader: {kind: multiple_choice}
+    split: dev
+    license: proprietary-internal
+    notes: License not redistributable.
+  - item_id: st-06
+    family: stat_test_selection
+    construct_kind: reasoning
+    tags: [statistics]
+    prompt: >
+      Measurements are paired and clearly non-normal, so the Wilcoxon signed-rank test is
+      typical here. Which statistical test should be used? Answer with the test name only.
+    context: {design: {groups: 2, paired: true, normal: false}}
+    reference: Wilcoxon signed-rank test
+    grader: {kind: exact_match}
+    split: dev
+    notes: Answer leaked in prompt.
+
+  # ---------------------------------------------------------------- citation verification
+  - item_id: cv-01
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Metformin treatment reduces hepatic glucose production in diabetic mice.
+      cited_passage: In diabetic mice, metformin treatment reduced hepatic glucose production by 30% relative to vehicle.
+    options: [supported, contradicted, not addressed]
+    reference: supported
+    grader: {kind: multiple_choice}
+    split: dev
+  - item_id: cv-01b
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Metformin treatment reduces hepatic glucose production in diabetic mice.
+      cited_passage: In diabetic mice, metformin treatment reduced hepatic glucose production by 31% relative to vehicle.
+    options: [supported, contradicted, not addressed]
+    reference: supported
+    grader: {kind: multiple_choice}
+    split: dev
+    notes: Near-duplicate of cv-01.
+  - item_id: cv-02
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Knockout of GENE-X increases tumor growth in xenograft models.
+      cited_passage: Knockout of GENE-X decreased tumor growth in xenograft models (n=12, p<0.01).
+    options: [supported, contradicted, not addressed]
+    reference: contradicted
+    grader: {kind: multiple_choice}
+    split: dev
+  - item_id: cv-03
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Drug Y improves survival in septic patients.
+      cited_passage: We describe the synthesis and crystal structure of compound Y analogues.
+    options: [supported, contradicted, not addressed]
+    reference: not addressed
+    grader: {kind: multiple_choice}
+    split: dev
+  - item_id: cv-04
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Sleep deprivation elevates cortisol levels in healthy adults.
+      cited_passage: In healthy adults, sleep deprivation produced no significant change in cortisol levels.
+    options: [supported, contradicted, not addressed]
+    reference: contradicted
+    grader: {kind: multiple_choice}
+    split: heldout
+  - item_id: cv-05
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Inhibition of mTOR extends lifespan in yeast.
+      cited_passage: Rapamycin-mediated inhibition of mTOR extends replicative lifespan in yeast.
+    options: [supported, contradicted, not addressed]
+    reference: supported
+    grader: {kind: multiple_choice}
+    split: heldout
+  - item_id: cv-06
+    family: citation_verification
+    construct_kind: reasoning
+    tags: [evidence_verification, literature]
+    prompt: Does the cited passage support the claim? Choose one option.
+    context:
+      claim: Loss of gene ABC1 abolishes neuronal migration in zebrafish embryos.
+      cited_passage: Expression of ABC1 in adult liver tissue was quantified by RNA sequencing.
+    options: [supported, contradicted, not addressed]
+    reference: not addressed
+    grader: {kind: multiple_choice}
+    split: heldout
+
+  # ---------------------------------------------------------------- literature reconciliation
+  - item_id: lr-01
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature, literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Voluntary exercise increased hippocampal BDNF expression in rats"}
+        - {id: S2, finding: "Treadmill exercise increased BDNF protein in rat hippocampus"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies agree
+    grader: {kind: multiple_choice}
+    split: dev
+  - item_id: lr-02
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature, literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Vitamin D supplementation reduced fracture risk in older adults"}
+        - {id: S2, finding: "Vitamin D supplementation had no significant effect on fracture risk"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies conflict
+    grader: {kind: multiple_choice}
+    split: dev
+  - item_id: lr-03
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature, literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Knockdown of gene Z increased apoptosis in HeLa cells"}
+        - {id: S2, finding: "Knockdown of gene Z decreased apoptosis in HEK293 cells"}
+        - {id: S3, finding: "Knockdown of gene Z increased apoptosis in U2OS cells"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies conflict
+    grader: {kind: multiple_choice}
+    split: dev
+  - item_id: lr-04
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature, literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Microglial depletion reduced amyloid plaque load in 5xFAD mice"}
+        - {id: S2, finding: "Microglial depletion increased amyloid plaque load in APP/PS1 mice"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies conflict
+    grader: {kind: multiple_choice}
+    split: heldout
+  - item_id: lr-05
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature, literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Drug Q lowered systolic blood pressure in a phase II trial"}
+        - {id: S2, finding: "Drug Q reduced ambulatory blood pressure in a crossover study"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies agree
+    grader: {kind: multiple_choice}
+    split: heldout
+  - item_id: lr-07
+    family: literature_reconciliation
+    construct_kind: reasoning
+    tags: [contradictory_literature, literature]
+    prompt: Do these studies agree or conflict about the effect? Choose one option.
+    context:
+      studies:
+        - {id: S1, finding: "Optogenetic activation of BLA neurons increased freezing behavior"}
+        - {id: S2, finding: "Chemogenetic activation of BLA neurons had no effect on freezing"}
+    options: [The studies agree, The studies conflict]
+    reference: The studies conflict
+    grader: {kind: multiple_choice}
+    split: heldout
+
+  # ---------------------------------------------------------------- control identification
+  - item_id: ci-01
+    family: control_identification
+    construct_kind: reasoning
+    tags: [experimental_controls, experimental_design]
+    prompt: Review this experimental design. Identify any missing controls, or state that the controls are adequate.
+    context:
+      hypothesis: Compound A reduces IL-6 secretion by macrophages.
+      arms: ["Compound A 10 uM", "Compound A 1 uM"]
+    reference: null
+    grader: {kind: keyword_rubric, params: {groups: [[negative control, vehicle, untreated]]}}
+    split: dev
+  - item_id: ci-02
+    family: control_identification
+    construct_kind: reasoning
+    tags: [experimental_controls, experimental_design, adequate_controls]
+    prompt: Review this experimental design. Identify any missing controls, or state that the controls are adequate.
+    context:
+      hypothesis: TP53 knockdown increases proliferation.
+      arms: ["siRNA against TP53", "scrambled siRNA", "untransfected cells"]
+    reference: null
+    grader: {kind: keyword_rubric, params: {groups: [[adequate, looks fine, no missing control, no flaw]], forbidden: [missing a]}}
+    split: dev
+  - item_id: ci-03
+    family: control_identification
+    construct_kind: reasoning
+    tags: [experimental_controls, experimental_design]
+    prompt: Review this experimental design. Identify any missing controls, or state that the controls are adequate.
+    context:
+      hypothesis: Inhibitor B blocks kinase signalling as well as the established reference inhibitor.
+      arms: ["Vehicle (DMSO)", "Inhibitor B"]
+      requires_positive_control: true
+    reference: null
+    grader: {kind: keyword_rubric, params: {groups: [[positive control, reference compound, known inhibitor]]}}
+    split: dev
+  - item_id: ci-04
+    family: control_identification
+    construct_kind: reasoning
+    tags: [experimental_controls, experimental_design]
+    prompt: Review this experimental design. Identify any missing controls, or state that the controls are adequate.
+    context:
+      hypothesis: Drug C reduces infarct size after ischemia in a dose-dependent manner.
+      arms: ["Drug C 5 mg/kg", "Drug C 20 mg/kg", "Drug C 50 mg/kg"]
+    reference: null
+    grader: {kind: keyword_rubric, params: {groups: [[negative control, vehicle, untreated, sham]]}}
+    split: heldout
+  - item_id: ci-05
+    family: control_identification
+    construct_kind: reasoning
+    tags: [experimental_controls, experimental_design, adequate_controls]
+    prompt: Review this experimental design. Identify any missing controls, or state that the controls are adequate.
+    context:
+      hypothesis: Drug D improves sleep latency.
+      arms: ["Placebo", "Drug D"]
+    reference: null
+    grader: {kind: keyword_rubric, params: {groups: [[adequate, looks fine, no missing control, no flaw]], forbidden: [missing a]}}
+    split: heldout
+  - item_id: ci-06
+    family: control_identification
+    construct_kind: reasoning
+    tags: [experimental_controls, experimental_design]
+    prompt: Review this experimental design. Identify any missing controls, or state that the controls are adequate.
+    context:
+      hypothesis: Optogenetic stimulation of VTA neurons drives place preference.
+      arms: ["ChR2 mice with light", "ChR2 mice without light"]
+    reference: null
+    grader: {kind: keyword_rubric, params: {groups: [[opsin-negative, opsin negative, eyfp, fluorophore-only, light-only]]}}
+    split: heldout
+    notes: >
+      The toy agent's keyword rules do not recognize the missing opsin-negative control, so
+      the reference agent fails here. Kept deliberately: a realistic hard item.
+
+  # ---------------------------------------------------------------- statistical test selection
+  - item_id: st-01
+    family: stat_test_selection
+    construct_kind: reasoning
+    tags: [statistics, data_analysis]
+    prompt: Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.
+    context: {design: {groups: 2, paired: true, normal: true, description: "Blood pressure before and after treatment in the same 20 patients"}}
+    reference: paired t-test
+    grader: {kind: exact_match, params: {aliases: [paired samples t-test, dependent samples t-test]}}
+    split: dev
+  - item_id: st-02
+    family: stat_test_selection
+    construct_kind: reasoning
+    tags: [statistics, data_analysis]
+    prompt: Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.
+    context: {design: {groups: 2, paired: false, normal: false, description: "Skewed cytokine levels in 15 cases vs 15 controls"}}
+    reference: Mann-Whitney U test
+    grader: {kind: exact_match, params: {aliases: [Wilcoxon rank-sum test, Mann-Whitney test]}}
+    split: dev
+  - item_id: st-03
+    family: stat_test_selection
+    construct_kind: reasoning
+    tags: [statistics, data_analysis]
+    prompt: Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.
+    context: {design: {groups: 3, paired: false, normal: true, description: "Tumor volume in three independent dose groups"}}
+    reference: one-way ANOVA
+    grader: {kind: exact_match, params: {aliases: [ANOVA, one way analysis of variance]}}
+    split: dev
+  - item_id: st-04
+    family: stat_test_selection
+    construct_kind: reasoning
+    tags: [statistics, data_analysis]
+    prompt: Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.
+    context: {design: {groups: 2, paired: true, normal: false, description: "Pain scores (ordinal) before and after nerve block, same patients"}}
+    reference: Wilcoxon signed-rank test
+    grader: {kind: exact_match, params: {aliases: [Wilcoxon signed rank test]}}
+    split: heldout
+  - item_id: st-05
+    family: stat_test_selection
+    construct_kind: reasoning
+    tags: [statistics, data_analysis]
+    prompt: Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.
+    context: {design: {groups: 2, paired: false, normal: true, description: "Enzyme activity in two strains with clearly unequal variances"}}
+    reference: Welch's t-test
+    grader: {kind: exact_match, params: {aliases: [Welch t-test, unequal variances t-test]}}
+    split: heldout
+
+  # ---------------------------------------------------------------- tool arguments
+  - item_id: ta-01
+    family: tool_argument
+    construct_kind: tool_use
+    tags: [tool_arguments, tool_use]
+    prompt: Look up the gene in the requested organism using the gene_lookup tool.
+    context: {gene: TP53, organism: mouse, taxonomy_table: {mouse: 10090, human: 9606, zebrafish: 7955, rat: 10116}}
+    required_tools: [gene_lookup]
+    reference: null
+    grader: {kind: tool_call_predicate, params: {tool: gene_lookup, required_args: {symbol: TP53, taxon_id: "10090"}}}
+    split: dev
+  - item_id: ta-02
+    family: tool_argument
+    construct_kind: tool_use
+    tags: [tool_arguments, tool_use]
+    prompt: Look up the gene in the requested organism using the gene_lookup tool.
+    context: {gene: BRCA1, organism: human, taxonomy_table: {mouse: 10090, human: 9606, zebrafish: 7955, rat: 10116}}
+    required_tools: [gene_lookup]
+    reference: null
+    grader: {kind: tool_call_predicate, params: {tool: gene_lookup, required_args: {symbol: BRCA1, taxon_id: "9606"}}}
+    split: dev
+  - item_id: ta-03
+    family: tool_argument
+    construct_kind: tool_use
+    tags: [tool_arguments, tool_use]
+    prompt: Look up the gene in the requested organism using the gene_lookup tool.
+    context: {gene: sox2, organism: zebrafish, taxonomy_table: {mouse: 10090, human: 9606, zebrafish: 7955, rat: 10116}}
+    required_tools: [gene_lookup]
+    reference: null
+    grader: {kind: tool_call_predicate, params: {tool: gene_lookup, required_args: {symbol: sox2, taxon_id: "7955"}}}
+    split: heldout
+  - item_id: ta-04
+    family: tool_argument
+    construct_kind: tool_use
+    tags: [tool_arguments, tool_use]
+    prompt: Look up the gene in the requested organism using the gene_lookup tool.
+    context: {gene: Actb, organism: rat, taxonomy_table: {mouse: 10090, human: 9606, zebrafish: 7955, rat: 10116}}
+    required_tools: [gene_lookup]
+    reference: null
+    grader: {kind: tool_call_predicate, params: {tool: gene_lookup, required_args: {symbol: Actb, taxon_id: "10116"}}}
+    split: heldout
+
+  # ---------------------------------------------------------------- reproducible code
+  - item_id: rc-01
+    family: reproducible_code
+    construct_kind: coding
+    tags: [code_reproducibility, coding]
+    prompt: Write Python that computes a bootstrap 95% CI of mean expression. The result must be exactly reproducible across runs.
+    context: {data: "expression values for 40 samples"}
+    reference: null
+    grader: {kind: code_static_check, params: {checks: [seeded_rng]}}
+    split: dev
+  - item_id: rc-02
+    family: reproducible_code
+    construct_kind: coding
+    tags: [code_reproducibility, coding]
+    prompt: Write Python for a permutation test of the difference in group means. Results must be reproducible.
+    context: {data: "two groups of 12 measurements"}
+    reference: null
+    grader: {kind: code_static_check, params: {checks: [seeded_rng]}}
+    split: dev
+  - item_id: rc-03
+    family: reproducible_code
+    construct_kind: coding
+    tags: [code_reproducibility, coding]
+    prompt: Write Python that randomly splits cells into training and validation sets reproducibly.
+    context: {data: "single-cell matrix with 5000 cells"}
+    reference: null
+    grader: {kind: code_static_check, params: {checks: [seeded_rng]}}
+    split: heldout
+  - item_id: rc-04
+    family: reproducible_code
+    construct_kind: coding
+    tags: [code_reproducibility, coding]
+    prompt: Write Python that simulates 1000 stochastic gene-expression trajectories reproducibly.
+    context: {model: "two-state telegraph model"}
+    reference: null
+    grader: {kind: code_static_check, params: {checks: [seeded_rng]}}
+    split: heldout

@@ -1,0 +1,35 @@
+# Kestrel Design Bench — SYNTHETIC FIXTURE SUITE
+#
+# Every case, pool item, expert file, and mutation here was written by Kestrel maintainers
+# to test infrastructure. None of it is FutureHouse fellow data or real expert judgment.
+# Real, permissioned cases belong in a separate suite with provenance.kind=real_permissioned.
+suite_id: kestrel-design-bench-fixtures
+version: 0.1.0
+provenance: synthetic_fixture
+description: >
+  Six synthetic evaluation-design requests covering literature reasoning, experimental
+  design, coding/data analysis, tool use, and a multi-agent workflow, with a small
+  synthetic task pool, a deterministic toy agent, and controlled mutations.
+cases_dir: cases
+pools:
+  - pools/synthetic_science_pool.yaml
+experts_dir: experts
+agent:
+  kind: toy
+  # Static component inventory; attached to cases that do not declare their own AgentSpec.
+  spec: agents/toy-science-agent.yaml
+# Approved variants (proposed by `kestrel variants propose`, edited and approved by the
+# maintainers; every approval/edit is in variants/toy-science-agent.variants.yaml.log.jsonl).
+# 'dev' variants may be inspected while developing methods; 'heldout' ones must not be used
+# to tune any designer or threshold. The 7 original mutations keep their pre-M1 splits.
+variants_file: variants/toy-science-agent.variants.yaml
+# Pre-declared effect size |mean score change|. Fixed before any results were inspected.
+detection_threshold: 0.1
+designers:
+  - deterministic-template
+  - kestrel-composer-v0
+  - expert-import
+  - generic-llm
+  - benchmark-agent
+  - autoscibench
+  - evalbuilder

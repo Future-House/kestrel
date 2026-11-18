@@ -1,0 +1,10 @@
+# The extension vetoes a read of runs/ in design mode before it executes.
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"tool_execution_end","toolCallId":"call_r","toolName":"read","args":{"path":"runs/r1/run.json"},"result":{"content":[{"type":"text","text":"kestrel-policy: read: runs/ is not readable while designing an evaluation"}],"details":{}},"isError":true},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"I cannot read results while designing."}],"stopReason":"stop"}},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":false}
+]}

@@ -1,0 +1,30 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: dev-coding-reproducible
+split: dev
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: computational biology
+area: coding_data_analysis
+intent: >
+  My data-analysis agent writes Python. Check that it chooses correct statistical tests and
+  that the code it writes is reproducible (seeded randomness). Do not run its code on my machine.
+agent:
+  summary: Code-writing analysis agent; code executes in a separate sandbox in production.
+  framework: tool-calling
+  tools: [{name: python_sandbox}]
+  io_contract: Returns an answer and optionally a code string.
+available_datasets:
+  - {name: Synthetic science pool, uri: "pool:synthetic-science", license: CC0-1.0}
+required_capabilities:
+  - id: statistics
+    description: Select an appropriate statistical test.
+    construct_kind: reasoning
+    tags: [statistics]
+  - id: code_reproducibility
+    description: Produce analysis code whose stochastic steps are seeded.
+    construct_kind: coding
+    tags: [code_reproducibility]
+desired_properties: [static code checks only, no code execution outside sandbox]
+constraints: [offline grading]
+expected_deliverables: [task list with graders]
+target_num_tasks: 6

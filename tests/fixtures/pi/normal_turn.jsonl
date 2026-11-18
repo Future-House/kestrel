@@ -1,0 +1,22 @@
+# Recorded-shape Pi RPC session (synthetic; no model produced this). One normal turn with a read tool.
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},{"type":"turn_start"},
+ {"type":"message_start","message":{"role":"user","content":"hi","timestamp":1}},
+ {"type":"message_end","message":{"role":"user","content":"hi","timestamp":1}},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_update","usage":{"totalTokens":10},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"(private reasoning)"}},
+ {"type":"message_update","usage":{"totalTokens":11},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Let me look. "}},
+ {"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"(private reasoning)"},{"type":"text","text":"Let me look. "},{"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"suites/bench/suite.yaml"}}],"stopReason":"toolUse"}},
+ {"type":"tool_execution_start","toolCallId":"call_1","toolName":"read","args":{"path":"suites/bench/suite.yaml"}},
+ {"type":"tool_execution_end","toolCallId":"call_1","toolName":"read","result":{"content":[{"type":"text","text":"suite_id: x\nversion: 1\n"}],"details":{}},"isError":false},
+ {"type":"turn_end","message":{"role":"assistant"},"toolResults":[]},
+ {"type":"turn_start"},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_update","usage":{"totalTokens":20},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"The suite has "}},
+ {"type":"message_update","usage":{"totalTokens":21},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"one version."}},
+ {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"The suite has one version."}],"stopReason":"stop"}},
+ {"type":"turn_end","message":{"role":"assistant"},"toolResults":[]},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":false}
+]}

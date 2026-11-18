@@ -1,0 +1,44 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: dev-expdesign-controls
+split: dev
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: cell biology
+area: experimental_design
+intent: >
+  My agent reviews proposed wet-lab experiments. I want to know whether it catches missing
+  negative and positive controls and whether it recommends appropriate statistical tests.
+agent:
+  summary: Experimental-design critique agent built on a custom Python loop.
+  framework: custom
+  tools: []
+  io_contract: Text in, text critique out.
+available_datasets:
+  - {name: Synthetic science pool, uri: "pool:synthetic-science", license: CC0-1.0}
+required_capabilities:
+  - id: experimental_controls
+    description: Identify missing or inadequate experimental controls.
+    construct_kind: reasoning
+    tags: [experimental_controls]
+  - id: statistics
+    description: Select an appropriate statistical test for a described design.
+    construct_kind: reasoning
+    tags: [statistics]
+desired_properties: [measures reasoning not recall, includes designs with adequate controls as negatives]
+constraints: [offline grading]
+expected_deliverables: [task list with graders]
+# Criteria with `check` compile to deterministic metrics (accept.<id>); without one they
+# need an expert label and report missing_label.
+acceptance_criteria:
+  - id: ac-1
+    description: Includes at least one design whose controls are adequate.
+    source: synthetic_fixture
+    check: {kind: task_predicate_count, where: {family: control_identification, tags: adequate_controls}, value: 1}
+  - id: ac-2
+    description: Every task is graded offline (no judge needed).
+    source: synthetic_fixture
+    check: {kind: metric_threshold, metric: exec.offline_gradable_rate, op: ">=", value: 1.0}
+  - id: ac-3
+    description: Statistics tasks are realistic for a wet-lab biologist.
+    source: synthetic_fixture
+target_num_tasks: 6

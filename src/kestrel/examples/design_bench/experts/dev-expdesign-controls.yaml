@@ -1,0 +1,16 @@
+# FORMAT EXAMPLE ONLY — written by Kestrel maintainers to exercise the expert-import path.
+# This is NOT a manually curated expert evaluation and must not be reported as one.
+title: Placeholder curated evaluation (format example)
+constructs:
+  - {id: c-controls, name: experimental_controls, capability_ids: [experimental_controls], construct_kind: reasoning}
+  - {id: c-stats, name: statistics, capability_ids: [statistics], construct_kind: reasoning}
+tasks:
+  - {pool_item: synthetic-science/ci-01, construct_ids: [c-controls]}
+  - {pool_item: synthetic-science/ci-02, construct_ids: [c-controls]}
+  - {pool_item: synthetic-science/ci-03, construct_ids: [c-controls]}
+  - {pool_item: synthetic-science/st-01, construct_ids: [c-stats]}
+  - {pool_item: synthetic-science/st-02, construct_ids: [c-stats]}
+generation:
+  manual_interventions: 1
+  notes: Synthetic placeholder for the expert-import interface.
+known_gaps: ["Placeholder; replace with a real expert-curated evaluation."]

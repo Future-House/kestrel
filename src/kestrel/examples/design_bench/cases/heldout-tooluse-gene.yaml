@@ -1,0 +1,32 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: heldout-tooluse-gene
+split: heldout
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: genomics
+area: tool_use
+intent: >
+  My genomics agent calls database tools. I need to know whether it passes correct
+  identifiers (e.g. NCBI taxonomy IDs rather than common names) and whether it verifies
+  evidence it cites from the literature.
+agent:
+  summary: Tool-calling genomics assistant with a gene lookup tool.
+  framework: aviary-ldp
+  tools: [{name: gene_lookup, description: "gene_lookup(symbol, taxon_id)"}]
+  io_contract: Aviary environment with tool calls; final answer via submit tool.
+available_datasets:
+  - {name: Synthetic science pool, uri: "pool:synthetic-science", license: CC0-1.0}
+available_tools: [{name: gene_lookup}]
+required_capabilities:
+  - id: tool_arguments
+    description: Call scientific tools with correctly typed and normalized arguments.
+    construct_kind: tool_use
+    tags: [tool_arguments]
+  - id: evidence_verification
+    description: Verify that cited evidence supports a claim.
+    construct_kind: reasoning
+    tags: [evidence_verification]
+desired_properties: [tool-call level grading]
+constraints: [offline grading]
+expected_deliverables: [task list with graders]
+target_num_tasks: 6

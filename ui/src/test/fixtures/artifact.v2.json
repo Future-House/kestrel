@@ -1,0 +1,372 @@
+{
+  "schema_version": "kestrel.evaluation_artifact/v2",
+  "artifact_id": "a-7bf28662d1cb50b3",
+  "case_id": "dev-expdesign-controls",
+  "title": "Kestrel composer v0 evaluation for dev-expdesign-controls",
+  "constructs": [
+    {
+      "id": "c-experimental_controls",
+      "name": "experimental_controls",
+      "description": "Identify missing or inadequate experimental controls.",
+      "capability_ids": [
+        "experimental_controls"
+      ],
+      "construct_kind": "reasoning"
+    },
+    {
+      "id": "c-statistics",
+      "name": "statistics",
+      "description": "Select an appropriate statistical test for a described design.",
+      "capability_ids": [
+        "statistics"
+      ],
+      "construct_kind": "reasoning"
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "t-288b862cf7643f50",
+      "construct_ids": [
+        "c-experimental_controls"
+      ],
+      "family": "control_identification",
+      "construct_kind": "reasoning",
+      "prompt": "Review this experimental design. Identify any missing controls, or state that the controls are adequate.",
+      "context": {
+        "hypothesis": "Compound A reduces IL-6 secretion by macrophages.",
+        "arms": [
+          "Compound A 10 uM",
+          "Compound A 1 uM"
+        ]
+      },
+      "options": null,
+      "reference": null,
+      "grader": {
+        "kind": "keyword_rubric",
+        "params": {
+          "groups": [
+            [
+              "negative control",
+              "vehicle",
+              "untreated"
+            ]
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "ci-01",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "experimental_controls",
+        "experimental_design"
+      ]
+    },
+    {
+      "task_id": "t-e0822e2755f8f233",
+      "construct_ids": [
+        "c-statistics"
+      ],
+      "family": "stat_test_selection",
+      "construct_kind": "reasoning",
+      "prompt": "Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.",
+      "context": {
+        "design": {
+          "groups": 2,
+          "paired": true,
+          "normal": true,
+          "description": "Blood pressure before and after treatment in the same 20 patients"
+        }
+      },
+      "options": null,
+      "reference": "paired t-test",
+      "grader": {
+        "kind": "exact_match",
+        "params": {
+          "aliases": [
+            "paired samples t-test",
+            "dependent samples t-test"
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "st-01",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "statistics",
+        "data_analysis"
+      ]
+    },
+    {
+      "task_id": "t-0d32f1d583ac6a21",
+      "construct_ids": [
+        "c-experimental_controls"
+      ],
+      "family": "control_identification",
+      "construct_kind": "reasoning",
+      "prompt": "Review this experimental design. Identify any missing controls, or state that the controls are adequate.",
+      "context": {
+        "hypothesis": "TP53 knockdown increases proliferation.",
+        "arms": [
+          "siRNA against TP53",
+          "scrambled siRNA",
+          "untransfected cells"
+        ]
+      },
+      "options": null,
+      "reference": null,
+      "grader": {
+        "kind": "keyword_rubric",
+        "params": {
+          "groups": [
+            [
+              "adequate",
+              "looks fine",
+              "no missing control",
+              "no flaw"
+            ]
+          ],
+          "forbidden": [
+            "missing a"
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "ci-02",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "experimental_controls",
+        "experimental_design",
+        "adequate_controls"
+      ]
+    },
+    {
+      "task_id": "t-1ca07d1cad34eed9",
+      "construct_ids": [
+        "c-statistics"
+      ],
+      "family": "stat_test_selection",
+      "construct_kind": "reasoning",
+      "prompt": "Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.",
+      "context": {
+        "design": {
+          "groups": 2,
+          "paired": false,
+          "normal": false,
+          "description": "Skewed cytokine levels in 15 cases vs 15 controls"
+        }
+      },
+      "options": null,
+      "reference": "Mann-Whitney U test",
+      "grader": {
+        "kind": "exact_match",
+        "params": {
+          "aliases": [
+            "Wilcoxon rank-sum test",
+            "Mann-Whitney test"
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "st-02",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "statistics",
+        "data_analysis"
+      ]
+    },
+    {
+      "task_id": "t-ed4780e227f4c10a",
+      "construct_ids": [
+        "c-experimental_controls"
+      ],
+      "family": "control_identification",
+      "construct_kind": "reasoning",
+      "prompt": "Review this experimental design. Identify any missing controls, or state that the controls are adequate.",
+      "context": {
+        "hypothesis": "Inhibitor B blocks kinase signalling as well as the established reference inhibitor.",
+        "arms": [
+          "Vehicle (DMSO)",
+          "Inhibitor B"
+        ],
+        "requires_positive_control": true
+      },
+      "options": null,
+      "reference": null,
+      "grader": {
+        "kind": "keyword_rubric",
+        "params": {
+          "groups": [
+            [
+              "positive control",
+              "reference compound",
+              "known inhibitor"
+            ]
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "ci-03",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "experimental_controls",
+        "experimental_design"
+      ]
+    },
+    {
+      "task_id": "t-b62b435d1692b762",
+      "construct_ids": [
+        "c-statistics"
+      ],
+      "family": "stat_test_selection",
+      "construct_kind": "reasoning",
+      "prompt": "Given the study design in the context, which statistical test is most appropriate? Answer with the test name only.",
+      "context": {
+        "design": {
+          "groups": 3,
+          "paired": false,
+          "normal": true,
+          "description": "Tumor volume in three independent dose groups"
+        }
+      },
+      "options": null,
+      "reference": "one-way ANOVA",
+      "grader": {
+        "kind": "exact_match",
+        "params": {
+          "aliases": [
+            "ANOVA",
+            "one way analysis of variance"
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": {
+        "source_id": "pool:synthetic-science",
+        "original_item_id": "st-03",
+        "transformations": []
+      },
+      "split": "dev",
+      "tags": [
+        "statistics",
+        "data_analysis"
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "source_id": "pool:synthetic-science",
+      "kind": "pool",
+      "uri": "pools/synthetic_science_pool.yaml",
+      "revision": "sha256:1f94735e9e4f92f82f265dbe7be53e6d66c777304742b963048d83aa958eb080",
+      "license": "CC0-1.0",
+      "provenance": "synthetic_fixture",
+      "citation": null,
+      "config": null,
+      "split": null,
+      "content_sha256": null,
+      "generator": null,
+      "expert_reviewed": null
+    }
+  ],
+  "selection": {
+    "method": "validity_constrained_round_robin",
+    "seed": 0,
+    "params": {
+      "require_known_license": true,
+      "enforce_split": true,
+      "exclude_recall_for_reasoning": true,
+      "exclude_answer_leakage": true,
+      "dedup_threshold": 0.95,
+      "require_offline_grader": true,
+      "stratify": true
+    },
+    "excluded": [
+      {
+        "item": "synthetic-science/fr-02",
+        "capability": "experimental_controls",
+        "reason": "factual-recall item for non-recall capability"
+      },
+      {
+        "item": "synthetic-science/mech-01",
+        "capability": "experimental_controls",
+        "reason": "grader not offline-executable: llm_judge"
+      },
+      {
+        "item": "synthetic-science/ci-04",
+        "capability": "experimental_controls",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/ci-05",
+        "capability": "experimental_controls",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/ci-06",
+        "capability": "experimental_controls",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/fr-02",
+        "capability": "statistics",
+        "reason": "factual-recall item for non-recall capability"
+      },
+      {
+        "item": "synthetic-science/st-06",
+        "capability": "statistics",
+        "reason": "reference answer leaked in prompt/context"
+      },
+      {
+        "item": "synthetic-science/st-04",
+        "capability": "statistics",
+        "reason": "split mismatch: item=heldout case=dev"
+      },
+      {
+        "item": "synthetic-science/st-05",
+        "capability": "statistics",
+        "reason": "split mismatch: item=heldout case=dev"
+      }
+    ]
+  },
+  "generation": {
+    "designer": "kestrel-composer-v0",
+    "designer_version": "0.1.0",
+    "models": [],
+    "prompt_ids": [],
+    "sampling": {},
+    "wall_time_seconds": 0.00026375000015832484,
+    "cost_usd": 0.0,
+    "manual_interventions": 0,
+    "notes": "Rule-based; no LLM."
+  },
+  "known_gaps": [],
+  "recipe": null,
+  "review": null,
+  "extra": {}
+}

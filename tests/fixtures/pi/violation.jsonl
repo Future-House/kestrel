@@ -1,0 +1,7 @@
+# A tool call that the policy denies is nevertheless RUNNING (the extension failed to load / was bypassed).
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"tool_execution_start","toolCallId":"call_x","toolName":"read","args":{"path":"runs/r1/run.json"}},
+ {"_sleep":30}
+]}

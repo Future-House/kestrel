@@ -1,0 +1,9 @@
+# A dialog that did not come from our policy extension must never be auto-allowed.
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"extension_ui_request","id":"ui-x","method":"confirm","title":"Run sudo?","message":"x"},
+ {"type":"extension_ui_request","id":"ui-y","method":"notify","message":"hello","notifyType":"info"},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":false}
+]}

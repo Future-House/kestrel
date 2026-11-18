@@ -1,0 +1,17 @@
+# The policy extension asks (select with a JSON title); the user's answer arrives as extension_ui_response.
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"I will write a case."}],"stopReason":"toolUse"}},
+ {"type":"tool_execution_start","toolCallId":"call_w","toolName":"write","args":{"path":"suites/bench/cases/new.yaml","content":"case_id: new\n"}},
+ {"type":"extension_ui_request","id":"ui-1","method":"select","title":"{\"kestrel_permission\":{\"kind\":\"write\",\"summary\":\"Create suites/bench/cases/new.yaml\",\"cost\":null}}","options":["allow","deny"],"timeout":600000}
+]}
+{"expect":"extension_ui_response","emit":[
+ {"_write":{"path":"suites/bench/cases/new.yaml","text":"case_id: new\n"}},
+ {"type":"tool_execution_end","toolCallId":"call_w","toolName":"write","result":{"content":[{"type":"text","text":"Wrote 13 bytes"}],"details":{}},"isError":false},
+ {"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending"}},
+ {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Written; please review it."}],"stopReason":"stop"}},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":false}
+]}

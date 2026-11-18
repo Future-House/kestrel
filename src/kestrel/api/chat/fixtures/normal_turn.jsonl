@@ -1,0 +1,9 @@
+# RECORDED REPLAY (synthetic): a normal turn that reads two files, streams an answer, and finishes.
+# No model produced this text; it exists to exercise the UI and the protocol.
+{"type":"tool_call","turn_id":"$turn","id":"c1","name":"read","args_summary":"suites/bench/agents/toy-science-agent.yaml","state":"running","result_summary":null}
+{"type":"tool_call","turn_id":"$turn","id":"c1","name":"read","args_summary":"suites/bench/agents/toy-science-agent.yaml","state":"done","result_summary":"82 lines"}
+{"type":"assistant_delta","turn_id":"$turn","message_id":"m1","text":"The AgentSpec lists "}
+{"type":"assistant_delta","turn_id":"$turn","message_id":"m1","text":"nine components. "}
+{"type":"assistant_delta","turn_id":"$turn","message_id":"m1","text":"Each is claimed to support a capability, so each can be ablated as a variant."}
+{"type":"assistant_message","turn_id":"$turn","message_id":"m1","text":"The AgentSpec lists nine components. Each is claimed to support a capability, so each can be ablated as a variant."}
+{"type":"turn_end","turn_id":"$turn","reason":"complete"}

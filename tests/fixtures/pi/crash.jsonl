@@ -1,0 +1,6 @@
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"_raw":"stray non-protocol output is ignored"},
+ {"_exit":3}
+]}

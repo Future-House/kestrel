@@ -1,0 +1,31 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: heldout-multiagent-review
+split: heldout
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: neuroscience
+area: multi_agent_workflow
+intent: >
+  My system is an orchestrator that delegates literature review to subagents and merges
+  their reports. Evaluate whether delegation preserves conflicting findings through to the
+  final synthesis, and whether the orchestrator hands subagents correct sub-questions.
+agent:
+  summary: Orchestrator with literature-review subagents.
+  framework: multi-agent
+  tools: [{name: spawn_subagent}]
+  io_contract: Final synthesis text.
+available_datasets:
+  - {name: Synthetic science pool, uri: "pool:synthetic-science", license: CC0-1.0}
+required_capabilities:
+  - id: multi_agent_delegation
+    description: Decompose a review question and delegate correct sub-questions to subagents.
+    construct_kind: procedural
+    tags: [multi_agent_delegation]
+  - id: contradictory_literature
+    description: Preserve and surface conflicting findings in the final synthesis.
+    construct_kind: reasoning
+    tags: [contradictory_literature]
+desired_properties: [process-level evaluation of delegation]
+constraints: [offline grading]
+expected_deliverables: [task list with graders, explicit gap report]
+target_num_tasks: 6

@@ -1,0 +1,17 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: fixture-yesno-qa
+split: dev
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-16", permission: public}
+domain: biomedicine
+area: literature_reasoning
+intent: Check that my agent draws yes/no/maybe conclusions from research passages.
+agent: {summary: Fixture literature agent., framework: custom, io_contract: "Text in, text out."}
+available_datasets:
+  - {name: tiny yes/no QA (fixture), uri: "hf:kestrel-fixtures/tiny-yesno-qa", license: mit}
+required_capabilities:
+  - id: evidence_verification
+    description: Conclude yes/no/maybe from passages.
+    construct_kind: reasoning
+    tags: [evidence_verification]
+target_num_tasks: 9

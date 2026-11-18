@@ -1,0 +1,23 @@
+{
+ "card_data": {
+  "license": "mit",
+  "task_categories": [
+   "question-answering"
+  ]
+ },
+ "files": [
+  {
+   "path": "README.md",
+   "size": null
+  },
+  {
+   "path": "data/train.jsonl",
+   "size": 4881
+  }
+ ],
+ "gated": false,
+ "license": "mit",
+ "private": false,
+ "repo_id": "kestrel-fixtures/tiny-yesno-qa",
+ "sha": "415e090e1e6d924158a1c2c3e6e15cf38ee7eb13"
+}

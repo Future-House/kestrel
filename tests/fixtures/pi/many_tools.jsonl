@@ -1,0 +1,15 @@
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}},
+ {"type":"agent_start"},
+ {"type":"tool_execution_start","toolCallId":"c1","toolName":"ls","args":{"path":"suites"}},
+ {"type":"tool_execution_end","toolCallId":"c1","toolName":"ls","result":{"content":[{"type":"text","text":"bench"}]},"isError":false},
+ {"type":"tool_execution_start","toolCallId":"c2","toolName":"ls","args":{"path":"suites"}},
+ {"type":"tool_execution_end","toolCallId":"c2","toolName":"ls","result":{"content":[{"type":"text","text":"bench"}]},"isError":false},
+ {"type":"tool_execution_start","toolCallId":"c3","toolName":"ls","args":{"path":"suites"}}
+]}
+{"expect":"abort","emit":[
+ {"id":"$id","type":"response","command":"abort","success":true},
+ {"type":"tool_execution_end","toolCallId":"c3","toolName":"ls","result":{"content":[{"type":"text","text":"bench"}]},"isError":false},
+ {"type":"agent_end","messages":[],"willRetry":false},
+ {"type":"agent_settled","aborted":true}
+]}

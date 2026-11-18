@@ -1,0 +1,9 @@
+# Builder demo suite (M3.5). One design request about a PUBLIC dataset. The request text was
+# written by the Kestrel maintainers for this demo; no fellow data. Nothing here has been run.
+suite_id: kestrel-builder-demo
+version: 0.1.0
+provenance: public_dataset
+cases_dir: cases
+experts_dir: null
+designers: [kestrel-builder]
+detection_threshold: 0.1

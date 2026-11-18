@@ -1,0 +1,3 @@
+{"expect":"prompt","emit":[
+ {"id":"$id","type":"response","command":"prompt","success":false,"error":"No model configured. Run pi auth."}
+]}

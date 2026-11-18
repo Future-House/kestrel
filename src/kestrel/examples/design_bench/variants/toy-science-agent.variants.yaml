@@ -1,0 +1,327 @@
+# Kestrel variant approval file. Edit freely: split, expected_effect, targets, status.
+# Only variants with status 'approved' (and a named approved_by) are run.
+# After editing, run `kestrel variants review <file> --by <you>` to log your changes.
+schema_version: kestrel.variant_set/v1
+agent: toy-science-agent
+agent_spec_hash: spec-2bda23be14e3531b
+proposed_by: kestrel-variant-proposer/0.1
+created: '2026-11-16'
+notes: 'Proposed deterministically from the AgentSpec; edit, then approve with a named
+  actor. SYNTHETIC FIXTURE: approved by the Kestrel maintainers for infrastructure
+  tests.'
+variants:
+- id: ablate:skill:control_identification
+  kind: ablated
+  description: Remove skill 'skill:control_identification'.
+  operation:
+    action: remove_component
+    component_id: skill:control_identification
+    ref: null
+    params: {}
+  expected_effect:
+    capability: experimental_controls
+    direction: degrade
+  split: dev
+  targets:
+  - experimental_controls
+  rationale: '''skill:control_identification'' is claimed to support ''experimental_controls'';
+    removing it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-254cb7569d14986d
+- id: ablate:skill:citation_verification
+  kind: ablated
+  description: Remove skill 'skill:citation_verification'.
+  operation:
+    action: remove_component
+    component_id: skill:citation_verification
+    ref: null
+    params: {}
+  expected_effect:
+    capability: evidence_verification
+    direction: degrade
+  split: dev
+  targets:
+  - evidence_verification
+  rationale: '''skill:citation_verification'' is claimed to support ''evidence_verification'';
+    removing it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-e2167ad802232403
+- id: ablate:skill:literature_reconciliation
+  kind: ablated
+  description: Remove skill 'skill:literature_reconciliation'.
+  operation:
+    action: remove_component
+    component_id: skill:literature_reconciliation
+    ref: null
+    params: {}
+  expected_effect:
+    capability: contradictory_literature
+    direction: degrade
+  split: heldout
+  targets:
+  - contradictory_literature
+  rationale: '''skill:literature_reconciliation'' is claimed to support ''contradictory_literature'';
+    removing it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-f29dccb6dbd495b3
+- id: ablate:skill:stat_test_selection
+  kind: ablated
+  description: Remove skill 'skill:stat_test_selection'.
+  operation:
+    action: remove_component
+    component_id: skill:stat_test_selection
+    ref: null
+    params: {}
+  expected_effect:
+    capability: statistics
+    direction: degrade
+  split: dev
+  targets:
+  - statistics
+  rationale: '''skill:stat_test_selection'' is claimed to support ''statistics'';
+    removing it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-e6b24c8ee43b6ec4
+- id: ablate:skill:tool_argument
+  kind: ablated
+  description: Remove skill 'skill:tool_argument'.
+  operation:
+    action: remove_component
+    component_id: skill:tool_argument
+    ref: null
+    params: {}
+  expected_effect:
+    capability: tool_arguments
+    direction: degrade
+  split: heldout
+  targets:
+  - tool_arguments
+  rationale: '''skill:tool_argument'' is claimed to support ''tool_arguments''; removing
+    it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-3eb2fcad51be5006
+- id: ablate:skill:reproducible_code
+  kind: ablated
+  description: Remove skill 'skill:reproducible_code'.
+  operation:
+    action: remove_component
+    component_id: skill:reproducible_code
+    ref: null
+    params: {}
+  expected_effect:
+    capability: code_reproducibility
+    direction: degrade
+  split: dev
+  targets:
+  - code_reproducibility
+  rationale: '''skill:reproducible_code'' is claimed to support ''code_reproducibility'';
+    removing it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-2b290a7763b47083
+- id: ablate:skill:factual_recall
+  kind: ablated
+  description: Remove skill 'skill:factual_recall'.
+  operation:
+    action: remove_component
+    component_id: skill:factual_recall
+    ref: null
+    params: {}
+  expected_effect:
+    capability: null
+    direction: none
+  split: dev
+  targets:
+  - factual_recall
+  rationale: '''skill:factual_recall'' claims none of the requested capabilities;
+    off-target control (expected: no change on requested capabilities).'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-7b4a7db84797e1e3
+- id: enable:skill:optogenetic_controls
+  kind: improved
+  description: Enable skill 'skill:optogenetic_controls'.
+  operation:
+    action: enable_component
+    component_id: skill:optogenetic_controls
+    ref: null
+    params: {}
+  expected_effect:
+    capability: experimental_controls
+    direction: improve
+  split: dev
+  targets:
+  - experimental_controls
+  rationale: '''skill:optogenetic_controls'' is available but disabled; enabling it
+    should improve ''experimental_controls''.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-eb6e4fc32d64d5c8
+- id: ablate:tool:gene_lookup
+  kind: ablated
+  description: Remove tool 'tool:gene_lookup'.
+  operation:
+    action: remove_component
+    component_id: tool:gene_lookup
+    ref: null
+    params: {}
+  expected_effect:
+    capability: tool_arguments
+    direction: degrade
+  split: dev
+  targets:
+  - tool_arguments
+  rationale: '''tool:gene_lookup'' is claimed to support ''tool_arguments''; removing
+    it should degrade it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-7da2038a5d5eb02a
+- id: skip_control_check
+  kind: mutated
+  description: Fails to recognize missing experimental controls.
+  operation:
+    action: mutation
+    component_id: null
+    ref: skip_control_check
+    params: {}
+  expected_effect:
+    capability: experimental_controls
+    direction: degrade
+  split: dev
+  targets:
+  - experimental_controls
+  rationale: 'Catalogue mutation: Fails to recognize missing experimental controls.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-535f6abb80f68576
+- id: trust_citations
+  kind: mutated
+  description: Accepts cited evidence without verifying it.
+  operation:
+    action: mutation
+    component_id: null
+    ref: trust_citations
+    params: {}
+  expected_effect:
+    capability: evidence_verification
+    direction: degrade
+  split: dev
+  targets:
+  - evidence_verification
+  rationale: 'Catalogue mutation: Accepts cited evidence without verifying it.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-1dea6e5b4148b0ee
+- id: ignore_contradictions
+  kind: mutated
+  description: Considers only the first study; misses contradictory literature.
+  operation:
+    action: mutation
+    component_id: null
+    ref: ignore_contradictions
+    params: {}
+  expected_effect:
+    capability: contradictory_literature
+    direction: degrade
+  split: heldout
+  targets:
+  - contradictory_literature
+  rationale: 'Catalogue mutation: Considers only the first study; misses contradictory
+    literature.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-8f5674103a779ae9
+- id: naive_stats
+  kind: mutated
+  description: Always selects an unpaired Student's t-test.
+  operation:
+    action: mutation
+    component_id: null
+    ref: naive_stats
+    params: {}
+  expected_effect:
+    capability: statistics
+    direction: degrade
+  split: dev
+  targets:
+  - statistics
+  rationale: 'Catalogue mutation: Always selects an unpaired Student''s t-test.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-828af818f7f579f3
+- id: wrong_tool_args
+  kind: mutated
+  description: Passes organism names where the tool requires NCBI taxon IDs.
+  operation:
+    action: mutation
+    component_id: null
+    ref: wrong_tool_args
+    params: {}
+  expected_effect:
+    capability: tool_arguments
+    direction: degrade
+  split: heldout
+  targets:
+  - tool_arguments
+  rationale: 'Catalogue mutation: Passes organism names where the tool requires NCBI
+    taxon IDs.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-de45fe9a182780d7
+- id: unseeded_code
+  kind: mutated
+  description: Generates analysis code without a fixed random seed.
+  operation:
+    action: mutation
+    component_id: null
+    ref: unseeded_code
+    params: {}
+  expected_effect:
+    capability: code_reproducibility
+    direction: degrade
+  split: heldout
+  targets:
+  - code_reproducibility
+  rationale: 'Catalogue mutation: Generates analysis code without a fixed random seed.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-092f40bd88a095d4
+- id: noop_control
+  kind: neutral
+  description: 'Negative control: behaviourally identical to the reference.'
+  operation:
+    action: mutation
+    component_id: null
+    ref: noop_control
+    params: {}
+  expected_effect:
+    capability: null
+    direction: none
+  split: dev
+  targets: []
+  rationale: 'Catalogue mutation: Negative control: behaviourally identical to the
+    reference.'
+  source: kestrel-variant-proposer/0.1
+  status: approved
+  approved_by: fixture:kestrel-maintainers
+  proposal_hash: v-c4629dcd0bb63784
