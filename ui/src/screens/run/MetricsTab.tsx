@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { Label } from '@feathers/components/label';
 import {
   Select,
@@ -16,14 +16,13 @@ import {
   TableRow,
 } from '@feathers/components/table';
 import { Tabs, TabsList, TabsTrigger } from '@feathers/components/tabs';
-import { SplitBadge } from '@/components/Badges';
-import { Section } from '@/components/Layout';
 import { MetricValue, SummaryValue } from '@/components/MetricValue';
 import { StatusChip } from '@/components/StatusChip';
 import {
   caseRows,
   casesInSplit,
   dimensionLabel,
+  filterMetricGroups,
   metricSummary,
   perCaseMetrics,
   type MetricMeta,
@@ -42,7 +41,7 @@ export function StatusLegend() {
       <StatusChip tone="info" label="awaiting label" />
       <span className="text-muted-foreground">expert label missing</span>
       <StatusChip tone="bad" label="error" />
-      <span className="text-muted-foreground">↑ higher is better · ↓ lower is better</span>
+      <span className="text-muted-foreground">↑ higher is better / ↓ lower is better</span>
     </div>
   );
 }
@@ -57,14 +56,14 @@ function MetricHeaderCell({ m }: { m: MetricMeta }) {
         : 'lower is better';
   return (
     <TableCell className="align-top whitespace-normal">
-      <code className="font-mono text-xs">{m.metric_id}</code> <span aria-hidden>{dir}</span>
+      <code className="font-mono">{m.metric_id}</code> <span aria-hidden>{dir}</span>
       <span className="sr-only">({dirSr})</span>
       <div className="text-xs text-muted-foreground">
-        {m.tier} · {m.method}
+        {m.tier} / {m.method}
         {m.versions.length > 1 ? (
           <StatusChip tone="warn" label={`versions ${m.versions.join('/')}`} className="ml-1" />
         ) : (
-          ` · v${m.versions[0]}`
+          ` / v${m.versions[0]}`
         )}
       </div>
     </TableCell>
@@ -76,15 +75,26 @@ function DesignerHeads({ run }: { run: Run }) {
     <>
       {run.config.designers.map(d => (
         <TableHead key={d} className="align-bottom whitespace-normal">
-          <code className="font-mono text-xs">{d}</code>
+          <code className="font-mono">{d}</code>
         </TableHead>
       ))}
     </>
   );
 }
 
-export function SummaryTables({ run, split }: { run: Run; split: SplitFilter }) {
-  const groups = useMemo(() => metricSummary(run, casesInSplit(run, split)), [run, split]);
+export function SummaryTables({
+  run,
+  split,
+  keep,
+}: {
+  run: Run;
+  split: SplitFilter;
+  keep?: (m: MetricMeta) => boolean;
+}) {
+  const groups = useMemo(() => {
+    const all = metricSummary(run, casesInSplit(run, split));
+    return keep ? filterMetricGroups(all, keep) : all;
+  }, [run, split, keep]);
   if (casesInSplit(run, split).length === 0)
     return <p className="text-sm">No cases in this split.</p>;
   return (
@@ -118,8 +128,19 @@ export function SummaryTables({ run, split }: { run: Run; split: SplitFilter }) 
   );
 }
 
-export function PerCaseTables({ run, caseId }: { run: Run; caseId: string }) {
-  const groups = useMemo(() => perCaseMetrics(run, caseId), [run, caseId]);
+export function PerCaseTables({
+  run,
+  caseId,
+  keep,
+}: {
+  run: Run;
+  caseId: string;
+  keep?: (m: MetricMeta) => boolean;
+}) {
+  const groups = useMemo(() => {
+    const all = perCaseMetrics(run, caseId);
+    return keep ? filterMetricGroups(all, keep) : all;
+  }, [run, caseId, keep]);
   return (
     <div className="space-y-6">
       {groups.map(g => (
@@ -212,39 +233,6 @@ export function CasePicker({
           ))}
         </SelectContent>
       </Select>
-    </div>
-  );
-}
-
-export function MetricsTab({ run }: { run: Run }) {
-  const cases = caseRows(run);
-  const [split, setSplit] = useState<SplitFilter>('all');
-  const [caseId, setCaseId] = useState(cases[0]?.case_id ?? '');
-  const current = cases.find(c => c.case_id === caseId);
-  return (
-    <div className="space-y-4">
-      <StatusLegend />
-      <Section
-        title="Summary across cases"
-        id="metric-summary"
-        description="Mean of computed per-case values; n = cases with a computed value / cases where the metric was evaluated (case-specific metrics such as acceptance criteria exist only for their case). n/a, awaiting-label, and errored cases are listed separately and never averaged in as zero."
-        actions={<SplitPicker value={split} onChange={setSplit} label="Cases in summary" />}
-      >
-        <SummaryTables run={run} split={split} />
-      </Section>
-      <Section
-        title="Per case"
-        id="metric-per-case"
-        description={
-          <span className="inline-flex items-center gap-2">
-            Raw metric results for one case.
-            {current ? <SplitBadge split={current.split} what="case" /> : null}
-          </span>
-        }
-        actions={<CasePicker run={run} value={caseId} onChange={setCaseId} id="metrics-case" />}
-      >
-        {caseId ? <PerCaseTables run={run} caseId={caseId} /> : <p>No cases.</p>}
-      </Section>
     </div>
   );
 }

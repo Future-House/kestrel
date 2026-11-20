@@ -1,7 +1,7 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { ChatPanelView } from '@/components/chat/ChatPanel';
+import { ChatPanelView, ChatToolbar } from '@/components/chat/ChatPanel';
 import type { UseChat } from '@/components/chat/useChat';
 import { chatReducer, initialChatState, type ChatCapabilities, type ChatSessionInfo } from '@/data';
 import { replayEvents, SCENARIOS } from '@/test/workspaceFixtures';
@@ -16,9 +16,9 @@ const caps: ChatCapabilities = {
 const info: ChatSessionInfo = {
   session_id: 's-test',
   engine: 'replay',
-  mode: 'design',
+  mode: 'workspace',
   live: false,
-  mode_label: 'Design mode: can read suites (dev variants only)',
+  mode_label: 'Can read recorded runs, traces, grades, and resource use',
   scenarios: [...SCENARIOS],
   limits: caps.limits,
 };
@@ -46,7 +46,17 @@ function chatWith(events: ReturnType<typeof replayEvents>, over: Partial<UseChat
 }
 
 describe('chat transcript from recorded fixtures', () => {
-  it('normal turn: user message, tool card, streamed answer, turn end', () => {
+  it('shows a loader before the first tool call and removes it when the call arrives', () => {
+    const events = replayEvents('normal_turn');
+    const { rerender } = render(<ChatPanelView chat={chatWith(events.slice(0, 1))} />);
+    expect(screen.getByRole('status', { name: 'Assistant is working' })).toBeInTheDocument();
+    rerender(<ChatPanelView chat={chatWith(events.slice(0, 2))} />);
+    expect(screen.queryByRole('status', { name: 'Assistant is working' })).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Tool call read' })).toBeInTheDocument();
+    expect(screen.queryByText('You')).not.toBeInTheDocument();
+  });
+
+  it('normal turn: tool calls and the final answer appear in the transcript', () => {
     render(
       <ChatPanelView
         chat={chatWith(replayEvents('normal_turn', { text: 'what is in the spec?' }))}
@@ -58,8 +68,13 @@ describe('chat transcript from recorded fixtures', () => {
     expect(tool).toHaveAttribute('data-state', 'done');
     expect(within(log).getByText(/lists nine components/)).toBeInTheDocument();
     expect(within(log).getByLabelText('Turn finished')).toBeInTheDocument();
-    expect(screen.getByText('Replay (no model)')).toBeInTheDocument();
-    expect(screen.getByText('Design mode')).toBeInTheDocument();
+    expect(screen.queryByText('Design mode')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Message to the assistant').getAttribute('placeholder')).toMatch(
+      /Ask about a run or its results/
+    );
+    expect(screen.getByLabelText('Message to the assistant').getAttribute('placeholder')).not.toMatch(
+      /design/i
+    );
   });
 
   it('permission request: allow/deny are keyboard-operable buttons that call respond()', async () => {
@@ -138,7 +153,7 @@ describe('chat transcript from recorded fixtures', () => {
     expect(chat.cancel).toHaveBeenCalled();
     rerender(<ChatPanelView chat={chatWith(replayEvents('cancel', { branch: 'cancelled' }))} />);
     expect(screen.getByLabelText('Turn cancelled')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Cancel turn' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
     expect(screen.getByLabelText('Message to the assistant')).not.toHaveAttribute('readonly');
   });
 
@@ -185,21 +200,19 @@ describe('chat start and availability', () => {
     render(
       <ChatPanelView chat={chatWith([], { caps: { ...caps, engine: null }, session: null })} />
     );
-    expect(screen.getByTestId('chat-off')).toHaveTextContent('--chat replay');
+    expect(screen.getByRole('status')).toHaveTextContent('--chat ldp --allow-chat');
+    expect(screen.getByRole('log', { name: 'Chat transcript' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Message to the assistant')).toHaveAttribute('readonly');
   });
 
-  it('design is the default mode; analysis is explicit and labelled', async () => {
-    const chat = chatWith([], { session: null });
-    render(<ChatPanelView chat={chat} />);
-    expect(screen.getByRole('radio', { name: /Design/ })).toBeChecked();
-    expect(screen.getByText(/do not use it to design evaluations/)).toBeInTheDocument();
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('radio', { name: /Analysis/ }));
-    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
-    expect(chat.start).toHaveBeenCalledWith(expect.objectContaining({ mode: 'analysis' }));
+  it('does not offer recorded scenarios in the workspace UI', () => {
+    render(<ChatPanelView chat={chatWith([], { session: null })} />);
+    expect(screen.getByRole('status')).toHaveTextContent('Live chat is off.');
+    expect(screen.queryByRole('button', { name: 'Start conversation' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Message to the assistant')).toHaveAttribute('readonly');
   });
 
-  it('ldp live chat cannot start without the budget confirmation', async () => {
+  it('starts a live conversation by sending without a separate start button', async () => {
     const live: ChatCapabilities = {
       ...caps,
       engine: 'ldp',
@@ -209,19 +222,18 @@ describe('chat start and availability', () => {
     };
     const chat = chatWith([], { caps: live, session: null });
     render(<ChatPanelView chat={chat} />);
-    expect(screen.getByText(/LDP billed by your provider/)).toBeInTheDocument();
-    const start = screen.getByRole('button', { name: 'Start conversation' });
-    expect(start).toBeDisabled();
+    expect(screen.queryByText(/LDP billed by your provider/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start conversation' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Message to the assistant')).not.toHaveAttribute('readonly');
     const user = userEvent.setup();
-    await user.click(screen.getByRole('checkbox', { name: /spends model tokens/ }));
-    expect(start).toBeEnabled();
-    await user.click(start);
-    expect(chat.start).toHaveBeenCalledWith(
-      expect.objectContaining({ mode: 'design', budgetConfirmed: true })
-    );
+    await user.type(screen.getByLabelText('Message to the assistant'), 'hello{Enter}');
+    expect(chat.send).toHaveBeenCalledWith('hello');
   });
 
-  it('live chat cannot start without the budget confirmation, and shows the notice', async () => {
+  it('starts a Pi conversation by sending', async () => {
     const live: ChatCapabilities = {
       ...caps,
       engine: 'pi',
@@ -231,22 +243,27 @@ describe('chat start and availability', () => {
     };
     const chat = chatWith([], { caps: live, session: null });
     render(<ChatPanelView chat={chat} />);
-    expect(screen.getByText(/billed by your provider/)).toBeInTheDocument();
-    expect(screen.getByText(/\$2 USD per session/)).toBeInTheDocument();
-    const start = screen.getByRole('button', { name: 'Start conversation' });
-    expect(start).toBeDisabled();
+    expect(screen.queryByText(/billed by your provider/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\$2 USD per session/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Message to the assistant')).not.toHaveAttribute('readonly');
     const user = userEvent.setup();
-    await user.click(screen.getByRole('checkbox', { name: /spends model tokens/ }));
-    expect(start).toBeEnabled();
-    await user.click(start);
-    expect(chat.start).toHaveBeenCalledWith(
-      expect.objectContaining({ mode: 'design', budgetConfirmed: true })
-    );
+    await user.type(screen.getByLabelText('Message to the assistant'), 'hello{Enter}');
+    expect(chat.send).toHaveBeenCalledWith('hello');
   });
 
-  it('analysis sessions are labelled in the header', () => {
-    render(<ChatPanelView chat={chatWith([], { session: { ...info, mode: 'analysis' } })} />);
-    expect(screen.getByText(/Analysis mode: sees results, read-only/)).toBeInTheDocument();
+  it('keeps the composer visible without a workspace or when capabilities fail', () => {
+    const { rerender } = render(
+      <ChatPanelView workspace={false} chat={chatWith([], { session: null })} />
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('workspace');
+    expect(screen.getByRole('log')).toBeInTheDocument();
+    rerender(
+      <ChatPanelView
+        chat={chatWith([], { session: null, caps: null, capsError: new Error('offline') })}
+      />
+    );
+    expect(screen.getByRole('log')).toBeInTheDocument();
+    expect(screen.getByLabelText('Message to the assistant')).toHaveAttribute('readonly');
   });
 
   it('stream problems are announced, not silent', () => {
@@ -254,5 +271,55 @@ describe('chat start and availability', () => {
       <ChatPanelView chat={chatWith([], { streamProblem: 'dropped an off-protocol chat event' })} />
     );
     expect(screen.getByRole('status')).toHaveTextContent('off-protocol');
+  });
+
+  it('disables new conversation when the transcript is already empty', () => {
+    render(<ChatToolbar chat={chatWith([], { session: null })} />);
+    expect(screen.getByRole('button', { name: 'New conversation' })).toBeDisabled();
+  });
+
+  it('exports the transcript and starts a new conversation from the header icons', async () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const chat = chatWith(replayEvents('normal_turn', { text: 'what is in the spec?' }));
+    render(<ChatToolbar chat={chat} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Export conversation' }));
+    expect(click).toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'New conversation' }));
+    expect(chat.reset).toHaveBeenCalled();
+    click.mockRestore();
+  });
+
+  it('lists archived conversations from the workspace', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).endsWith('/api/chat/archives')) {
+          return Response.json({
+            archives: [
+              {
+                session_id: 's-old',
+                path: '.kestrel/chat/s-old.txt',
+                bytes: 12,
+                modified: 1,
+              },
+            ],
+          });
+        }
+        return Response.json({
+          session_id: 's-old',
+          path: '.kestrel/chat/s-old.txt',
+          body: 'You: hi',
+        });
+      })
+    );
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(<ChatToolbar chat={chatWith([])} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Conversation history' }));
+    await user.click(await screen.findByRole('button', { name: 's-old' }));
+    expect(click).toHaveBeenCalled();
+    click.mockRestore();
+    vi.unstubAllGlobals();
   });
 });

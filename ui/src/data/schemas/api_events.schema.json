@@ -1,0 +1,137 @@
+{
+  "$defs": {
+    "FileChanged": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "file_changed",
+          "default": "file_changed",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "description": "Workspace-relative POSIX path.",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "New content hash; null if the file was deleted.",
+          "title": "Sha256"
+        },
+        "by": {
+          "description": "'api' = written through this server; 'external' = agent, editor, or CLI.",
+          "enum": [
+            "api",
+            "external"
+          ],
+          "title": "By",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "by"
+      ],
+      "title": "FileChanged",
+      "type": "object"
+    },
+    "Heartbeat": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "heartbeat",
+          "default": "heartbeat",
+          "title": "Type",
+          "type": "string"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ts"
+      ],
+      "title": "Heartbeat",
+      "type": "object"
+    },
+    "JobStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "job_status",
+          "default": "job_status",
+          "title": "Type",
+          "type": "string"
+        },
+        "run_id": {
+          "title": "Run Id",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "cancelled"
+          ],
+          "title": "State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "state"
+      ],
+      "title": "JobStatus",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Schema carrier for ``kestrel schema api-events`` (not a payload).",
+  "properties": {
+    "schema_version": {
+      "const": "kestrel.api_events/v1",
+      "default": "kestrel.api_events/v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "event": {
+      "discriminator": {
+        "mapping": {
+          "file_changed": "#/$defs/FileChanged",
+          "heartbeat": "#/$defs/Heartbeat",
+          "job_status": "#/$defs/JobStatus"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/FileChanged"
+        },
+        {
+          "$ref": "#/$defs/JobStatus"
+        },
+        {
+          "$ref": "#/$defs/Heartbeat"
+        }
+      ],
+      "title": "Event"
+    }
+  },
+  "required": [
+    "event"
+  ],
+  "title": "ApiEventsSchema",
+  "type": "object"
+}

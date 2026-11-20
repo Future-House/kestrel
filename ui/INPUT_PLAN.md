@@ -74,7 +74,9 @@ Panels and chat are two clients of **one file layer**. Neither holds state the C
     suites/<suite_id>/    # suite.yaml, cases/, agents/, variants/, pools/, experts/
     profiles/  preregistrations/
     runs/<run_id>/        # immutable run records
+    uploads/              # scientist-attached files for workspace chat
     .kestrel/history/     # content-addressed snapshots (baseline for diffs), events
+    .kestrel/chat/        # archived chat exports; assistant cannot read them
   ```
   `kestrel workspace new-suite --from examples/design_bench` copies a fixture suite
   (fixtures are copy-on-edit). Existing `--suite` / `--runs-dir` flows keep working.
@@ -135,14 +137,15 @@ expert rating form for E4.
 budget confirmation); plug the M3 builder into chat if useful; model-backed variant proposer;
 remote jobs. Do not extend Pi further. LDP `ChatEngine` is **[built]** (scripted; live not run).
 
-## Chat containment (design mode vs analysis mode)
+## Chat containment (workspace UI vs API-only design/analysis)
 
-|             | Design mode (default)                                 | Analysis mode (explicit, labelled) |
-| ----------- | ----------------------------------------------------- | ---------------------------------- |
-| Can read    | suites (static), AgentSpec, requests, profiles        | runs (read-only), reports          |
-| Cannot read | `runs/`, held-out variants and results                | writes outside workspace           |
-| Can write   | suite/profile/variant _proposals_ (status `proposed`) | nothing (read-only)                |
-| Never       | approvals, locks, labels, `--allow-paid-api` runs     | same                               |
+|             | Workspace (UI default)                         | Design (API/tests only)                        | Analysis (explicit)        |
+| ----------- | ---------------------------------------------- | ---------------------------------------------- | -------------------------- |
+| Can read    | runs, reports, `uploads/`                      | suites (static), AgentSpec, requests, profiles | runs (read-only), reports  |
+| Cannot read | `.kestrel/chat/`, registered-rule writes       | `runs/`, held-out variants and results         | writes outside workspace   |
+| Can write   | notes under `proposals/`                       | suite/profile/variant _proposals_              | nothing (read-only)        |
+| Tools       | read, ls, grep, find, write, edit              | those plus `kestrel` / bash allowlist          | read, ls, grep, find       |
+| Never       | approvals, locks, eval-designer skill          | approvals, locks, labels, paid runs            | same                       |
 
 Enforced by `api/chat/policy.decide` (and the Pi extension JS port) plus backend refusals
 (`KESTREL_AGENT_SESSION=1`), not by prompt text. Design-mode variants are a **dev-only

@@ -29,6 +29,8 @@ export function cliForRoute(route: Route): CliHint[] {
       return launchCli(route.suite);
     case 'ws_job':
       return jobCli(route.runId);
+    case 'usage':
+    case 'usage_run':
     case 'not_found':
       return [];
   }

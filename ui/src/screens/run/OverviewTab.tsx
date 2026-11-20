@@ -143,7 +143,7 @@ export function SuiteHeader({ run }: { run: Run }) {
         <KeyValues
           items={[
             ['kestrel', environment.kestrel_version],
-            ['python / platform', `${environment.python} · ${environment.platform}`],
+            ['python / platform', `${environment.python} / ${environment.platform}`],
             [
               'git commit',
               environment.git_commit ? (

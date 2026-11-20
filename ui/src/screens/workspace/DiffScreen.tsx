@@ -9,7 +9,7 @@ export function DiffScreen({ path }: { path: string }) {
       <header>
         <h1 className="text-xl font-bold">What changed</h1>
         <p className="text-sm text-muted-foreground">
-          <Mono>{path}</Mono> ·{' '}
+          <Mono>{path}</Mono> /{' '}
           <a className="underline" href={href({ name: 'ws_doc', path })}>
             open the file
           </a>

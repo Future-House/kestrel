@@ -20,6 +20,7 @@ describe('hash routing', () => {
   it.each([
     '#/nope',
     '#/runs/x/unknown-tab',
+    '#/runs/x/report',
     '#/runs/x/artifacts/only-case',
     '#/runs/%E0%A4%A',
     '#/ws/variants',

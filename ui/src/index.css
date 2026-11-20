@@ -37,6 +37,14 @@
   #root {
     height: 100%;
   }
+  /*
+   * Feathers sets `code` to 10px. Paths and commands sit inside the surrounding
+   * sentence, so they use that size. `text-xs` on a block still overrides this.
+   */
+  code {
+    font-size: 1em;
+    line-height: inherit;
+  }
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }

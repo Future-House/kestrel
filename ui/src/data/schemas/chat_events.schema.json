@@ -1,0 +1,659 @@
+{
+  "$defs": {
+    "AssistantDelta": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "assistant_delta",
+          "default": "assistant_delta",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "message_id": {
+          "title": "Message Id",
+          "type": "string"
+        },
+        "text": {
+          "description": "Appended to the message being streamed.",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "message_id",
+        "text"
+      ],
+      "title": "AssistantDelta",
+      "type": "object"
+    },
+    "AssistantMessage": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "assistant_message",
+          "default": "assistant_message",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "message_id": {
+          "title": "Message Id",
+          "type": "string"
+        },
+        "text": {
+          "description": "The complete message (supersedes its deltas).",
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "message_id",
+        "text"
+      ],
+      "title": "AssistantMessage",
+      "type": "object"
+    },
+    "Cancel": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "cancel",
+          "default": "cancel",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "title": "Cancel",
+      "type": "object"
+    },
+    "ChatError": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "error",
+          "default": "error",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turn Id"
+        },
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "recoverable": {
+          "default": false,
+          "title": "Recoverable",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "code",
+        "message"
+      ],
+      "title": "ChatError",
+      "type": "object"
+    },
+    "FilesTouched": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "files_touched",
+          "default": "files_touched",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "paths": {
+          "description": "Workspace-relative POSIX paths.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Paths",
+          "type": "array"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "paths"
+      ],
+      "title": "FilesTouched",
+      "type": "object"
+    },
+    "PermissionCost": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "estimate_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "null = unknown; never invented.",
+          "title": "Estimate Usd"
+        }
+      },
+      "required": [
+        "description"
+      ],
+      "title": "PermissionCost",
+      "type": "object"
+    },
+    "PermissionRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "permission_request",
+          "default": "permission_request",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "write",
+            "run",
+            "network",
+            "paid"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "summary": {
+          "title": "Summary",
+          "type": "string"
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionCost"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "id",
+        "kind",
+        "summary"
+      ],
+      "title": "PermissionRequest",
+      "type": "object"
+    },
+    "PermissionResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "permission_response",
+          "default": "permission_response",
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny"
+          ],
+          "title": "Decision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "decision"
+      ],
+      "title": "PermissionResponse",
+      "type": "object"
+    },
+    "ToolCall": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "tool_call",
+          "default": "tool_call",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "args_summary": {
+          "title": "Args Summary",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "done",
+            "error",
+            "denied"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "result_summary": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Summary"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "id",
+        "name",
+        "args_summary",
+        "state"
+      ],
+      "title": "ToolCall",
+      "type": "object"
+    },
+    "TurnEnd": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "turn_end",
+          "default": "turn_end",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "complete",
+            "cancelled",
+            "error",
+            "turn_cap",
+            "session_cap"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "reason"
+      ],
+      "title": "TurnEnd",
+      "type": "object"
+    },
+    "UserMessage": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "user_message",
+          "default": "user_message",
+          "title": "Type",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 20000,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "title": "UserMessage",
+      "type": "object"
+    },
+    "UserMessageEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "kestrel.chat/v1",
+          "default": "kestrel.chat/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Monotonic per session; SSE id; used to resume.",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "type": {
+          "const": "user_message",
+          "default": "user_message",
+          "title": "Type",
+          "type": "string"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "seq",
+        "ts",
+        "turn_id",
+        "text"
+      ],
+      "title": "UserMessageEvent",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Schema carrier for ``kestrel schema chat-events`` (not a payload).\n\n``server_event``: what the engine sends; ``client_message``: what the UI sends back.",
+  "properties": {
+    "protocol": {
+      "const": "kestrel.chat/v1",
+      "default": "kestrel.chat/v1",
+      "title": "Protocol",
+      "type": "string"
+    },
+    "server_event": {
+      "discriminator": {
+        "mapping": {
+          "assistant_delta": "#/$defs/AssistantDelta",
+          "assistant_message": "#/$defs/AssistantMessage",
+          "error": "#/$defs/ChatError",
+          "files_touched": "#/$defs/FilesTouched",
+          "permission_request": "#/$defs/PermissionRequest",
+          "tool_call": "#/$defs/ToolCall",
+          "turn_end": "#/$defs/TurnEnd",
+          "user_message": "#/$defs/UserMessageEvent"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UserMessageEvent"
+        },
+        {
+          "$ref": "#/$defs/AssistantDelta"
+        },
+        {
+          "$ref": "#/$defs/AssistantMessage"
+        },
+        {
+          "$ref": "#/$defs/ToolCall"
+        },
+        {
+          "$ref": "#/$defs/PermissionRequest"
+        },
+        {
+          "$ref": "#/$defs/FilesTouched"
+        },
+        {
+          "$ref": "#/$defs/ChatError"
+        },
+        {
+          "$ref": "#/$defs/TurnEnd"
+        }
+      ],
+      "title": "Server Event"
+    },
+    "client_message": {
+      "discriminator": {
+        "mapping": {
+          "cancel": "#/$defs/Cancel",
+          "permission_response": "#/$defs/PermissionResponse",
+          "user_message": "#/$defs/UserMessage"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UserMessage"
+        },
+        {
+          "$ref": "#/$defs/PermissionResponse"
+        },
+        {
+          "$ref": "#/$defs/Cancel"
+        }
+      ],
+      "title": "Client Message"
+    }
+  },
+  "required": [
+    "server_event",
+    "client_message"
+  ],
+  "title": "ChatProtocolSchema",
+  "type": "object"
+}

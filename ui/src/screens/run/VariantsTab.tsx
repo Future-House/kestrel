@@ -110,7 +110,7 @@ export function DetectionTable({
             <TableCell className="text-sm whitespace-normal">
               {DIRECTION_LABEL[d.expected_direction]}
               {d.expected_capability ? (
-                <span className="text-muted-foreground"> · {d.expected_capability}</span>
+                <span className="text-muted-foreground"> / {d.expected_capability}</span>
               ) : null}
             </TableCell>
             <TableCell>
@@ -273,7 +273,7 @@ export function VariantsTab({ run }: { run: Run }) {
         </p>
       ) : null}
       <Section
-        title={`Variants on ${caseId} · ${designer || 'no designer'}`}
+        title={`Variants on ${caseId} / ${designer || 'no designer'}`}
         id="variant-table"
         description={<OutcomeTally dets={dets} />}
       >

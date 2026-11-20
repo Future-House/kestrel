@@ -44,7 +44,7 @@ export function ExcludedView({ art }: { art: Artifact }) {
         id="excluded"
         description={
           byReason.length
-            ? byReason.map(r => `${r.reason} ×${r.n}`).join(' · ')
+            ? byReason.map(r => `${r.reason} ×${r.n}`).join(' / ')
             : 'The designer recorded no exclusions.'
         }
       >

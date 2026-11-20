@@ -62,7 +62,7 @@ export function LaunchView({ pre }: { pre: Preflight }) {
       <header>
         <h1 className="text-xl font-bold">Run suite {pre.suite}</h1>
         <p className="text-sm text-muted-foreground">
-          {pre.n_cases} cases · variants file <Mono>{pre.variants_file ?? 'none'}</Mono>
+          {pre.n_cases} cases / variants file <Mono>{pre.variants_file ?? 'none'}</Mono>
         </p>
       </header>
       <ProvenanceBanner provenance={pre.provenance} />

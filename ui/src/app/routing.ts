@@ -1,11 +1,13 @@
 /** Tiny hash router: deep-linkable, no dependency, works from any static file server. */
 import { useSyncExternalStore } from 'react';
 
-export const RUN_TABS = ['overview', 'metrics', 'variants', 'artifacts', 'report'] as const;
+export const RUN_TABS = ['overview', 'metrics', 'variants', 'artifacts'] as const;
 export type RunTab = (typeof RUN_TABS)[number];
 
 export type Route =
   | { name: 'runs' }
+  | { name: 'usage' }
+  | { name: 'usage_run'; kind: 'harvest' | 'bench'; key: string }
   | { name: 'run'; runId: string; tab: RunTab }
   | { name: 'artifact'; runId: string; caseId: string; designer: string }
   | { name: 'ws' }
@@ -31,6 +33,12 @@ export function parseHash(hash: string): Route {
   }
   const [head, runId, a, b, c, ...rest] = parts;
   if (head === 'ws') return parseWorkspace(parts.slice(1), hash);
+  if (head === 'usage') {
+    if (parts.length === 1) return { name: 'usage' };
+    if (parts.length === 3 && (runId === 'harvest' || runId === 'bench') && a)
+      return { name: 'usage_run', kind: runId, key: a };
+    return { name: 'not_found', hash };
+  }
   if (head !== 'runs' || !runId || rest.length) return { name: 'not_found', hash };
   if (a === undefined) return { name: 'run', runId, tab: 'overview' };
   if (a === 'artifacts' && b && c) return { name: 'artifact', runId, caseId: b, designer: c };
@@ -64,6 +72,10 @@ export function href(route: Route): string {
   switch (route.name) {
     case 'runs':
       return '#/';
+    case 'usage':
+      return '#/usage';
+    case 'usage_run':
+      return `#/usage/${route.kind}/${enc(route.key)}`;
     case 'run':
       return route.tab === 'overview'
         ? `#/runs/${enc(route.runId)}`

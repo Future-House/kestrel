@@ -8,7 +8,10 @@ export function useResource<T>(
   key: string,
   load: (signal: AbortSignal) => Promise<T>
 ): [Resource<T>, () => void] {
-  const [state, setState] = useState<Resource<T>>({ status: 'loading' });
+  const [result, setResult] = useState<{ key: string; state: Resource<T> }>({
+    key,
+    state: { status: 'loading' },
+  });
   const [nonce, setNonce] = useState(0);
   // `load` is expected to be derived from `key`; keying on it avoids refetch loops.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -16,18 +19,18 @@ export function useResource<T>(
 
   useEffect(() => {
     const ctrl = new AbortController();
-    setState({ status: 'loading' });
+    setResult({ key, state: { status: 'loading' } });
     stableLoad(ctrl.signal).then(
       data => {
-        if (!ctrl.signal.aborted) setState({ status: 'ok', data });
+        if (!ctrl.signal.aborted) setResult({ key, state: { status: 'ok', data } });
       },
       (error: unknown) => {
-        if (!ctrl.signal.aborted) setState({ status: 'error', error });
+        if (!ctrl.signal.aborted) setResult({ key, state: { status: 'error', error } });
       }
     );
     return () => ctrl.abort();
-  }, [stableLoad, nonce]);
+  }, [key, stableLoad, nonce]);
 
   const reload = useCallback(() => setNonce(n => n + 1), []);
-  return [state, reload];
+  return [result.key === key ? result.state : { status: 'loading' }, reload];
 }

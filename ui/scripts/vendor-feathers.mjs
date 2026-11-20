@@ -83,6 +83,12 @@ export const ICONS = [
   'Terminal',
   'WarningAltFilled',
   'WarningFilled',
+  'Add',
+  'Attachment',
+  'Chat',
+  'Download',
+  'Send',
+  'StopFilled',
 ];
 
 function sha256(buf) {

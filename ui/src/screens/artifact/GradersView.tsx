@@ -35,7 +35,7 @@ export function GradersView({ art }: { art: Artifact }) {
           {rows.map(r => (
             <TableRow key={r.kind}>
               <TableCell>
-                <code className="font-mono text-xs">{r.kind}</code>
+                <code className="font-mono">{r.kind}</code>
               </TableCell>
               <TableCell className="text-right tabular-nums">{r.n}</TableCell>
               <TableCell>

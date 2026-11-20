@@ -20,10 +20,7 @@ import { fetchRuns, fmtDate, RUNS_DIR, type RunSummary } from '@/data';
 export function RunsTable({ runs }: { runs: RunSummary[] }) {
   return (
     <Table>
-      <TableCaption>
-        Runs found under the API&apos;s runs directory, newest first. Broken runs are listed with
-        their error.
-      </TableCaption>
+      <TableCaption>Kestrel benchmark records, newest first.</TableCaption>
       <TableHeader>
         <TableRow>
           <TableHead>Run</TableHead>
@@ -93,7 +90,7 @@ export function RunsTable({ runs }: { runs: RunSummary[] }) {
 }
 
 export function RunsList() {
-  const [res, reload] = useResource('runs', fetchRuns);
+  const [res, reload] = useResource('runs', signal => fetchRuns(signal, true));
   return (
     <div className="space-y-4">
       <Typography variant="h1">Runs</Typography>

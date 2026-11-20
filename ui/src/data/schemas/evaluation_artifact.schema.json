@@ -1,0 +1,804 @@
+{
+  "$defs": {
+    "Construct": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "capability_ids": {
+          "description": "Request capabilities this construct operationalizes.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Capability Ids",
+          "type": "array"
+        },
+        "construct_kind": {
+          "$ref": "#/$defs/ConstructKind",
+          "default": "unknown"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "title": "Construct",
+      "type": "object"
+    },
+    "ConstructKind": {
+      "description": "What kind of ability a task primarily exercises (used for construct-validity checks).",
+      "enum": [
+        "reasoning",
+        "factual_recall",
+        "procedural",
+        "tool_use",
+        "coding",
+        "unknown"
+      ],
+      "title": "ConstructKind",
+      "type": "string"
+    },
+    "DataProvenance": {
+      "description": "Where a benchmark case or task item came from. Never mislabel synthetic data as real.\n\n- ``synthetic_fixture``: maintainer-written test data; only for testing Kestrel itself.\n- ``public_dataset``: an openly released dataset (e.g. on the HF Hub) at a pinned revision.\n- ``expert_authored``: written by a domain expert for this purpose.\n- ``real_permissioned``: real researcher material used with written permission.\n- ``generated``: produced by a model (from scratch, not derived from a real item). Must\n  record the generator; does not count as ground truth until expert-reviewed.",
+      "enum": [
+        "synthetic_fixture",
+        "real_permissioned",
+        "public_dataset",
+        "expert_authored",
+        "generated"
+      ],
+      "title": "DataProvenance",
+      "type": "string"
+    },
+    "DataSource": {
+      "additionalProperties": false,
+      "properties": {
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "kind": {
+          "description": "pool | hf | aviary | file | generated | unknown",
+          "title": "Kind",
+          "type": "string"
+        },
+        "uri": {
+          "title": "Uri",
+          "type": "string"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
+        },
+        "license": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "License"
+        },
+        "provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "citation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Citation"
+        },
+        "config": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Dataset config/subset (e.g. HF).",
+          "title": "Config"
+        },
+        "split": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Source split name (e.g. HF 'train').",
+          "title": "Split"
+        },
+        "content_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Hash of the exact rows used (recipe-built artifacts).",
+          "title": "Content Sha256"
+        },
+        "generator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratorInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expert_reviewed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Generated items count as ground truth only once reviewed.",
+          "title": "Expert Reviewed"
+        }
+      },
+      "required": [
+        "source_id",
+        "kind",
+        "uri"
+      ],
+      "title": "DataSource",
+      "type": "object"
+    },
+    "EvalTask": {
+      "additionalProperties": false,
+      "properties": {
+        "task_id": {
+          "default": "",
+          "description": "Stable content-derived id; filled if empty.",
+          "title": "Task Id",
+          "type": "string"
+        },
+        "construct_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Construct Ids",
+          "type": "array"
+        },
+        "family": {
+          "default": "",
+          "description": "Task family, e.g. 'stat_test_selection'.",
+          "title": "Family",
+          "type": "string"
+        },
+        "construct_kind": {
+          "$ref": "#/$defs/ConstructKind",
+          "default": "unknown"
+        },
+        "prompt": {
+          "title": "Prompt",
+          "type": "string"
+        },
+        "context": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Context",
+          "type": "object"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Options"
+        },
+        "reference": {
+          "$ref": "#/$defs/JsonValue",
+          "default": null,
+          "description": "Ideal answer / grading reference."
+        },
+        "grader": {
+          "$ref": "#/$defs/GraderSpec"
+        },
+        "required_tools": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Required Tools",
+          "type": "array"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "split": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Split"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        }
+      },
+      "required": [
+        "prompt",
+        "grader"
+      ],
+      "title": "EvalTask",
+      "type": "object"
+    },
+    "GenerationRecord": {
+      "additionalProperties": false,
+      "description": "How the artifact was produced. LLM-backed designers must fill models/prompts/sampling.",
+      "properties": {
+        "designer": {
+          "title": "Designer",
+          "type": "string"
+        },
+        "designer_version": {
+          "title": "Designer Version",
+          "type": "string"
+        },
+        "models": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Models",
+          "type": "array"
+        },
+        "prompt_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Prompt Ids",
+          "type": "array"
+        },
+        "sampling": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Sampling",
+          "type": "object"
+        },
+        "wall_time_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wall Time Seconds"
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Usd"
+        },
+        "manual_interventions": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Manual Interventions"
+        },
+        "notes": {
+          "default": "",
+          "title": "Notes",
+          "type": "string"
+        }
+      },
+      "required": [
+        "designer",
+        "designer_version"
+      ],
+      "title": "GenerationRecord",
+      "type": "object"
+    },
+    "GeneratorInfo": {
+      "additionalProperties": false,
+      "description": "Required for ``generated`` provenance: which model made the items, and how.",
+      "properties": {
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "prompt_id": {
+          "title": "Prompt Id",
+          "type": "string"
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seed"
+        },
+        "notes": {
+          "default": "",
+          "title": "Notes",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "prompt_id"
+      ],
+      "title": "GeneratorInfo",
+      "type": "object"
+    },
+    "GraderKind": {
+      "enum": [
+        "exact_match",
+        "multiple_choice",
+        "numeric_tolerance",
+        "keyword_rubric",
+        "tool_call_predicate",
+        "code_static_check",
+        "llm_judge",
+        "human_review",
+        "unknown"
+      ],
+      "title": "GraderKind",
+      "type": "string"
+    },
+    "GraderSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GraderKind"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Params",
+          "type": "object"
+        },
+        "preserves_source_semantics": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "True if this is the source benchmark's original grading; None if unknown.",
+          "title": "Preserves Source Semantics"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "GraderSpec",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "ManualIntervention": {
+      "additionalProperties": false,
+      "description": "One logged human action (variant approval, review-gate decision, edit).\n\nInterventions are counted for researcher-efficiency metrics and make every human\njudgment that shaped an evaluation auditable.",
+      "properties": {
+        "timestamp": {
+          "title": "Timestamp",
+          "type": "string"
+        },
+        "actor": {
+          "description": "e.g. 'expert:<handle>'. Never invented by Kestrel.",
+          "title": "Actor",
+          "type": "string"
+        },
+        "action": {
+          "description": "e.g. 'approve_variant', 'reject_variant', 'approve_review'",
+          "title": "Action",
+          "type": "string"
+        },
+        "target": {
+          "title": "Target",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Details",
+          "type": "object"
+        }
+      },
+      "required": [
+        "actor",
+        "action",
+        "target"
+      ],
+      "title": "ManualIntervention",
+      "type": "object"
+    },
+    "RecipeRef": {
+      "additionalProperties": false,
+      "description": "Pointer to the replayable recipe that produced this artifact (the artifact of record).",
+      "properties": {
+        "recipe_id": {
+          "title": "Recipe Id",
+          "type": "string"
+        },
+        "sha256": {
+          "title": "Sha256",
+          "type": "string"
+        },
+        "uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Uri"
+        }
+      },
+      "required": [
+        "recipe_id",
+        "sha256"
+      ],
+      "title": "RecipeRef",
+      "type": "object"
+    },
+    "ReviewRecord": {
+      "additionalProperties": false,
+      "description": "Deterministic-verifier outcome plus scientist review-gate decisions.",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/ReviewStatus"
+        },
+        "verifier_version": {
+          "title": "Verifier Version",
+          "type": "string"
+        },
+        "failed_checks": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Failed Checks",
+          "type": "array"
+        },
+        "open_items": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Open Items",
+          "type": "array"
+        },
+        "decisions": {
+          "items": {
+            "$ref": "#/$defs/ManualIntervention"
+          },
+          "title": "Decisions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "status",
+        "verifier_version"
+      ],
+      "title": "ReviewRecord",
+      "type": "object"
+    },
+    "ReviewStatus": {
+      "enum": [
+        "draft",
+        "needs_review",
+        "verified",
+        "approved",
+        "rejected"
+      ],
+      "title": "ReviewStatus",
+      "type": "string"
+    },
+    "SelectionProcedure": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "title": "Method",
+          "type": "string"
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seed"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Params",
+          "type": "object"
+        },
+        "excluded": {
+          "description": "Items considered and excluded, with reasons.",
+          "items": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          "title": "Excluded",
+          "type": "array"
+        }
+      },
+      "required": [
+        "method"
+      ],
+      "title": "SelectionProcedure",
+      "type": "object"
+    },
+    "SourceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "original_item_id": {
+          "title": "Original Item Id",
+          "type": "string"
+        },
+        "transformations": {
+          "items": {
+            "$ref": "#/$defs/Transformation"
+          },
+          "title": "Transformations",
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_id",
+        "original_item_id"
+      ],
+      "title": "SourceRef",
+      "type": "object"
+    },
+    "Split": {
+      "description": "Development cases may be inspected while building methods; held-out cases may not.",
+      "enum": [
+        "dev",
+        "heldout"
+      ],
+      "title": "Split",
+      "type": "string"
+    },
+    "Transformation": {
+      "additionalProperties": false,
+      "description": "A recorded change applied to a source item (e.g. rewrite, option shuffle).",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Params",
+          "type": "object"
+        },
+        "changes_grading_semantics": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Changes Grading Semantics"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Transformation",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "default": "kestrel.evaluation_artifact/v2",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "artifact_id": {
+      "default": "",
+      "title": "Artifact Id",
+      "type": "string"
+    },
+    "case_id": {
+      "title": "Case Id",
+      "type": "string"
+    },
+    "title": {
+      "default": "",
+      "title": "Title",
+      "type": "string"
+    },
+    "constructs": {
+      "items": {
+        "$ref": "#/$defs/Construct"
+      },
+      "title": "Constructs",
+      "type": "array"
+    },
+    "tasks": {
+      "items": {
+        "$ref": "#/$defs/EvalTask"
+      },
+      "title": "Tasks",
+      "type": "array"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/DataSource"
+      },
+      "title": "Sources",
+      "type": "array"
+    },
+    "selection": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SelectionProcedure"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "generation": {
+      "$ref": "#/$defs/GenerationRecord"
+    },
+    "known_gaps": {
+      "description": "Gaps/validity issues the producer itself reports.",
+      "items": {
+        "type": "string"
+      },
+      "title": "Known Gaps",
+      "type": "array"
+    },
+    "recipe": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecipeRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "review": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReviewRecord"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "extra": {
+      "additionalProperties": true,
+      "title": "Extra",
+      "type": "object"
+    }
+  },
+  "required": [
+    "case_id",
+    "generation"
+  ],
+  "title": "EvaluationArtifact",
+  "type": "object"
+}

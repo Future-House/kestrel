@@ -39,8 +39,8 @@ export function ArtifactView({
         </a>
         <Typography variant="h1">{art.title || `Artifact for ${art.case_id}`}</Typography>
         <p className="text-sm text-muted-foreground">
-          case <Mono>{art.case_id}</Mono> · designer <Mono>{art.generation.designer}</Mono>@
-          {art.generation.designer_version} · <Mono>{art.artifact_id}</Mono> · <Mono>{path}</Mono>
+          case <Mono>{art.case_id}</Mono> / designer <Mono>{art.generation.designer}</Mono>@
+          {art.generation.designer_version} / <Mono>{art.artifact_id}</Mono> / <Mono>{path}</Mono>
         </p>
       </div>
       {BANNER_ORDER.filter(p => provenances.has(p)).map(p => (

@@ -133,8 +133,8 @@ export function VariantPanelView({
       <header className="space-y-1">
         <h1 className="text-xl font-bold">Variant approval</h1>
         <p className="text-sm text-muted-foreground">
-          Agent <Mono>{view.variant_set.agent}</Mono> · proposed by{' '}
-          <Mono>{view.variant_set.proposed_by}</Mono> · file <Mono>{view.path}</Mono> ·{' '}
+          Agent <Mono>{view.variant_set.agent}</Mono> / proposed by{' '}
+          <Mono>{view.variant_set.proposed_by}</Mono> / file <Mono>{view.path}</Mono> /{' '}
           <a className="underline" href={href({ name: 'ws_doc', path: view.path })}>
             raw file
           </a>
@@ -180,7 +180,7 @@ export function VariantPanelView({
       <Section
         title={`Variants (${variants.length})`}
         id="variants"
-        description={`${counts.proposed} proposed · ${counts.approved} approved · ${counts.rejected} rejected. Only approved variants are run.`}
+        description={`${counts.proposed} proposed / ${counts.approved} approved / ${counts.rejected} rejected. Only approved variants are run.`}
         actions={
           <div className="flex gap-2">
             <Button
@@ -320,9 +320,9 @@ export function VariantPanelView({
                 </TimelineHeading>
                 <p className="text-xs text-muted-foreground">
                   <time dateTime={e.timestamp}>{e.timestamp.slice(0, 19).replace('T', ' ')}Z</time>{' '}
-                  · {e.actor}
-                  {e.details.status ? ` · now ${String(e.details.status)}` : ''}
-                  {e.details.edited_after_proposal ? ' · edited after proposal' : ''}
+                  / {e.actor}
+                  {e.details.status ? ` / now ${String(e.details.status)}` : ''}
+                  {e.details.edited_after_proposal ? ' / edited after proposal' : ''}
                 </p>
               </TimelineItem>
             ))}

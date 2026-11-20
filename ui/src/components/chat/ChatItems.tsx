@@ -1,6 +1,5 @@
 /** Presentational pieces of the chat transcript (plain text only: no HTML from the model). */
 import { Button } from '@feathers/components/button';
-import { cn } from '@feathers/lib/utils';
 import { href } from '@/app/routing';
 import { StatusChip, type ChipTone } from '@/components/StatusChip';
 import { isWorkspacePath, type ChatItem, type ToolCall, type TurnEndReason } from '@/data';
@@ -31,54 +30,26 @@ const END_LABEL: Record<TurnEndReason, string> = {
   session_cap: 'Session cap reached: start a new conversation',
 };
 
-export function Bubble({
-  who,
-  className,
-  children,
-}: {
-  who: string;
-  className?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className={cn('space-y-0.5', className)}>
-      <p className="text-xs font-medium text-muted-foreground">{who}</p>
-      <div className="rounded-md border bg-card px-3 py-2 text-sm whitespace-pre-wrap">
-        {children}
-      </div>
-    </div>
-  );
-}
-
 export function ChatItemView({
   item,
-  assistantName,
   onRespond,
 }: {
   item: ChatItem;
-  assistantName: string;
   onRespond: (id: string, decision: 'allow' | 'deny') => void;
 }) {
   switch (item.kind) {
     case 'user':
       return (
         <li>
-          <Bubble who="You" className="ml-6">
+          <div className="ml-6 rounded-md border bg-card px-3 py-2 text-sm whitespace-pre-wrap">
             {item.text}
-          </Bubble>
+          </div>
         </li>
       );
     case 'assistant':
       return (
-        <li>
-          <Bubble who={assistantName} className="mr-6">
-            {item.text}
-            {item.streaming ? (
-              <span className="ml-1 animate-pulse text-muted-foreground" aria-hidden>
-                ▍
-              </span>
-            ) : null}
-          </Bubble>
+        <li className="mr-6 text-sm whitespace-pre-wrap">
+          {item.text}
           {item.streaming ? <span className="sr-only">(still writing)</span> : null}
         </li>
       );

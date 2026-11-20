@@ -27,7 +27,7 @@ export function ArtifactsTab({ run }: { run: Run }) {
             <TableHead>Case</TableHead>
             {designers.map(d => (
               <TableHead key={d} className="whitespace-normal">
-                <code className="font-mono text-xs">{d}</code>
+                <code className="font-mono">{d}</code>
               </TableHead>
             ))}
           </TableRow>

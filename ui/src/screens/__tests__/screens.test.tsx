@@ -1,5 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoadErrorPanel } from '@/components/LoadErrorPanel';
 import { DriftError, type RunSummary } from '@/data';
 import { fixtureArtifact, fixtureRun } from '@/test/fixtures';
@@ -19,11 +20,42 @@ import { DetectionTable, VariantsTab } from '@/screens/run/VariantsTab';
 import { RunsTable } from '@/screens/RunsList';
 
 describe('RunView', () => {
-  it('shows the synthetic banner and suite header', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('shows the suite header', () => {
     render(<RunView run={fixtureRun()} tab="overview" path="fixture-run/run.json" />);
-    expect(screen.getByTestId('provenance-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('provenance-banner')).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { name: /Run fixture-run/ })).toBeInTheDocument();
-    expect(screen.getByText(/\(pre-declared\)/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Export report.md' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Export table' })).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Table' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Integrity' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Researcher efficiency' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'report.md' })).not.toBeInTheDocument();
+  });
+
+  it('downloads report.md instead of opening it', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () => new Response('# Report\n', { headers: { 'Content-Type': 'text/markdown' } })
+      )
+    );
+    const create = vi.fn(() => 'blob:report');
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL: create, revokeObjectURL: revoke });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(<RunView run={fixtureRun()} tab="overview" path="fixture-run/run.json" />);
+    await userEvent.click(screen.getByRole('button', { name: 'Export report.md' }));
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/runs/fixture-run/report',
+      expect.objectContaining({ headers: expect.anything() })
+    );
+    expect(create).toHaveBeenCalled();
+    expect(revoke).toHaveBeenCalledWith('blob:report');
   });
 });
 

@@ -61,7 +61,7 @@ export function NotRecorded({ what = 'not recorded' }: { what?: string }) {
 }
 
 export function Mono({ children, className }: { children: React.ReactNode; className?: string }) {
-  return <code className={cn('font-mono text-xs break-all', className)}>{children}</code>;
+  return <code className={cn('font-mono break-all', className)}>{children}</code>;
 }
 
 export function JsonBlock({ value, label }: { value: unknown; label?: string }) {
@@ -76,12 +76,21 @@ export function JsonBlock({ value, label }: { value: unknown; label?: string }) 
 }
 
 export function LoadingBlock({ label }: { label: string }) {
+  const [visible, setVisible] = React.useState(false);
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 200);
+    return () => window.clearTimeout(timer);
+  }, []);
   return (
     <div role="status" aria-live="polite" className="space-y-3">
       <span className="sr-only">Loading {label}…</span>
-      <Skeleton className="h-8 w-1/3" />
-      <Skeleton className="h-24 w-full" />
-      <Skeleton className="h-24 w-full" />
+      {visible && (
+        <>
+          <Skeleton className="h-8 w-1/3" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+        </>
+      )}
     </div>
   );
 }

@@ -37,6 +37,8 @@ export function useChat(): UseChat {
   const [error, setError] = useState<unknown>(null);
   const [streamProblem, setStreamProblem] = useState<string | null>(null);
   const sid = useRef<string | null>(null);
+  const startInflight = useRef<Promise<void> | null>(null);
+  const nextPending = useRef(0);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -59,17 +61,29 @@ export function useChat(): UseChat {
   }, [session]);
 
   const start: UseChat['start'] = useCallback(async opts => {
+    if (sid.current) return;
+    if (startInflight.current) {
+      await startInflight.current;
+      return;
+    }
     setStarting(true);
     setError(null);
+    const work = (async () => {
+      try {
+        const info = await createChatSession(opts);
+        sid.current = info.session_id;
+        setSession(info);
+      } catch (e) {
+        setError(e);
+      } finally {
+        setStarting(false);
+      }
+    })();
+    startInflight.current = work;
     try {
-      const info = await createChatSession(opts);
-      sid.current = info.session_id;
-      dispatch({ type: 'reset' });
-      setSession(info);
-    } catch (e) {
-      setError(e);
+      await work;
     } finally {
-      setStarting(false);
+      if (startInflight.current === work) startInflight.current = null;
     }
   }, []);
 
@@ -91,10 +105,22 @@ export function useChat(): UseChat {
     error,
     streamProblem,
     start,
-    send: text =>
-      guard(async () => {
-        if (sid.current) await sendChat(sid.current, { type: 'user_message', text });
-      }),
+    send: text => {
+      const id = `pending-${nextPending.current++}`;
+      dispatch({ type: 'send_pending', id, text });
+      return guard(async () => {
+        try {
+          if (!sid.current) {
+            await start({ mode: 'workspace', budgetConfirmed: true });
+          }
+          if (sid.current) await sendChat(sid.current, { type: 'user_message', text });
+          else dispatch({ type: 'send_failed', id });
+        } catch (e) {
+          dispatch({ type: 'send_failed', id });
+          throw e;
+        }
+      });
+    },
     respond: (id, decision) =>
       guard(async () => {
         if (!sid.current) return;
@@ -114,8 +140,10 @@ export function useChat(): UseChat {
       }),
     reset: () => {
       sid.current = null;
+      startInflight.current = null;
       setSession(null);
       setError(null);
+      setStarting(false);
       dispatch({ type: 'reset' });
     },
   };

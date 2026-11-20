@@ -93,7 +93,7 @@ export function TasksList({ art }: { art: Artifact }) {
             <span className="grid flex-1 grid-cols-1 gap-1 md:grid-cols-[11rem_1fr_auto] md:items-center">
               <Mono>{t.task_id}</Mono>
               <span className="line-clamp-1 font-normal">
-                <span className="text-muted-foreground">{t.family || 'no family'} · </span>
+                <span className="text-muted-foreground">{t.family || 'no family'} / </span>
                 {t.prompt}
               </span>
               <span className="flex flex-wrap gap-1">

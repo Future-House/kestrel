@@ -46,7 +46,7 @@ export function DocView_({ doc }: { doc: DocView }) {
       <header className="space-y-1">
         <h1 className="text-xl font-bold">{KIND_LABEL[doc.kind]}</h1>
         <p className="text-sm text-muted-foreground">
-          <Mono>{doc.path}</Mono> · <Mono>{doc.sha256.slice(0, 19)}…</Mono>{' '}
+          <Mono>{doc.path}</Mono> / <Mono>{doc.sha256.slice(0, 19)}…</Mono>{' '}
           <StatusChip
             tone={doc.validation.ok ? 'good' : 'bad'}
             label={doc.validation.ok ? 'valid (backend models)' : 'does not validate'}

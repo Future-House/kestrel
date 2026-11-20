@@ -27,7 +27,7 @@ export function ProvenanceBanner({ provenance }: { provenance: Provenance }) {
         <p className="font-bold">{msg.title}</p>
         <p className="text-sm">{msg.body}</p>
         <p className="mt-1 text-xs text-muted-foreground">
-          provenance: <code className="text-xs">{provenance}</code>
+          provenance: <code>{provenance}</code>
         </p>
       </div>
     </section>

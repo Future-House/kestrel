@@ -33,7 +33,7 @@ export function MetricValue({ result }: { result: MetricResult | undefined }) {
   if (!result) {
     return (
       <span className="text-muted-foreground" title="No record for this metric">
-        <span aria-hidden>·</span>
+        <span aria-hidden>/</span>
         <span className="sr-only">no record</span>
       </span>
     );

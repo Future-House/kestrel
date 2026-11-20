@@ -126,6 +126,11 @@ export function JobView({
           </div>
         ) : null}
       </Section>
+      <Section title="Command" description="Argument vector recorded by the job manager.">
+        <code className="block overflow-auto rounded bg-muted p-2 text-xs break-all">
+          {JSON.stringify(job.command)}
+        </code>
+      </Section>
       <Section
         title="Log (tail)"
         id="log"

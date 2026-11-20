@@ -47,11 +47,11 @@ export function WorkspaceView({ ws, onChanged }: { ws: WorkspaceOverview; onChan
       <header>
         <h1 className="text-xl font-bold">Workspace: {ws.name}</h1>
         <p className="text-sm text-muted-foreground">
-          {ws.suites.length} suite{ws.suites.length === 1 ? '' : 's'} ·{' '}
+          {ws.suites.length} suite{ws.suites.length === 1 ? '' : 's'} /{' '}
           <a className="underline" href={href({ name: 'runs' })}>
             {ws.runs} run{ws.runs === 1 ? '' : 's'}
           </a>{' '}
-          · created {ws.created.slice(0, 10)}
+          / created {ws.created.slice(0, 10)}
         </p>
       </header>
       {provenances.map(p => (
@@ -164,13 +164,13 @@ function SuiteCard({ suite, onChanged }: { suite: WsSuite; onChanged: () => void
             {suite.agent_spec ? (
               <>
                 {' '}
-                · AgentSpec{' '}
+                / AgentSpec{' '}
                 <a className="underline" href={href({ name: 'ws_doc', path: suite.agent_spec })}>
                   <Mono>{suite.agent_spec.split('/').pop() ?? suite.agent_spec}</Mono>
                 </a>
               </>
             ) : (
-              <> · no AgentSpec declared</>
+              <> / no AgentSpec declared</>
             )}
           </p>
           <div>

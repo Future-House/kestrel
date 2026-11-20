@@ -1,194 +1,276 @@
 /**
- * Chat in the right-hand panel. A front end for an agent that works in the workspace (today: a
- * replay of recorded events, in-process LDP, or an optional Pi adapter). It speaks
- * kestrel.chat/v1 only.
+ * Live workspace chat over kestrel.chat/v1.
  * Two kinds of approval never mix: permission cards let the agent act; scientific approvals are
  * panel buttons, and the protocol has no message for them.
  */
-import { useEffect, useRef, useState } from 'react';
-import { Badge } from '@feathers/components/badge';
+/* eslint-disable react-refresh/only-export-components -- session context is bound to this panel */
+import {
+  createContext,
+  Fragment,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ReactNode,
+} from 'react';
 import { Button } from '@feathers/components/button';
 import { Label } from '@feathers/components/label';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@feathers/components/select';
+import { Popover, PopoverContent, PopoverTrigger } from '@feathers/components/popover';
 import { Textarea } from '@feathers/components/textarea';
+import { Add, Attachment, Chat, Download, Send, StopFilled } from '@feathers/icons';
 import { ActionError } from '@/components/ActionError';
 import { LoadErrorPanel } from '@/components/LoadErrorPanel';
-import { type ChatMode, type ChatCapabilities } from '@/data';
+import {
+  fetchChatArchive,
+  fetchChatArchives,
+  fetchChatTrace,
+  formatChatExport,
+  MAX_CHAT_UPLOAD_BYTES,
+  uploadChatFile,
+  type ChatArchiveInfo,
+} from '@/data';
 import { ChatItemView } from './ChatItems';
 import { useChat, type UseChat } from './useChat';
 
-export function ChatPanel() {
+const ChatCtx = createContext<UseChat | null>(null);
+
+export function ChatSessionProvider({ children }: { children: ReactNode }) {
   const chat = useChat();
-  return <ChatPanelView chat={chat} />;
+  return <ChatCtx.Provider value={chat}>{children}</ChatCtx.Provider>;
 }
 
-export function ChatPanelView({ chat }: { chat: UseChat }) {
-  const { caps, capsError, session } = chat;
-  if (capsError) return <LoadErrorPanel error={capsError} />;
-  if (!caps) return <p className="p-2 text-sm text-muted-foreground">Loading chat…</p>;
-  if (caps.engine === null) {
-    return (
-      <div className="space-y-2 text-sm" data-testid="chat-off">
-        <p className="font-medium">Chat is off.</p>
-        <p className="text-muted-foreground">
-          Start the server with <code>--allow-writes --chat replay</code> for the offline demo (no
-          model, recorded events), <code>--chat ldp --allow-chat</code> for Kestrel&apos;s LDP
-          engine, or <code>--chat pi --allow-chat</code> for the optional Pi adapter (spends model
-          tokens; Pi is not used live in this project).
-        </p>
-      </div>
-    );
-  }
-  return session ? <Conversation chat={chat} /> : <StartForm chat={chat} caps={caps} />;
+export function useChatSession(): UseChat {
+  const chat = useContext(ChatCtx);
+  if (!chat) throw new Error('ChatSessionProvider required');
+  return chat;
 }
 
-function StartForm({ chat, caps }: { chat: UseChat; caps: ChatCapabilities }) {
-  const [mode, setMode] = useState<ChatMode>('design');
-  const [scenario, setScenario] = useState(
-    caps.scenarios.includes('normal_turn') ? 'normal_turn' : (caps.scenarios[0] ?? '')
-  );
-  const [confirmed, setConfirmed] = useState(false);
-  const live = caps.engine === 'ldp' || caps.engine === 'pi';
+export function chatLiveAllowed(chat: UseChat, workspace: boolean): boolean {
   return (
-    <form
-      className="space-y-3"
-      aria-label="Start a conversation"
-      onSubmit={e => {
-        e.preventDefault();
-        void chat.start({
-          mode,
-          scenario: live ? undefined : scenario,
-          budgetConfirmed: live && confirmed,
-        });
-      }}
-    >
-      <p className="flex flex-wrap items-center gap-2 text-sm">
-        <Badge variant="outline">
-          {live
-            ? caps.engine === 'ldp'
-              ? 'Live: LDP (LMI model on this machine)'
-              : 'Live: Pi (your model account)'
-            : 'Replay: recorded, no model'}
-        </Badge>
-      </p>
-      <fieldset className="space-y-1">
-        <legend className="text-sm font-medium">Mode</legend>
-        <label className="flex gap-2 text-sm">
-          <input
-            type="radio"
-            name="chat-mode"
-            checked={mode === 'design'}
-            onChange={() => setMode('design')}
-          />
-          <span>
-            <b>Design</b> (default): sees suites and dev variants; cannot see runs or held-out
-            variants; can only write proposals.
-          </span>
-        </label>
-        <label className="flex gap-2 text-sm">
-          <input
-            type="radio"
-            name="chat-mode"
-            checked={mode === 'analysis'}
-            onChange={() => setMode('analysis')}
-          />
-          <span>
-            <b>Analysis</b>: read-only on runs and reports. It sees results, so do not use it to
-            design evaluations.
-          </span>
-        </label>
-      </fieldset>
-      {!live && caps.scenarios.length > 0 ? (
-        <div className="space-y-1">
-          <Label htmlFor="chat-scenario">Recorded scenario</Label>
-          <Select value={scenario} onValueChange={setScenario}>
-            <SelectTrigger id="chat-scenario" className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {caps.scenarios.map(s => (
-                <SelectItem key={s} value={s}>
-                  {s.replace(/_/g, ' ')}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      ) : null}
-      {live ? (
-        <div className="space-y-2 rounded-md border border-k-warn bg-warning/15 p-2 text-sm">
-          <p>{caps.budget_notice}</p>
-          <p className="text-xs">
-            Caps: {caps.limits.max_turns} turns, {caps.limits.max_session_minutes} minutes, $
-            {caps.limits.max_cost_usd} USD per session.
-          </p>
-          <label className="flex gap-2">
-            <input
-              type="checkbox"
-              checked={confirmed}
-              onChange={e => setConfirmed(e.target.checked)}
-            />
-            <span>I understand this spends model tokens on my account.</span>
-          </label>
-        </div>
-      ) : null}
-      <Button type="submit" size="sm" disabled={chat.starting || (live && !confirmed)}>
-        {chat.starting ? 'Starting…' : 'Start conversation'}
-      </Button>
-      {chat.error ? <ActionError error={chat.error} /> : null}
-    </form>
+    workspace &&
+    !chat.capsError &&
+    !!chat.caps?.live_allowed &&
+    ['ldp', 'pi'].includes(chat.caps.engine ?? '')
   );
 }
 
-function Conversation({ chat }: { chat: UseChat }) {
-  const { session, state } = chat;
+const PLACEHOLDER =
+  'Ask about a run or its results (Enter to send, Shift+Enter for a new line)';
+
+function composeMessage(draft: string, paths: string[]): string {
+  const text = draft.trim();
+  if (!paths.length) return text;
+  const list = paths.map(p => `- ${p}`).join('\n');
+  const block = `Attached files (workspace paths):\n${list}`;
+  return text ? `${text}\n\n${block}` : block;
+}
+
+function downloadText(filename: string, body: string) {
+  const a = document.createElement('a');
+  a.download = filename;
+  if (typeof URL.createObjectURL === 'function') {
+    const url = URL.createObjectURL(new Blob([body], { type: 'text/plain;charset=utf-8' }));
+    a.href = url;
+    a.click();
+    URL.revokeObjectURL(url);
+    return;
+  }
+  a.href = `data:text/plain;charset=utf-8,${encodeURIComponent(body)}`;
+  a.click();
+}
+
+export function ChatToolbar({ chat }: { chat: UseChat; workspace?: boolean }) {
+  const hasTranscript = chat.state.items.length > 0;
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [archives, setArchives] = useState<ChatArchiveInfo[]>([]);
+  useEffect(() => {
+    if (!historyOpen) return;
+    const ctrl = new AbortController();
+    fetchChatArchives(ctrl.signal).then(setArchives, () => {
+      if (!ctrl.signal.aborted) setArchives([]);
+    });
+    return () => ctrl.abort();
+  }, [historyOpen]);
+  async function exportTrace() {
+    let events: unknown[] | undefined;
+    if (chat.session) {
+      try {
+        events = (await fetchChatTrace(chat.session.session_id)).events;
+      } catch {
+        events = undefined;
+      }
+    }
+    const body = formatChatExport({
+      sessionId: chat.session?.session_id,
+      engine: chat.session?.engine,
+      mode: chat.session?.mode,
+      events,
+      items: chat.state.items,
+    });
+    downloadText(`kestrel-chat-${chat.session?.session_id ?? 'local'}.txt`, body);
+  }
+  async function exportArchive(sessionId: string) {
+    const { body } = await fetchChatArchive(sessionId);
+    downloadText(`kestrel-chat-${sessionId}.txt`, body);
+  }
+  async function newConversation() {
+    if (chat.state.busy) await chat.cancel();
+    chat.reset();
+  }
+  return (
+    <div className="flex items-center">
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="px-2"
+        disabled={!hasTranscript && !chat.state.busy}
+        title="New conversation"
+        aria-label="New conversation"
+        onClick={() => void newConversation()}
+      >
+        <Add aria-hidden />
+      </Button>
+      <Popover open={historyOpen} onOpenChange={setHistoryOpen}>
+        <PopoverTrigger asChild>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="px-2"
+            title="Conversation history"
+            aria-label="Conversation history"
+          >
+            <Chat aria-hidden />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-64 p-2">
+          {archives.length === 0 ? (
+            <p className="px-1 text-xs text-muted-foreground">No saved conversations yet.</p>
+          ) : (
+            <ul className="max-h-64 space-y-1 overflow-auto">
+              {archives.map(row => (
+                <li key={row.session_id}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-auto w-full justify-start py-1 font-mono text-xs"
+                    onClick={() => void exportArchive(row.session_id)}
+                  >
+                    {row.session_id}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </PopoverContent>
+      </Popover>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="px-2"
+        disabled={!hasTranscript}
+        title="Export conversation"
+        aria-label="Export conversation"
+        onClick={() => void exportTrace()}
+      >
+        <Download aria-hidden />
+      </Button>
+    </div>
+  );
+}
+
+export function ChatPanel({ workspace }: { workspace: boolean }) {
+  const ctx = useContext(ChatCtx);
+  if (ctx) return <ChatPanelView chat={ctx} workspace={workspace} />;
+  return <ChatPanelOwn workspace={workspace} />;
+}
+
+function ChatPanelOwn({ workspace }: { workspace: boolean }) {
+  const chat = useChat();
+  return <ChatPanelView chat={chat} workspace={workspace} />;
+}
+
+export function ChatPanelView({ chat, workspace = true }: { chat: UseChat; workspace?: boolean }) {
+  const { session, state, caps, capsError } = chat;
+  const available = chatLiveAllowed(chat, workspace);
   const [draft, setDraft] = useState('');
+  const [pending, setPending] = useState<{ path: string; name: string }[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const end = useRef<HTMLLIElement>(null);
   useEffect(() => {
     end.current?.scrollIntoView?.({ block: 'end' });
   }, [state.items.length]);
-  if (!session) return null;
   const pendingPermission = state.items.some(
     i => i.kind === 'permission' && i.resolution === 'pending'
   );
-  const assistantName =
-    session.engine === 'replay'
-      ? 'Assistant (replay)'
-      : session.engine === 'ldp'
-        ? 'Assistant (LDP)'
-        : 'Assistant (Pi)';
+  const canType = (!!session || available) && !state.busy;
+  const canSend =
+    canType &&
+    !chat.starting &&
+    !uploading &&
+    composeMessage(
+      draft,
+      pending.map(p => p.path)
+    ) !== '';
+
+  const [uploadError, setUploadError] = useState<unknown>(null);
 
   function submit() {
-    const text = draft.trim();
-    if (!text || state.busy) return;
+    const text = composeMessage(
+      draft,
+      pending.map(p => p.path)
+    );
+    if (!text || !canSend) return;
     setDraft('');
+    setPending([]);
     void chat.send(text);
+  }
+
+  async function attach(e: ChangeEvent<HTMLInputElement>) {
+    const files = [...(e.target.files ?? [])];
+    e.target.value = '';
+    if (!files.length) return;
+    setUploading(true);
+    setUploadError(null);
+    try {
+      for (const file of files) {
+        if (file.size > MAX_CHAT_UPLOAD_BYTES) {
+          throw new Error(`${file.name} exceeds ${MAX_CHAT_UPLOAD_BYTES} bytes`);
+        }
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const saved = await uploadChatFile(file.name, buf);
+        setPending(cur => [...cur, { path: saved.path, name: file.name }]);
+      }
+    } catch (err) {
+      setUploadError(err);
+    } finally {
+      setUploading(false);
+    }
   }
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge variant="outline">
-          {session.live
-            ? session.engine === 'ldp'
-              ? 'Live (LDP)'
-              : 'Live (Pi)'
-            : 'Replay (no model)'}
-        </Badge>
-        <Badge variant={session.mode === 'analysis' ? 'default' : 'outline'}>
-          {session.mode === 'analysis' ? 'Analysis mode: sees results, read-only' : 'Design mode'}
-        </Badge>
-        <Button size="sm" variant="ghost" onClick={chat.reset} className="ml-auto">
-          New conversation
-        </Button>
-      </div>
-      <p className="text-xs text-muted-foreground">{session.mode_label}</p>
+      {!workspace ? (
+        <p role="status" className="text-xs text-k-warn">
+          Start the server with a workspace to use chat.
+        </p>
+      ) : capsError ? (
+        <LoadErrorPanel error={capsError} />
+      ) : !caps ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          Loading chat…
+        </p>
+      ) : !available && !session ? (
+        <p role="status" className="text-xs text-k-warn">
+          Live chat is off. Start the server with{' '}
+          <code>--allow-writes --chat ldp --allow-chat</code> or configure Pi.
+        </p>
+      ) : null}
       <ol
         role="log"
         aria-label="Chat transcript"
@@ -196,22 +278,24 @@ function Conversation({ chat }: { chat: UseChat }) {
         aria-relevant="additions text"
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- scrollable region must be keyboard-focusable
         tabIndex={0}
-        className="min-h-0 flex-1 space-y-2 overflow-auto rounded-md border p-2"
+        className="min-h-0 flex-1 space-y-2 overflow-auto rounded-md border p-2 [scrollbar-color:var(--muted-foreground)_var(--card)]"
       >
-        {state.items.length === 0 ? (
-          <li className="text-sm text-muted-foreground">
-            Send a message to begin. Replay scenario:{' '}
-            <b>{session.scenarios.length ? 'chosen at start' : 'default'}</b>.
-          </li>
-        ) : null}
-        {state.items.map(item => (
-          <ChatItemView
-            key={item.key}
-            item={item}
-            assistantName={assistantName}
-            onRespond={(id, d) => void chat.respond(id, d)}
-          />
-        ))}
+        {state.items.map(item => {
+          const waiting = item.kind === 'user' && state.busy && !state.items.some(
+            candidate => candidate.turnId === item.turnId &&
+              (candidate.kind === 'tool' || candidate.kind === 'assistant' || candidate.kind === 'turn_end')
+          );
+          return (
+            <Fragment key={item.key}>
+              <ChatItemView item={item} onRespond={(id, d) => void chat.respond(id, d)} />
+              {waiting ? (
+                <li className="rounded-md border bg-muted/40 px-3 py-2 text-xs">
+                  <span role="status" aria-label="Assistant is working" className="inline-block size-4 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent motion-reduce:animate-none" />
+                </li>
+              ) : null}
+            </Fragment>
+          );
+        })}
         <li ref={end} aria-hidden />
       </ol>
       {chat.streamProblem ? (
@@ -220,6 +304,25 @@ function Conversation({ chat }: { chat: UseChat }) {
         </p>
       ) : null}
       {chat.error ? <ActionError error={chat.error} /> : null}
+      {uploadError ? <ActionError error={uploadError} /> : null}
+      {pending.length ? (
+        <ul className="flex flex-wrap gap-1 text-xs">
+          {pending.map(file => (
+            <li key={file.path}>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-auto py-0.5"
+                aria-label={`Remove ${file.path}`}
+                onClick={() => setPending(cur => cur.filter(p => p.path !== file.path))}
+              >
+                {file.path}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       <form
         className="space-y-1"
         onSubmit={e => {
@@ -230,43 +333,82 @@ function Conversation({ chat }: { chat: UseChat }) {
         <Label htmlFor="chat-input" className="sr-only">
           Message to the assistant
         </Label>
-        <Textarea
-          id="chat-input"
-          rows={3}
-          value={draft}
-          placeholder={
-            state.busy
-              ? pendingPermission
-                ? 'Waiting for your permission answer…'
-                : 'The assistant is working…'
-              : 'Message (Enter to send, Shift+Enter for a new line)'
-          }
-          readOnly={state.busy}
-          aria-busy={state.busy}
-          aria-keyshortcuts="Enter"
-          onChange={e => setDraft(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              submit();
+        <div className="flex items-end gap-1">
+          <Textarea
+            id="chat-input"
+            rows={3}
+            className="min-w-0 flex-1 placeholder:text-muted-foreground/60 [scrollbar-color:var(--muted-foreground)_var(--card)]"
+            value={draft}
+            placeholder={
+              state.busy
+                ? pendingPermission
+                  ? 'Waiting for your permission answer…'
+                  : 'The assistant is working…'
+                : PLACEHOLDER
             }
-            if (e.key === 'Escape' && state.busy) void chat.cancel();
-          }}
-        />
-        <div className="flex gap-2">
-          <Button type="submit" size="sm" disabled={state.busy || draft.trim() === ''}>
-            Send
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={!state.busy}
-            aria-keyshortcuts="Escape"
-            onClick={() => void chat.cancel()}
-          >
-            Cancel turn
-          </Button>
+            readOnly={!canType}
+            aria-busy={state.busy}
+            aria-keyshortcuts="Enter"
+            onChange={e => setDraft(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+              if (e.key === 'Escape' && state.busy) void chat.cancel();
+            }}
+          />
+          <div className="flex flex-col gap-1">
+            <input
+              ref={fileInput}
+              type="file"
+              multiple
+              className="sr-only"
+              aria-hidden
+              tabIndex={-1}
+              onChange={e => void attach(e)}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="px-2"
+              disabled={!(available || session) || state.busy || uploading}
+              title="Attach files to uploads/"
+              aria-label="Attach files"
+              onClick={() => fileInput.current?.click()}
+            >
+              <Attachment aria-hidden />
+            </Button>
+            <div className="relative">
+              {state.busy ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="px-2"
+                  aria-keyshortcuts="Escape"
+                  title="Cancel turn"
+                  aria-label="Cancel turn"
+                  onClick={() => void chat.cancel()}
+                >
+                  <StopFilled aria-hidden />
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="ghost"
+                  className="px-2"
+                  disabled={!canSend}
+                  title="Send"
+                  aria-label="Send"
+                >
+                  <Send aria-hidden />
+                </Button>
+              )}
+            </div>
+          </div>
         </div>
       </form>
     </div>
