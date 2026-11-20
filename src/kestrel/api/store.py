@@ -73,7 +73,7 @@ class RunStore:
             p = resolve_inside(self.root, *segments)
         except UnsafePath as exc:
             raise NotFound(str(exc)) from None
-        if not p.is_file():
+        if p != self.root.joinpath(*segments) or not p.is_file():
             raise NotFound("/".join(segments))
         if p.stat().st_size > MAX_FILE_BYTES:
             raise SchemaDrift("/".join(segments), [f"file larger than {MAX_FILE_BYTES} bytes"])
@@ -109,12 +109,16 @@ class RunStore:
         return sorted(out, key=lambda s: (s.created or "", s.run_id), reverse=True)
 
     def _summary(self, d: Path) -> RunSummary:
-        p = d / "run.json"
-        if not p.is_file():
-            return RunSummary(run_id=d.name, error="no run.json (incomplete or not a run)")
         try:
+            p = self._file(d.name, "run.json")
             raw = self._read_json(p)
             head = RunHead.model_validate(raw)
+            if head.run_id != d.name:
+                return RunSummary(run_id=d.name, error="run identity does not match directory")
+        except NotFound:
+            return RunSummary(run_id=d.name, error="no run.json (incomplete or not a run)")
+        except (OSError, RuntimeError):
+            return RunSummary(run_id=d.name, error="could not read run.json")
         except SchemaDrift as exc:
             return RunSummary(run_id=d.name, error="; ".join(exc.errors))
         except ValidationError as exc:

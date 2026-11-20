@@ -12,11 +12,14 @@ inside the Pi process. Run Pi in a container before using it with real data.
 
 Modes
 -----
-``design`` (default): may read suites, AgentSpec, requests, profiles and the dev-only variant
-projection under ``.kestrel/design_view/``; may not read ``runs/``, raw variant files or logs
-(they contain held-out variants), or other ``.kestrel/`` internals; may propose (write new files)
-inside ``suites/``, ``profiles/``, ``preregistrations/``, each write behind a permission card;
-``bash`` is limited to a few ``kestrel`` commands. Never: approvals, locks, ratings, paid runs.
+``workspace`` (UI default): analyze recorded runs, read ``uploads/``, and write drafts under
+``proposals/`` with approval; no bash and no eval-designer skill or CLI.
+``design`` (API/tests only): may read suites, AgentSpec, requests, profiles and the dev-only
+variant projection under ``.kestrel/design_view/``; may not read ``runs/``, raw variant files or
+logs (they contain held-out variants), or other ``.kestrel/`` internals; may propose (write new
+files) inside ``suites/``, ``profiles/``, ``preregistrations/``, each write behind a permission
+card; ``bash`` is limited to a few ``kestrel`` commands. Never: approvals, locks, ratings, paid
+runs.
 ``analysis`` (explicit): read-only, may read ``runs/``; no writes, no bash.
 """
 
@@ -28,6 +31,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+WORKSPACE_PROMPT = (
+    "Help the user understand recorded runs: traces, grades, missingness, and resource use. "
+    "Scientist-attached files are under uploads/; read them by those workspace paths. "
+    "Draft notes belong under proposals/ and need permission to write. Never approve, lock, "
+    "or modify registered evaluation rules. Do not design or rewrite evaluations. "
+    "Finish the turn with a plain assistant message."
+)
 DESIGN_VIEW_DIR = ".kestrel/design_view"
 DENY_PREFIX = "kestrel-policy:"
 READ_TOOLS = ("read", "grep", "find", "ls")
@@ -100,15 +110,19 @@ def ask(kind: str, summary: str, cost: dict[str, Any] | None = None) -> Decision
     return Decision("ask", kind=kind, summary=summary, cost=cost)
 
 
+def uses_design_view(mode: str) -> bool:
+    return mode == "design"
+
+
 @dataclass(frozen=True)
 class Policy:
     workspace: Path
-    mode: Literal["design", "analysis"] = "design"
+    mode: Literal["design", "analysis", "workspace"] = "workspace"
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def for_workspace(cls, workspace: str | Path, mode: str) -> Policy:
-        if mode not in ("design", "analysis"):
+        if mode not in ("design", "analysis", "workspace"):
             raise ValueError(f"unknown mode {mode!r}")
         return cls(Path(workspace).resolve(), mode)  # type: ignore[arg-type]
 
@@ -167,30 +181,46 @@ def read_decision(policy: Policy, rel: str | None, what: str) -> Decision:
         if _is_design_view(rel) or rel == ".kestrel":
             return allow()
         return deny(f"{what}: Kestrel internals (.kestrel/) are not readable by the assistant")
-    if policy.mode == "design":
-        if rel == "runs" or rel.startswith("runs/"):
-            return deny(
-                f"{what}: runs/ is not readable while designing an evaluation "
-                "(the assistant must not see results). Analysis mode is a separate session."
-            )
-        if _is_variants_area(rel) or _is_log(rel):
-            return deny(
-                f"{what}: raw variant files and approval logs contain held-out variants; read the "
-                f"dev-only view under {DESIGN_VIEW_DIR}/<suite>/ instead"
-            )
+    if policy.mode == "design" and (rel == "runs" or rel.startswith("runs/")):
+        return deny(
+            f"{what}: runs/ is not readable while designing an evaluation "
+            "(the assistant must not see results). Analysis mode is a separate session."
+        )
+    if policy.mode != "analysis" and (_is_variants_area(rel) or _is_log(rel)):
+        return deny(
+            f"{what}: raw variant files and approval logs contain held-out variants; read the "
+            f"dev-only view under {DESIGN_VIEW_DIR}/<suite>/ instead"
+        )
+    if policy.mode == "workspace":
+        parts = rel.split("/")
+        if parts[0] not in (
+            "suites",
+            "profiles",
+            "preregistrations",
+            "runs",
+            "proposals",
+            "uploads",
+        ) or any(
+            part.startswith(".") for part in parts
+        ):
+            return deny(f"{what}: path is outside the workspace chat read scope")
     return allow()
 
 
 def write_decision(
     policy: Policy, rel: str | None, tool: str, *, exists: bool | None = None
 ) -> Decision:
-    if policy.mode != "design":
+    if policy.mode == "analysis":
         return deny(f"{tool}: analysis mode is read-only")
     if rel is None:
         return deny(f"{tool}: path is outside the workspace")
     parts = rel.split("/")
     if rel == "." or len(parts) == 1:
         return deny(f"{tool}: files at the workspace root are managed by Kestrel")
+    if policy.mode == "workspace":
+        if parts[0] != "proposals" or any(part.startswith(".") for part in parts) or _is_log(rel):
+            return deny(f"{tool}: workspace chat can only write drafts under proposals/")
+        return ask("write", f"{tool.capitalize()} {rel}")
     if parts[0] not in ("suites", "profiles", "preregistrations"):
         return deny(f"{tool}: writes are limited to suites/, profiles/ and preregistrations/")
     if _is_log(rel):
@@ -239,7 +269,7 @@ def _path_args(tokens: list[str], nwords: int) -> list[tuple[str, str]]:
 
 def bash_decision(policy: Policy, command: str) -> Decision:
     if policy.mode != "design":
-        return deny("bash is not available in analysis mode")
+        return deny(f"bash is not available in {policy.mode} mode")
     toks = _tokens(command)
     if toks is None:
         return deny(

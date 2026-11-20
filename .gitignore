@@ -9,12 +9,20 @@ build/
 .pytest_cache/
 # Kestrel run outputs (may contain agent outputs; never commit by default)
 .kestrel/
-runs/
+/runs/*
+!/runs/batches/
+/runs/batches/*
+!/runs/batches/demo-synthetic/
+!/runs/batches/demo-synthetic/**
+/proposals/
 
 # Secrets (API keys); never commit
 .env
 .env.*
 !.env.example
 
-# Live Kosmos/Edison complete logs (raw conversation/task/file bodies). Never git-add.
+# Live Kosmos/Edison complete logs and frozen handoff bodies. Never git-add.
 data/
+
+# The UI's data layer is source code.
+!/ui/src/data/

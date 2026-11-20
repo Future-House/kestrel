@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import threading
 import time
@@ -251,6 +252,15 @@ def sse(text: str) -> list[dict]:
     return [json.loads(x[6:]) for x in text.splitlines() if x.startswith("data: ")]
 
 
+def test_routes_default_session_is_workspace(workspace_dir: Path) -> None:
+    with client(workspace_dir) as c:
+        r = c.post("/api/chat/sessions", json={"scenario": "normal_turn"})
+        assert r.status_code == 200, r.text
+        info = r.json()
+        assert info["mode"] == "workspace"
+        assert "Design mode" not in info["mode_label"]
+
+
 def test_routes_full_turn(workspace_dir: Path) -> None:
     with client(workspace_dir) as c:
         caps = c.get("/api/chat").json()
@@ -337,6 +347,47 @@ def test_live_chat_needs_flag_and_budget(workspace_dir: Path) -> None:
         assert c.get("/api/chat").json()["budget_notice"]
         r = c.post("/api/chat/sessions", json={"mode": "design"})  # budget not confirmed
         assert r.status_code == 403 and r.json()["error"] == "budget_not_confirmed"
+
+
+def test_upload_and_trace(workspace_dir: Path) -> None:
+    with client(workspace_dir) as c:
+        r = c.post(
+            "/api/chat/uploads",
+            json={"name": "hello world.txt", "content_b64": base64.b64encode(b"hi").decode()},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["path"] == "uploads/hello-world.txt"
+        assert (workspace_dir / "uploads" / "hello-world.txt").read_bytes() == b"hi"
+        created = c.post(
+            "/api/chat/sessions", json={"mode": "design", "scenario": "normal_turn"}
+        )
+        sid = created.json()["session_id"]
+        c.post(f"/api/chat/sessions/{sid}/messages", json={"type": "user_message", "text": "hi"})
+        tr = c.get(f"/api/chat/sessions/{sid}/trace")
+        assert tr.status_code == 200
+        events = tr.json()["events"]
+        assert any(e["type"] == "user_message" for e in events)
+
+
+def test_session_is_archived_in_export_format(workspace_dir: Path) -> None:
+    with client(workspace_dir) as c:
+        sid = c.post(
+            "/api/chat/sessions", json={"mode": "design", "scenario": "normal_turn"}
+        ).json()["session_id"]
+        c.post(f"/api/chat/sessions/{sid}/messages", json={"type": "user_message", "text": "hi"})
+        c.get(f"/api/chat/sessions/{sid}/events", params={"limit": 20, "max_seconds": 2})
+        listed = c.get("/api/chat/archives").json()["archives"]
+        assert listed and listed[0]["session_id"] == sid
+        got = c.get(f"/api/chat/archives/{sid}").json()
+        text = got["body"]
+        assert got["path"] == f".kestrel/chat/{sid}.txt"
+        assert f"session_id: {sid}" in text
+        assert "You: hi" in text
+        assert "--- kestrel.chat/v1 ---" in text
+        assert (workspace_dir / ".kestrel" / "chat" / f"{sid}.txt").read_text(
+            encoding="utf-8"
+        ) == text
 
 
 def test_thread_safety_of_watcher_with_chat(workspace_dir: Path) -> None:

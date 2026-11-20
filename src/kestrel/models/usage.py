@@ -28,8 +28,10 @@ class UsageSource(StrEnum):
 
     PROVIDER_OBSERVED = "provider_observed"
     PROVIDER_ESTIMATE = "provider_estimate"
+    SQL = "sql"
     INDEPENDENT_INVOICE = "independent_invoice"
     CLIENT_WALL_CLOCK = "client_wall_clock"
+    SYNTHETIC_FIXTURE = "synthetic_fixture"
     MIXED = "mixed"
     UNKNOWN = "unknown"
 

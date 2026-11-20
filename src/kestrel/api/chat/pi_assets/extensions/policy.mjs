@@ -36,7 +36,7 @@ const startsWithSeq = (arr, seq) => seq.every((s, i) => arr[i] === s);
 const inList = (list, arr) => list.some((seq) => startsWithSeq(arr, seq) && arr.length >= seq.length);
 
 export function makePolicy(workspace, mode) {
-  if (mode !== "design" && mode !== "analysis") throw new Error(`unknown mode ${mode}`);
+  if (!["design", "analysis", "workspace"].includes(mode)) throw new Error(`unknown mode ${mode}`);
   return { workspace: fs.realpathSync(workspace), mode };
 }
 
@@ -95,21 +95,33 @@ export function readDecision(policy, rel, what) {
           "(the assistant must not see results). Analysis mode is a separate session.",
       );
     }
-    if (isVariantsArea(rel) || isLog(rel)) {
-      return deny(
-        `${what}: raw variant files and approval logs contain held-out variants; read the ` +
-          `dev-only view under ${DESIGN_VIEW_DIR}/<suite>/ instead`,
-      );
+  }
+  if (policy.mode !== "analysis" && (isVariantsArea(rel) || isLog(rel))) {
+    return deny(
+      `${what}: raw variant files and approval logs contain held-out variants; read the ` +
+        `dev-only view under ${DESIGN_VIEW_DIR}/<suite>/ instead`,
+    );
+  }
+  if (policy.mode === "workspace") {
+    const parts = rel.split("/");
+    if (!["suites", "profiles", "preregistrations", "runs", "proposals", "uploads"].includes(parts[0]) || parts.some(part => part.startsWith("."))) {
+      return deny(`${what}: path is outside the workspace chat read scope`);
     }
   }
   return allow();
 }
 
 export function writeDecision(policy, rel, tool, exists) {
-  if (policy.mode !== "design") return deny(`${tool}: analysis mode is read-only`);
+  if (policy.mode === "analysis") return deny(`${tool}: analysis mode is read-only`);
   if (rel === null) return deny(`${tool}: path is outside the workspace`);
   const parts = rel.split("/");
   if (rel === "." || parts.length === 1) return deny(`${tool}: files at the workspace root are managed by Kestrel`);
+  if (policy.mode === "workspace") {
+    if (parts[0] !== "proposals" || parts.some(part => part.startsWith(".")) || isLog(rel)) {
+      return deny(`${tool}: workspace chat can only write drafts under proposals/`);
+    }
+    return ask("write", `${tool[0].toUpperCase() + tool.slice(1)} ${rel}`);
+  }
   if (!["suites", "profiles", "preregistrations"].includes(parts[0])) {
     return deny(`${tool}: writes are limited to suites/, profiles/ and preregistrations/`);
   }
@@ -152,7 +164,7 @@ function pathArgs(toks, nwords) {
 }
 
 export function bashDecision(policy, command) {
-  if (policy.mode !== "design") return deny("bash is not available in analysis mode");
+  if (policy.mode !== "design") return deny(`bash is not available in ${policy.mode} mode`);
   const toks = tokens(command);
   if (toks === null) {
     return deny(

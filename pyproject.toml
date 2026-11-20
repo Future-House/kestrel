@@ -44,6 +44,7 @@ api = ["fastapi>=0.115", "uvicorn>=0.30"]
 chat = []
 # Edison job as agent under test. Live calls still need --allow-paid-api and an approved budget.
 edison = ["edison-client>=0.18"]
+sql = ["psycopg[binary]>=3.2,<4"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",

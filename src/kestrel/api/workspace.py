@@ -9,16 +9,18 @@ Layout (``kestrel workspace init``)::
       suites/<suite_id>/      # suite.yaml, cases/, agents/, variants/, pools/, experts/
       profiles/  preregistrations/
       runs/<run_id>/          # immutable run records (+ status.json for background jobs)
+      uploads/                # scientist-attached files for workspace chat
       .kestrel/history/       # content-addressed snapshots (see kestrel.api.history)
+      .kestrel/chat/          # archived chat exports (not readable by the assistant)
 
-Rules: a workspace must never live inside a Kestrel git checkout (fellow/real data must not be one
-``git add`` away from the repo); fixture suites are copied in (copy-on-edit), never edited in
-place. Base-install only.
+Workspaces may contain private data and are gitignored on creation. Fixture suites are copied in
+(copy-on-edit), never edited in place. Base-install only.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,16 +29,26 @@ from typing import Any
 import yaml
 from pydantic import Field, ValidationError
 
-from kestrel.api.files import atomic_write_text
-from kestrel.api.paths import UnsafePath, check_id
+from kestrel.api.files import atomic_write_bytes, atomic_write_text
+from kestrel.api.paths import SAFE_ID, UnsafePath, check_id, resolve_inside
 from kestrel.models.common import StrictModel
 
 WORKSPACE_SCHEMA_VERSION = "kestrel.workspace/v1"
 MANIFEST_NAME = "workspace.yaml"
-DEFAULT_WORKSPACE = Path.home() / "kestrel-workspace"
-SUBDIRS = ("suites", "profiles", "preregistrations", "runs", ".kestrel/history")
+DEFAULT_WORKSPACE = Path(".kestrel/workspace")
+SUBDIRS = (
+    "suites",
+    "profiles",
+    "preregistrations",
+    "runs",
+    "uploads",
+    ".kestrel/history",
+    ".kestrel/chat",
+)
+UPLOADS_DIR = "uploads"
+MAX_CHAT_UPLOAD_BYTES = 4 * 1024 * 1024
 # Top-level directories whose files the API may read through the workspace file endpoints.
-READABLE_TOP = ("suites", "profiles", "preregistrations")
+READABLE_TOP = ("suites", "profiles", "preregistrations", "proposals", "uploads")
 _COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
 
 
@@ -68,15 +80,6 @@ def kestrel_checkout_root(path: str | Path) -> Path | None:
     return None
 
 
-def refuse_inside_checkout(path: str | Path) -> None:
-    root = kestrel_checkout_root(path)
-    if root is not None:
-        raise WorkspaceError(
-            f"{path} is inside the Kestrel git checkout {root}. Workspaces may hold real data and "
-            f"must live elsewhere (default: {DEFAULT_WORKSPACE})."
-        )
-
-
 def workspace_agents_md() -> str:
     from importlib import resources
 
@@ -89,7 +92,6 @@ def workspace_agents_md() -> str:
 
 def init_workspace(path: str | Path, name: str | None = None) -> Path:
     root = Path(path).expanduser().resolve()
-    refuse_inside_checkout(root)
     if (root / MANIFEST_NAME).exists():
         raise WorkspaceError(f"{root} is already a workspace")
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
@@ -108,6 +110,52 @@ def init_workspace(path: str | Path, name: str | None = None) -> Path:
     # instructions for any coding agent started in this directory (the chat engine uses it)
     atomic_write_text(root / "AGENTS.md", workspace_agents_md())
     return root
+
+
+def sanitize_upload_name(name: str) -> str:
+    """Basename that ``check_id`` accepts; never a path."""
+    raw = Path(str(name).replace("\\", "/")).name.strip()
+    if not raw or raw in {".", ".."}:
+        raise WorkspaceError("invalid upload name")
+    stem, ext = Path(raw).stem, Path(raw).suffix.lower().lstrip(".")
+
+    def clean(part: str) -> str:
+        chars = [ch if re.match(r"[A-Za-z0-9._-]", ch) else "-" for ch in part]
+        return re.sub(r"-{2,}", "-", "".join(chars)).strip(".-")
+
+    stem_c = clean(stem) or "file"
+    if not stem_c[0].isalnum():
+        stem_c = f"f{stem_c}"
+    ext_c = clean(ext)
+    out = f"{stem_c}.{ext_c}" if ext_c else stem_c
+    if len(out) > 200:
+        keep = 200 - (len(ext_c) + 1 if ext_c else 0)
+        out = f"{stem_c[:keep]}.{ext_c}" if ext_c else stem_c[:200]
+    if not SAFE_ID.fullmatch(out) or ".." in out:
+        raise WorkspaceError("invalid upload name")
+    return out
+
+
+def save_chat_upload(root: str | Path, filename: str, data: bytes) -> Path:
+    """Write ``data`` under ``<workspace>/uploads/``. Existing workspaces get the directory."""
+    if len(data) > MAX_CHAT_UPLOAD_BYTES:
+        raise WorkspaceError(
+            f"upload exceeds {MAX_CHAT_UPLOAD_BYTES} bytes ({len(data)} bytes given)"
+        )
+    ws = Path(root).resolve()
+    dest_dir = resolve_inside(ws, UPLOADS_DIR)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = sanitize_upload_name(filename)
+    stem, suffix = Path(name).stem, Path(name).suffix
+    dest = resolve_inside(ws, UPLOADS_DIR, name)
+    n = 2
+    while dest.exists():
+        dest = resolve_inside(ws, UPLOADS_DIR, f"{stem}-{n}{suffix}")
+        n += 1
+        if n > 10_000:
+            raise WorkspaceError("too many uploads with this name")
+    atomic_write_bytes(dest, data)
+    return dest
 
 
 @dataclass(frozen=True)
@@ -139,7 +187,6 @@ class SuiteOverview:
 class Workspace:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).expanduser().resolve()
-        refuse_inside_checkout(self.root)
         mp = self.root / MANIFEST_NAME
         if not mp.is_file():
             raise WorkspaceError(
@@ -158,6 +205,9 @@ class Workspace:
     # ------------------------------------------------------------------ paths
     @property
     def runs_dir(self) -> Path:
+        checkout = kestrel_checkout_root(self.root)
+        if checkout is not None and self.root == checkout / DEFAULT_WORKSPACE:
+            return checkout / "runs"
         return self.root / "runs"
 
     @property

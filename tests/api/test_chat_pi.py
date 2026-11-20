@@ -114,6 +114,22 @@ async def test_spawn_arguments_environment_and_scoping(ws: Path) -> None:
         await s.close()
 
 
+async def test_workspace_mode_omits_designer_skill(ws: Path) -> None:
+    s, _eng, record = make("normal_turn", ws, mode="workspace")
+    try:
+        await run_turn(s)
+        argv = json.loads(record.read_text())["argv"]
+        assert "--skill" not in argv
+        prompt = argv[argv.index("--append-system-prompt") + 1]
+        assert "draft evaluation designs" not in prompt
+        assert "DESIGN mode" not in prompt
+        assert "design an evaluation" not in prompt.lower()
+        assert "bash" not in argv[argv.index("--tools") + 1]
+        assert not (ws / ".kestrel/design_view").exists()
+    finally:
+        await s.close()
+
+
 async def test_analysis_mode_gets_no_write_or_bash_tool(ws: Path) -> None:
     s, _eng, record = make("normal_turn", ws, mode="analysis")
     try:

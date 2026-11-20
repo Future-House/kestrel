@@ -1,0 +1,40 @@
+{
+  "schema_version": "kestrel.pipeline_provenance/v1",
+  "origin": "new",
+  "created_utc": "2026-11-20T17:15:31Z",
+  "kestrel_version": "0.1.0.dev0",
+  "source": null,
+  "source_files": {},
+  "changes": [
+    {
+      "utc": "2026-11-20T17:15:58Z",
+      "path": "data/measurements.csv",
+      "before": null,
+      "after": "sha256:d287324521e00f0293357af1db62f2b7bc5451ac44ea0a5560013429b5da1e07"
+    },
+    {
+      "utc": "2026-11-20T17:15:58Z",
+      "path": "scripts/check_profile.py",
+      "before": null,
+      "after": "sha256:9b9e53596afbcee175aa015b3f992f642cb0fa2efe074d72e38ec1bd4b903816"
+    },
+    {
+      "utc": "2026-11-20T17:15:58Z",
+      "path": "stages/profile-table.md",
+      "before": "sha256:8bbc9d73dc5abe44861478c7f37148168cbdbbcdfe1b4894798fdb8159dec3bf",
+      "after": "sha256:7a4f524aaa0c027a0b1dc3434b99a64e249153121adace8fb701754b3bd9ca92"
+    },
+    {
+      "utc": "2026-11-20T17:15:58Z",
+      "path": "stages/write-summary.md",
+      "before": "sha256:5659c28162e23d25d9531187d0218e23985151d5710f052fc8b098f9d8afe391",
+      "after": "sha256:aef681e880999ca28a93eed61ad0ba6a0d3f6013c1f02e4910b784be3bdcf676"
+    },
+    {
+      "utc": "2026-11-20T17:16:09Z",
+      "path": "stages/profile-table.md",
+      "before": "sha256:7a4f524aaa0c027a0b1dc3434b99a64e249153121adace8fb701754b3bd9ca92",
+      "after": "sha256:e32afb213f193528c04f09810e2a656cab0fcbe3cfd54fab7d66c1ebede60dde"
+    }
+  ]
+}

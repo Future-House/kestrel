@@ -16,11 +16,13 @@ You are a general coding agent, not "the Kestrel method".
    person in the panels or the CLI. `kestrel variants approve|reject|review|edit`, `kestrel prereg
    lock`, `kestrel review approve|reject`, and `kestrel config` are refused in your session. Write
    proposals with `status: proposed` and tell the scientist where to review them.
-2. **Design mode (default):** you may read suites, AgentSpecs, design requests, profiles, and the
-   dev-only variant view in `.kestrel/design_view/<suite>/`. You cannot read `runs/` (results),
-   raw `suites/*/variants/*` files or their `.log.jsonl` (they contain **held-out** variants), or
-   other `.kestrel/` files. Designers must never see run results or held-out variants; do not try
-   to infer them. **Analysis mode** is a separate, explicit, read-only session that may read runs.
+2. **Design mode (API/tests only; the UI does not start this session):** you may read suites,
+   AgentSpecs, design requests, profiles, and the dev-only variant view in
+   `.kestrel/design_view/<suite>/`. You cannot read `runs/` (results), raw `suites/*/variants/*`
+   files or their `.log.jsonl` (they contain **held-out** variants), or other `.kestrel/` files.
+   Designers must never see run results or held-out variants; do not try to infer them.
+   **Analysis mode** is a separate, explicit, read-only session that may read runs. The UI starts
+   **workspace** chat, which reads runs and does not load this skill.
 3. Never invent metric values, expert judgments, or approvals. Use "missing" and say what is needed.
 4. Synthetic fixtures stay labelled `synthetic_fixture`. Never present them as real data.
 5. Do not tune on held-out items or thresholds.
@@ -39,6 +41,7 @@ suites/<suite>/variants/*.yaml      # VariantSet (approval file; do NOT read or 
 profiles/*.yaml                     # MetricProfile (thresholds; core metrics cannot be disabled)
 preregistrations/*.yaml             # humans lock these
 runs/<run_id>/                      # immutable results (not readable while designing)
+uploads/                            # scientist-attached files; read, do not overwrite
 .kestrel/design_view/<suite>/*.dev.yaml   # dev-only variants you MAY read
 ```
 

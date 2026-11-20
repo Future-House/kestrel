@@ -1,0 +1,11 @@
+# SYNTHETIC FIXTURE — Kestrel splice-loop toy. Not a scientific evaluation.
+suite_id: kestrel-stage-splice-toy
+version: 0.1.0
+provenance: synthetic_fixture
+cases_dir: cases
+experts_dir: null
+agent: {kind: "python:kestrel.examples.stage_splice.agents:stage_one"}
+designers: []
+detection_threshold: 0.1
+stage_graph: stages.yaml
+epsilon: 0.05

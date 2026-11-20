@@ -1,0 +1,116 @@
+"""Compile one package stage into a fresh-context ``TaskInput``.
+
+The task carries the stage instructions (parameters substituted) as the prompt and the
+stage's bundled inputs plus checksum-verified upstream handoff files as
+``context.attachments``. ``KosmosAgentUnderTest.run`` uploads those attachments and sends
+the prompt as the opening message of a new session; it carries no earlier conversation.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field
+
+from kestrel.models import TaskInput
+from kestrel.models.common import StrictModel
+from kestrel.models.handoff import load_handoff
+from kestrel.pipelines.package import FILES_DIR, PipelineError, require_valid
+from kestrel.stages.promote import HANDOFF_FILENAME, sha256_file
+
+
+class StageTask(StrictModel):
+    pipeline_id: str
+    stage_id: str
+    task: TaskInput
+    input_checksums: dict[str, str] = Field(
+        description="Attachment name -> sha256 for every file given to the stage."
+    )
+
+
+def _handoff_file(stage: str, directory: Path, name: str) -> tuple[Path, str]:
+    directory = Path(directory).resolve()
+    manifest = load_handoff(directory / HANDOFF_FILENAME)
+    if manifest.stage_id != stage:
+        raise PipelineError(
+            f"{directory}/{HANDOFF_FILENAME} is for stage {manifest.stage_id!r}, not {stage!r}"
+        )
+    if manifest.n_pending:
+        raise PipelineError(f"stage {stage!r} handoff has {manifest.n_pending} pending items")
+    out = next((o for o in manifest.outputs if o.name == name), None)
+    if out is None or not out.sha256:
+        raise PipelineError(f"stage {stage!r} handoff does not pin {name!r}")
+    path = (directory / (out.path or out.name)).resolve()
+    if not path.is_relative_to(directory) or not path.is_file():
+        raise PipelineError(f"stage {stage!r} output {name!r} is missing or outside {directory}")
+    actual = sha256_file(path)
+    if actual != out.sha256:
+        raise PipelineError(f"stage {stage!r} output {name!r} does not match its handoff sha256")
+    return path, actual
+
+
+def build_stage_task(
+    pkg: Path,
+    stage_id: str,
+    *,
+    params: dict[str, str] | None = None,
+    handoffs: dict[str, Path] | None = None,
+) -> StageTask:
+    """Validate the package, then resolve one stage from the owned copy only."""
+    pkg = Path(pkg).resolve()
+    manifest = require_valid(pkg)
+    stage = manifest.stage(stage_id)
+    params = dict(params or {})
+    handoffs = dict(handoffs or {})
+
+    declared = {p.name for p in stage.parameters}
+    if set(params) != declared:
+        raise PipelineError(
+            f"stage {stage_id!r} parameters: missing {sorted(declared - set(params))}, "
+            f"unknown {sorted(set(params) - declared)}"
+        )
+    needed = {c.stage for c in stage.consumes}
+    if set(handoffs) != needed:
+        raise PipelineError(
+            f"stage {stage_id!r} handoffs: missing {sorted(needed - set(handoffs))}, "
+            f"unused {sorted(set(handoffs) - needed)}"
+        )
+
+    parts = []
+    for rel in stage.instructions:
+        try:
+            parts.append((pkg / FILES_DIR / rel).read_text(encoding="utf-8"))
+        except UnicodeDecodeError:
+            raise PipelineError(f"instruction file is not UTF-8 text: {rel}") from None
+    prompt = "\n\n".join(parts)
+    for p in stage.parameters:
+        if p.placeholder not in prompt:
+            raise PipelineError(f"placeholder {p.placeholder!r} does not occur in the instructions")
+        prompt = prompt.replace(p.placeholder, params[p.name])
+    left = [p.placeholder for p in stage.parameters if p.placeholder in prompt]
+    if left:
+        raise PipelineError(f"placeholders remain after substitution: {left}")
+
+    pins = {f.path: f.sha256 for f in manifest.files}
+    attachments: list[dict[str, str]] = []
+    checksums: dict[str, str] = {}
+    for item in stage.inputs:
+        attachments.append({"path": str(pkg / FILES_DIR / item.path), "name": item.name})
+        checksums[item.name] = pins[item.path]
+    for c in stage.consumes:
+        path, digest = _handoff_file(c.stage, handoffs[c.stage], c.name)
+        attachments.append({"path": str(path), "name": c.name})
+        checksums[c.name] = digest
+
+    task = TaskInput(
+        task_id=f"{manifest.pipeline_id}:{stage_id}",
+        prompt=prompt,
+        context={"attachments": attachments},
+        family=stage_id,
+    )
+    return StageTask(
+        pipeline_id=manifest.pipeline_id,
+        stage_id=stage_id,
+        task=task,
+        input_checksums=checksums,
+    )

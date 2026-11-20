@@ -1,0 +1,16 @@
+# SYNTHETIC FIXTURE — written by Kestrel maintainers; not a real researcher request.
+schema_version: kestrel.design_request/v2
+case_id: toy-splice
+split: dev
+provenance: {kind: synthetic_fixture, author: kestrel-maintainers, created: "2026-11-17", permission: public}
+domain: tooling
+area: pipeline_orchestration
+intent: Echo a two-stage handoff so Kestrel can freeze outputs and test non-inferiority.
+agent: {summary: Toy echo AUT that writes a JSON ledger., framework: custom, io_contract: "Text in, text out."}
+available_datasets: []
+required_capabilities:
+  - id: staged_handoff
+    description: Write and consume a machine-readable handoff file.
+    construct_kind: procedural
+    tags: [staged_handoff]
+target_num_tasks: 1

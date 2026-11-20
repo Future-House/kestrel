@@ -97,6 +97,7 @@ class ChatSession:
         self._closed = False
         self._turn_open = False
         self._lock = asyncio.Lock()
+        self.archive: Callable[[ChatSession], None] | None = None
 
     # ---------------------------------------------------------------- events
     async def emit(self, partial: dict[str, Any]) -> dict[str, Any]:
@@ -118,6 +119,8 @@ class ChatSession:
             for q in list(self._subs):
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(event)
+        if event["type"] == "turn_end":
+            self._write_archive()
         if event["type"] == "turn_end" and event["reason"] == "session_cap" and not self._closed:
             await self.close()
         return event
@@ -177,9 +180,16 @@ class ChatSession:
             self._turn_open = True
         await self.engine.handle(msg)
 
+    def _write_archive(self) -> None:
+        if self.archive is None:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            self.archive(self)
+
     async def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self._write_archive()
             await self.engine.close()
 
     @property

@@ -17,7 +17,11 @@ This is a **research prototype** (v0.1.0.dev0) in the FutureHouse ecosystem. It 
 - Metrics in core / request / user tiers, plus AUT tokens, cost, and time (not mixed with designer generation cost)
 - Replayable Hugging Face recipes, a review gate, and a sandbox for generated code
 - Agents under test: a Python object, an LDP agent, an Edison named job (`--agent edison`), or Kosmos/Aries chat (`--agent kosmos`)
-- Local CLI, JSON + Markdown reports, and an optional read-only UI (`kestrel serve`)
+- Stage handoffs (`kestrel.handoff/v1`) and non-inferiority against a working reference (`kestrel stages`), tested with toy stages; live-log promotion is not wired
+- Pipeline packages (`kestrel pipeline`): import a local pipeline without executing it, or create one, as a checksummed directory of portable instructions; validate and export it. Kosmos stage execution is tested only with a fake client (`docs/pipelines.md`)
+- Scientist-in-the-loop improvement: measure, change one factor on the consuming suite, freeze when `stages decide` accepts (`docs/roadmap.md`, Pipeline improvement loop)
+- Sequential batch agent runs (`kestrel run-agent --repeats`, repeatable `--artifact`) with `batch.json` spread on score, cost, tokens, and wall time
+- Local CLI, JSON + Markdown reports, and a loopback UI for run traces, metrics, and usage; workspace editing and chat are opt-in
 
 What is built vs planned is in `docs/architecture.md`. Do not treat planned items as working.
 
@@ -43,9 +47,9 @@ kestrel bench run --suite src/kestrel/examples/design_bench --runs-dir /tmp/krun
 kestrel bench report --run dev --runs-dir /tmp/kruns --no-write | less
 ```
 
-Outputs go to `<runs-dir>/<run-id>/` (default `.kestrel/runs/`). Variants, metric profiles, pre-registration, recipes, and review are documented in `docs/architecture.md` and `kestrel --help`.
+Outputs go to `runs/<run-id>/` by default. The checkout includes the synthetic batch example `runs/batches/demo-synthetic/`. Default `run-agent` results are indexed under `runs/batches/`. Other run directories are gitignored because runs can contain private data. Variants, metric profiles, pre-registration, recipes, and review are documented in `docs/architecture.md` and `kestrel --help`.
 
-To browse a run locally: install the `api` extra, `npm run build` in `ui/`, then `kestrel serve --runs-dir /tmp/kruns` (loopback only).
+To start the local UI, install the `api` and `ldp` extras, run `npm install && npm run build` in `ui/`, then run `kestrel serve` from the checkout root. It creates or reuses `.kestrel/workspace/` in the checkout, uses the checkout's `runs/`, enables workspace writes, and selects LDP chat. Use `--workspace PATH` to select another existing workspace. Live chat requires a session budget confirmation and may incur provider charges. The server binds to loopback. Use `kestrel serve --read-only` to browse checkout runs without a workspace or chat; `--runs-dir` selects another run directory in this mode. See `ui/README.md` for setup and local usage inspection.
 
 ## Evaluate an agent
 
@@ -69,11 +73,11 @@ See `src/kestrel/examples/custom_agent_quickstart.py`. Wrap an LDP agent with `L
 Live use needs `fhkestrel[edison]`, `EDISON_PLATFORM_API_KEY`, `--allow-paid-api`, and a **provider-USD cap**. Paid Edison/Kosmos default to **$5** (`--max-usd`, suite `agent.kwargs.usd_cap`, or `KESTREL_AUT_MAX_USD`). That is observed usage, not an invoice, and it cannot abort an in-flight token stream—pair it with `--max-wall-s`. When the cap or wall limit trips, Kestrel requests `cancel_task` on known **trajectory** ids and skips remaining local tasks. Chat **session** ids are not trajectory ids and 404 on cancel.
 
 ```bash
-kestrel run-agent --artifact eval.json --agent kosmos --allow-paid-api \
-  --max-usd 5 --max-wall-s 720
+kestrel run-agent --artifact tests/fixtures/kosmos_probe/artifact.json --agent kosmos \
+  --allow-paid-api --max-usd 5 --max-wall-s 240 --cancel-when-child
 ```
 
-Raw Kosmos dumps (conversation, usage, tasks, files) are written under gitignored `data/kosmos_logs/<run_id>/`. Parent and `subagent_*` usage are not summed. Details: `docs/usage.md`.
+After Kosmos dispatch, `run-agent` saves `monitor.json` in the complete-log directory and immediately prints the session ID, project ID, and state path. If the local process exits, reattach with `kestrel kosmos monitor --state /exact/path/to/monitor.json --allow-paid-api`, or supply explicit IDs, a destination, and both caps. Kestrel harvests the paginated conversation, usage, tasks, and files. A watchdog stop leaves the run incomplete. Posted USD is a lower bound on session and project-child cost; Kestrel cannot guarantee a hard USD ceiling without incremental provider usage or provider-enforced request budgets. See [usage measurement](docs/usage.md#kosmos--aries-chat-aut-built-offline-fakes).
 
 ## Develop
 
@@ -86,8 +90,10 @@ ruff check src tests && ruff format --check src tests
 
 - `docs/architecture.md` — design, invariants, [built] vs [planned]
 - `docs/usage.md` — AUT tokens/cost/time, Edison and Kosmos adapters, spend caps
+- `docs/pipelines.md` — pipeline package import, creation, export, and stage tasks
 - `docs/landscape.md` — related systems
-- `docs/research_plan.md` / `docs/roadmap.md` — hypotheses and milestones
+- `docs/research_plan.md` / `docs/roadmap.md` — hypotheses and milestones, including the
+  [planned agent-assisted DTO pilot](docs/roadmap.md#agent-assisted-dto-pilot-planned)
 - `AGENTS.md` — contributor conventions
 
 ## License

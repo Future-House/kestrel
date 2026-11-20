@@ -18,6 +18,14 @@ from kestrel.models.artifact import (
     Transformation,
     compute_task_id,
 )
+from kestrel.models.child_span import (
+    CHILD_SPAN_SCHEMA_VERSION,
+    SPAN_COVERAGE_SCHEMA_VERSION,
+    ChildSpan,
+    RoleRollup,
+    SpanCoverageReport,
+    SpanVocab,
+)
 from kestrel.models.common import (
     ARTIFACT_SCHEMA_VERSION,
     DESIGN_REQUEST_SCHEMA_VERSION,
@@ -26,6 +34,14 @@ from kestrel.models.common import (
     ManualIntervention,
     Split,
     stable_hash,
+)
+from kestrel.models.handoff import (
+    HANDOFF_SCHEMA_VERSION,
+    STAGE_GRAPH_SCHEMA_VERSION,
+    HandoffManifest,
+    HandoffOutput,
+    StageGraph,
+    StageSpec,
 )
 from kestrel.models.request import (
     AcceptanceCriterion,
@@ -63,7 +79,11 @@ from kestrel.models.usage import (
 
 __all__ = [
     "ARTIFACT_SCHEMA_VERSION",
+    "CHILD_SPAN_SCHEMA_VERSION",
     "DESIGN_REQUEST_SCHEMA_VERSION",
+    "HANDOFF_SCHEMA_VERSION",
+    "SPAN_COVERAGE_SCHEMA_VERSION",
+    "STAGE_GRAPH_SCHEMA_VERSION",
     "USAGE_SNAPSHOT_SCHEMA_VERSION",
     "AcceptanceCriterion",
     "AdapterHandle",
@@ -78,6 +98,7 @@ __all__ = [
     "Capability",
     "CaseProvenance",
     "CheckKind",
+    "ChildSpan",
     "ComponentKind",
     "Construct",
     "ConstructKind",
@@ -95,6 +116,8 @@ __all__ = [
     "GradeStatus",
     "GraderKind",
     "GraderSpec",
+    "HandoffManifest",
+    "HandoffOutput",
     "ManualIntervention",
     "MetricResult",
     "MetricStatus",
@@ -102,9 +125,14 @@ __all__ = [
     "RecipeRef",
     "ReviewRecord",
     "ReviewStatus",
+    "RoleRollup",
     "SelectionProcedure",
     "SourceRef",
+    "SpanCoverageReport",
+    "SpanVocab",
     "Split",
+    "StageGraph",
+    "StageSpec",
     "TaskInput",
     "TaskResult",
     "TokenCounts",

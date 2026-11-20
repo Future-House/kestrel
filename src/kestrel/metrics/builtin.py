@@ -15,6 +15,7 @@ from kestrel.models import (
     MetricTier,
     compute_task_id,
 )
+from kestrel.models.usage import UsageSource
 from kestrel.usage.aggregate import token_subtotal
 from kestrel.validity import answer_leaked, ground_truth_problems, near_duplicate_pairs
 from kestrel.variants.detection import VariantOutcome
@@ -566,6 +567,12 @@ class RecordedField(Metric):
 # into a default score with quality metrics. Missing usage stays missing.
 
 
+def _token_detail(usage, which: str) -> str:
+    if usage.source == UsageSource.PROVIDER_OBSERVED:
+        return f"provider-observed {which} tokens for the recorded scope"
+    return f"{usage.source.value} {which} tokens for the recorded scope"
+
+
 def _aut_usage(ctx: MetricContext):
     run = ctx.reference_run
     if run is None:
@@ -608,7 +615,15 @@ class AutWallTime(AutUsageMetric):
     def _value(self, usage):
         if usage.elapsed_seconds is None:
             return None, "elapsed time not recorded"
-        return float(usage.elapsed_seconds), "client or provider wall clock; not queue breakdown"
+        if usage.source in {
+            UsageSource.CLIENT_WALL_CLOCK,
+            UsageSource.PROVIDER_OBSERVED,
+            UsageSource.MIXED,
+        }:
+            detail = "client or provider wall clock; not queue breakdown"
+        else:
+            detail = f"{usage.source.value} elapsed seconds; not a queue breakdown"
+        return float(usage.elapsed_seconds), detail
 
 
 class AutInputTokens(AutUsageMetric):
@@ -617,7 +632,7 @@ class AutInputTokens(AutUsageMetric):
     def _value(self, usage):
         if usage.tokens.input is None:
             return None, "input tokens unavailable (not zero)"
-        return float(usage.tokens.input), "provider-observed input tokens for the recorded scope"
+        return float(usage.tokens.input), _token_detail(usage, "input")
 
 
 class AutOutputTokens(AutUsageMetric):
@@ -626,7 +641,7 @@ class AutOutputTokens(AutUsageMetric):
     def _value(self, usage):
         if usage.tokens.output is None:
             return None, "output tokens unavailable (not zero)"
-        return float(usage.tokens.output), "provider-observed output tokens for the recorded scope"
+        return float(usage.tokens.output), _token_detail(usage, "output")
 
 
 class AutTokenSubtotal(AutUsageMetric):

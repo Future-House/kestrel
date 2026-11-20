@@ -1,0 +1,7 @@
+schema_version: kestrel.stage_graph/v1
+epsilon: 0.0
+stages:
+  - stage_id: extract_evidence
+    artifact: extraction.artifact.json
+    consumes: []
+    produces: [evidence.json]

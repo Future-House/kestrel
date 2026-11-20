@@ -26,6 +26,15 @@ from kestrel.usage.collect import (
     StaticUsageCollector,
     UsageCollector,
 )
+from kestrel.usage.span_log import SPANS_FILENAME, SpanLog, copy_spans
+from kestrel.usage.spans import (
+    coverage_manifest_counts,
+    iter_execution_rows,
+    join_spans_to_usage,
+    unique_executions,
+    unique_known_usd,
+    unique_spans,
+)
 from kestrel.usage.watch import (
     DEFAULT_PAID_AUT_MAX_USD,
     BudgetThresholds,
@@ -39,6 +48,7 @@ from kestrel.usage.watch import (
 
 __all__ = [
     "DEFAULT_PAID_AUT_MAX_USD",
+    "SPANS_FILENAME",
     "USAGE_SNAPSHOT_SCHEMA_VERSION",
     "BudgetThresholds",
     "ChildOverlap",
@@ -48,6 +58,7 @@ __all__ = [
     "CostKind",
     "ModelBreakdown",
     "NullUsageCollector",
+    "SpanLog",
     "StaticUsageCollector",
     "TokenCounts",
     "UsageCollector",
@@ -61,9 +72,16 @@ __all__ = [
     "apply_paid_aut_defaults",
     "budget_from_caps",
     "combine_parent_and_child",
+    "copy_spans",
+    "coverage_manifest_counts",
     "dedupe_snapshots",
     "evaluate_budget",
+    "iter_execution_rows",
+    "join_spans_to_usage",
     "resolve_aut_usd_cap",
     "sum_snapshots",
     "token_subtotal",
+    "unique_executions",
+    "unique_known_usd",
+    "unique_spans",
 ]

@@ -14,6 +14,7 @@ from kestrel.api.workspace import (
     WorkspaceError,
     init_workspace,
     kestrel_checkout_root,
+    save_chat_upload,
 )
 from kestrel.cli import app
 
@@ -24,13 +25,32 @@ runner = CliRunner()
 
 def test_init_layout(tmp_path: Path) -> None:
     root = init_workspace(tmp_path / "w", name="mine")
-    for sub in ("suites", "profiles", "preregistrations", "runs", ".kestrel/history"):
+    for sub in (
+        "suites",
+        "profiles",
+        "preregistrations",
+        "runs",
+        "uploads",
+        ".kestrel/history",
+        ".kestrel/chat",
+    ):
         assert (root / sub).is_dir()
     assert (root / ".gitignore").read_text().splitlines()[-1] == "*"
     ws = Workspace(root)
     assert ws.manifest.name == "mine" and ws.manifest.schema_version == "kestrel.workspace/v1"
     with pytest.raises(WorkspaceError, match="already a workspace"):
         init_workspace(root)
+
+
+def test_save_chat_upload_sanitizes_and_dedupes(tmp_path: Path) -> None:
+    root = init_workspace(tmp_path / "w")
+    p = save_chat_upload(root, "My notes (1).md", b"one")
+    assert p == root / "uploads" / "My-notes-1.md"
+    assert p.read_bytes() == b"one"
+    q = save_chat_upload(root, "My notes (1).md", b"two")
+    assert q.name == "My-notes-1-2.md"
+    with pytest.raises(WorkspaceError, match="exceeds"):
+        save_chat_upload(root, "big.bin", b"x" * (4 * 1024 * 1024 + 1))
 
 
 def test_init_refuses_nonempty_dir(tmp_path: Path) -> None:
@@ -47,19 +67,14 @@ def _fake_checkout(root: Path) -> Path:
     return root
 
 
-def test_refuses_workspace_inside_kestrel_checkout(tmp_path: Path) -> None:
+def test_checkout_default_workspace_uses_checkout_runs(tmp_path: Path) -> None:
     repo = _fake_checkout(tmp_path / "kestrel")
-    inside = repo / "ui" / "ws"
-    assert kestrel_checkout_root(inside) == repo.resolve()
-    with pytest.raises(WorkspaceError, match="Kestrel git checkout"):
-        init_workspace(inside)
-    # an existing workspace placed inside the checkout is refused when opened (serve)
-    (inside).mkdir(parents=True)
-    (inside / "workspace.yaml").write_text(
-        "schema_version: kestrel.workspace/v1\nname: x\ncreated: now\n"
-    )
-    with pytest.raises(WorkspaceError, match="Kestrel git checkout"):
-        Workspace(inside)
+    root = init_workspace(repo / ".kestrel" / "workspace")
+    assert kestrel_checkout_root(root) == repo.resolve()
+    assert Workspace(root).runs_dir == repo.resolve() / "runs"
+    assert (root / ".gitignore").read_text().splitlines()[-1] == "*"
+    other = init_workspace(repo / "other-workspace")
+    assert Workspace(other).runs_dir == other / "runs"
 
 
 def test_other_git_repos_are_not_kestrel_checkouts(tmp_path: Path) -> None:
@@ -67,12 +82,11 @@ def test_other_git_repos_are_not_kestrel_checkouts(tmp_path: Path) -> None:
     assert kestrel_checkout_root(tmp_path / "other" / "ws") is None
 
 
-def test_serve_refuses_workspace_in_checkout(tmp_path: Path) -> None:
+def test_serve_accepts_workspace_in_checkout(tmp_path: Path) -> None:
     from kestrel.api.__main__ import parse_args
 
     repo = _fake_checkout(tmp_path / "kestrel")
-    with pytest.raises(SystemExit):
-        parse_args(["--workspace", str(repo / "ws")])
+    assert parse_args(["--workspace", str(repo / "ws")]).workspace == repo / "ws"
 
 
 def test_new_suite_copies_and_never_overwrites(workspace_dir: Path) -> None:

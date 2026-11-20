@@ -1,0 +1,60 @@
+{
+  "schema_version": "kestrel.evaluation_artifact/v2",
+  "artifact_id": "a-0d73b268a5c43864",
+  "case_id": "kosmos-watchdog-live",
+  "title": "Kosmos watchdog live ping",
+  "constructs": [],
+  "tasks": [
+    {
+      "task_id": "t-33388f9453fa2b00",
+      "construct_ids": [],
+      "family": "",
+      "construct_kind": "unknown",
+      "prompt": "Use analysis tools only. In a notebook cell (or equivalent), evaluate 17 * 19 and print the integer. You must send_message a helper agent a one-line confirm of that product so a child trajectory exists. Every send_message display_text MUST begin with this first line, then a newline, then the confirm: kestrel.child_span role=verify Do not omit that header. Do not search papers, do not read genomes, and do not write a report. Final assistant reply: the integer only. Optional second channel: if you spawn a helper, you may write a sandbox file named kestrel_spans.jsonl with one JSON object per child (schema_version kestrel.child_span/v1, execution_id, role extract|verify|deep_dive|paperqa|unknown, optional unit_id). No claim or query text.",
+      "context": {
+        "attachments": [
+          {
+            "path": "probe.json",
+            "name": "kestrel_probe.json"
+          }
+        ]
+      },
+      "options": null,
+      "reference": null,
+      "grader": {
+        "kind": "keyword_rubric",
+        "params": {
+          "groups": [
+            [
+              "323"
+            ]
+          ]
+        },
+        "preserves_source_semantics": null
+      },
+      "required_tools": [],
+      "source": null,
+      "split": null,
+      "tags": []
+    }
+  ],
+  "sources": [],
+  "selection": null,
+  "generation": {
+    "designer": "manual",
+    "designer_version": "kosmos-watchdog",
+    "models": [],
+    "prompt_ids": [],
+    "sampling": {},
+    "wall_time_seconds": null,
+    "cost_usd": null,
+    "manual_interventions": null,
+    "notes": ""
+  },
+  "known_gaps": [
+    "Live collection probe, not a scientific evaluation."
+  ],
+  "recipe": null,
+  "review": null,
+  "extra": {}
+}

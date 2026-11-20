@@ -35,7 +35,13 @@ from typing import Any
 
 from kestrel.api.chat.design_view import materialize
 from kestrel.api.chat.engine import ChatEngine, EngineContext, SessionClosed
-from kestrel.api.chat.policy import DENY_PREFIX, Policy, decide
+from kestrel.api.chat.policy import (
+    DENY_PREFIX,
+    WORKSPACE_PROMPT,
+    Policy,
+    decide,
+    uses_design_view,
+)
 from kestrel.api.chat.replay import UnknownPermission
 from kestrel.api.files import atomic_write_text
 from kestrel.api.protocol import Cancel, PermissionResponse, UserMessage
@@ -45,8 +51,10 @@ ASSETS = Path(__file__).parent / "pi_assets"
 TOOLS = {
     "design": "read,grep,find,ls,write,edit,bash",
     "analysis": "read,grep,find,ls",  # analysis is read-only: no write, edit, or bash tool at all
+    "workspace": "read,grep,find,ls,write,edit",
 }
 MODE_PROMPT = {
+    "workspace": WORKSPACE_PROMPT,
     "design": (
         "Kestrel DESIGN mode. You are helping design an evaluation. You must not look for run "
         "results or held-out variants; they are withheld from you. Propose, never approve."
@@ -100,7 +108,7 @@ def summarize_result(result: Any) -> str | None:
 
 def tree_state(ws: Path) -> dict[str, tuple[int, int]]:
     out: dict[str, tuple[int, int]] = {}
-    for top in ("suites", "profiles", "preregistrations"):
+    for top in ("suites", "profiles", "preregistrations", "proposals"):
         d = ws / top
         if not d.is_dir():
             continue
@@ -198,8 +206,7 @@ class PiRpcEngine(ChatEngine):
             "--no-skills",
             "--no-prompt-templates",
             "--no-themes",
-            "--skill",
-            str(ASSETS / "skills" / "kestrel"),
+            *(["--skill", str(ASSETS / "skills" / "kestrel")] if ctx.mode == "design" else []),
             "-e",
             str(ASSETS / "extensions" / "kestrel-policy.mjs"),
             "--tools",
@@ -222,7 +229,7 @@ class PiRpcEngine(ChatEngine):
         )
         if not (ws / "AGENTS.md").exists():  # never overwrite the user's own
             atomic_write_text(ws / "AGENTS.md", workspace_agents_md())
-        if ctx.mode == "design":
+        if uses_design_view(ctx.mode):
             await asyncio.to_thread(materialize, ws)
         self.argv = self.build_argv(ctx, policy_file)
         env = {
@@ -559,7 +566,7 @@ class PiRpcEngine(ChatEngine):
             self._turn_n += 1
             tid = f"t{self._turn_n}"
             before = await asyncio.to_thread(tree_state, ctx.workspace)
-            if ctx.mode == "design":
+            if uses_design_view(ctx.mode):
                 await asyncio.to_thread(materialize, ctx.workspace)
             t = _Turn(tid, before)
             self._turn = t

@@ -1,17 +1,29 @@
 """Kosmos/Aries chat as a Kestrel agent under test (persona/project/send_chat).
 
 This is not ``create_task`` / ``JobNames.LITERATURE``. Submit is POST persona (if needed),
-``create_project``, ``send_chat_message`` once (no silent resend). After terminal, timeout,
-or a budget cap, ``cancel_task`` is attempted on known child trajectories (session-id
-cancel is expected to 404). Raw GETs are written under ``data/kosmos_logs/<run_id>/``.
+``create_project``, ``send_chat_message`` once (no silent resend). On watchdog exit, the AUT
+POSTs ``/v0.1/chat/{session_id}/interrupt`` (the UI stop) and
+``cancel_task`` on known this-project child trajectories. Session-id ``cancel_task``
+404s and is not the stop. Raw GETs are written under ``data/kosmos_logs/<run_id>/``.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+import re
+import signal
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
+from kestrel.execution.attachments import (
+    data_storage_ids_from_task,
+    normalize_attachments,
+    upload_attachments,
+)
 from kestrel.execution.runner import AgentIncomplete
 from kestrel.integrations.edison import (
     _status,
@@ -23,15 +35,38 @@ from kestrel.integrations.edison_usage import execution_type_arg, snapshot_from_
 from kestrel.integrations.kosmos_logs import (
     DEFAULT_KOSMOS_LOG_ROOT,
     SESSION_USAGE_TYPE,
+    _field,
+    _payload_project_id,
+    _row_task_id,
     as_id,
     harvest_kosmos_session,
-    tool_name_counts,
-    usage_has_posted,
+    list_project_tasks,
+    posted_session_and_project_usd,
     uuid_or_str,
     write_json,
 )
+from kestrel.integrations.kosmos_monitor import (
+    MONITOR_SCHEMA,
+    MONITOR_STATE_NAME,
+    _session_tokens,
+    interrupt_chat_session,
+    interrupt_turn_observation,
+    write_monitor_state,
+)
+from kestrel.integrations.sql_usage import SqlUsageCollector, poll_sql_usage, sql_usd_cap_tripped
 from kestrel.models import AgentResponse, TaskInput, UsageQuery, UsageSnapshot
+from kestrel.models.child_span import ChildSpan, SpanVocab, child_span_from_mapping
+from kestrel.models.usage import CostAmount, CostKind, TokenCounts
+from kestrel.usage.collect import UsageCollector
+from kestrel.usage.span_log import SPANS_FILENAME, SpanLog
+from kestrel.usage.spans import (
+    coverage_manifest_counts,
+    join_spans_to_usage,
+)
 from kestrel.usage.watch import BudgetThresholds, WatchStatus, evaluate_budget
+
+# Adapter-suggested roles for a Kosmos AgentSpec.span_vocab — not Kestrel core columns.
+KOSMOS_SPAN_ROLES = ("extract", "verify", "deep_dive", "paperqa")
 
 ARIES_JOB_NAME = "job-futurehouse-data-analysis-aries"
 _TERMINAL = frozenset({"success", "fail", "cancelled", "truncated"})
@@ -41,6 +76,97 @@ DEFAULT_TEST_USD_CAP = 5.0
 DEFAULT_TIMEOUT_S = 720.0
 DEFAULT_USAGE_POST_TIMEOUT_S = 90.0
 
+# First line of Aries send_message.display_text only. Never Heron query or the body.
+CHILD_SPAN_HEADER_RE = re.compile(
+    r"^kestrel\.child_span(?:/v1)?\s+"
+    r"role=(?P<role>[A-Za-z0-9_]+)"
+    r"(?P<rest>(?:\s+(?:execution_id|task_id|trajectory_id|unit_id)=\S+)*)"
+    r"\s*$"
+)
+_HEADER_KV_RE = re.compile(r"(execution_id|task_id|trajectory_id|unit_id)=(\S+)")
+
+
+def parse_child_span_header(display_text: Any) -> dict[str, str] | None:
+    """Parse a machine header on the first line of ``display_text``. Ignores the rest.
+
+    Expected: ``kestrel.child_span role=<vocab> [execution_id=<id>] [unit_id=<scalar>]``.
+    Does not read Heron ``query`` or free-text science after the first newline.
+    """
+    if display_text is None:
+        return None
+    text = display_text if isinstance(display_text, str) else str(display_text)
+    if not text:
+        return None
+    first = text.split("\n", 1)[0].strip()
+    match = CHILD_SPAN_HEADER_RE.match(first)
+    if not match:
+        return None
+    out: dict[str, str] = {"role": match.group("role")}
+    for key, val in _HEADER_KV_RE.findall(match.group("rest") or ""):
+        if val:
+            out[key] = val
+    return out
+
+
+def _tool_call_arguments(item: dict[str, Any]) -> dict[str, Any]:
+    raw = item.get("arguments")
+    fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+    if raw is None:
+        raw = fn.get("arguments") if isinstance(fn, dict) else None
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _last_send_message_call(conv: Any) -> dict[str, Any] | None:
+    msgs = getattr(conv, "messages", None) if conv is not None else None
+    if msgs is None and isinstance(conv, dict):
+        msgs = conv.get("messages")
+    for msg in reversed(list(msgs or [])):
+        data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
+        if data.get("role") == "tool":
+            continue
+        for item in data.get("tool_calls") or []:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+            name = item.get("name") or fn.get("name")
+            if name == "send_message":
+                return item
+        if data.get("role") == "assistant":
+            return None
+    return None
+
+
+def app_channel_waiting(conv: Any) -> bool:
+    """True when the last send_message is channel=app (UI gate), not a child trajectory."""
+    item = _last_send_message_call(conv)
+    if item is None:
+        return False
+    args = _tool_call_arguments(item)
+    if str(args.get("channel") or "") != "app":
+        return False
+    wait = args.get("wait")
+    return wait is not False and str(wait).lower() not in {"false", "0"}
+
+
+def app_channel_display_text(conv: Any, *, n: int = 240) -> str:
+    item = _last_send_message_call(conv)
+    if item is None:
+        return ""
+    args = _tool_call_arguments(item)
+    text = args.get("display_text")
+    if not isinstance(text, str):
+        return ""
+    compact = " ".join(text.split())
+    return compact[:n]
+
 
 def default_kosmos_log_root() -> Path:
     raw = os.environ.get("KESTREL_KOSMOS_LOG_DIR")
@@ -49,6 +175,59 @@ def default_kosmos_log_root() -> Path:
 
 def _drop_empty(meta: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in meta.items() if v is not None and v != ""}
+
+
+def _persona_rows(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("items", "personas", "data"):
+            rows = payload.get(key)
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+    return []
+
+
+def find_persona(client: Any, *, name: str) -> str | None:
+    """GET this user's ``/v0.1/personas`` and return a matching enabled id. Not org-wide tasks."""
+    lister = getattr(client, "list_personas", None)
+    payload: Any = None
+    if callable(lister):
+        try:
+            payload = lister()
+        except Exception:
+            payload = None
+    if payload is None:
+        raw_factory = getattr(client, "get_client", None)
+        if not callable(raw_factory):
+            return None
+        try:
+            response = raw_factory().get("/v0.1/personas")
+        except Exception:
+            return None
+        raise_for = getattr(response, "raise_for_status", None)
+        if callable(raise_for):
+            try:
+                raise_for()
+            except Exception:
+                return None
+        payload = response.json() if hasattr(response, "json") else response
+    for row in _persona_rows(payload):
+        if str(row.get("name") or "") != name:
+            continue
+        if row.get("enabled") is False:
+            continue
+        pid = as_id(row.get("id") or row.get("persona_id"))
+        if pid:
+            return pid
+    return None
+
+
+def ensure_persona(client: Any, *, name: str, job_name: str) -> str:
+    found = find_persona(client, name=name)
+    if found:
+        return found
+    return create_persona(client, name=name, job_name=job_name)
 
 
 def create_persona(client: Any, *, name: str, job_name: str) -> str:
@@ -73,7 +252,7 @@ def create_persona(client: Any, *, name: str, job_name: str) -> str:
 
 def _execution_ids(usage: Any) -> list[str]:
     out: list[str] = []
-    for ex in getattr(usage, "executions", None) or []:
+    for ex in _field(usage, "executions") or []:
         raw = ex.get("execution_id") if isinstance(ex, dict) else getattr(ex, "execution_id", None)
         eid = as_id(raw)
         if eid:
@@ -81,18 +260,13 @@ def _execution_ids(usage: Any) -> list[str]:
     return out
 
 
-def _usd_from_usage(usage: Any) -> tuple[float | None, float | None]:
-    parent = getattr(usage, "cost_usd", None) if usage is not None else None
-    child = getattr(usage, "subagent_cost_usd", None) if usage is not None else None
-    return parent, child
-
-
 class KosmosAgentUnderTest:
     """One Kosmos chat turn per ``TaskInput``. ``max_concurrency = 1``.
 
     Usage: ``get_job_event_usage(session_id, SESSION)``. Parent and ``subagent_*`` stay
     unsummed. Complete log is files on disk, not ``AgentResponse.answer``. A thin
-    ``AgentResponse.trace`` is an index (ids/lengths/paths) only.
+    ``AgentResponse.trace`` is an index (ids/lengths/paths) only. Child roles are AUT
+    spans (``KOSMOS_SPAN_ROLES`` on ``AgentSpec.span_vocab``), never parsed from query text.
     """
 
     max_concurrency = 1
@@ -119,7 +293,13 @@ class KosmosAgentUnderTest:
         history: bool = False,
         history_sample_n: int = 0,
         cancel_while_usage_unposted: bool = False,
+        sql_usage: bool | UsageCollector = False,
         cancel_when_child_appears: bool = False,
+        max_children: int | None = None,
+        attachments: Any = None,
+        attachment_bases: Any = None,
+        span_vocab: SpanVocab | list[str] | None = None,
+        span_addendum: bool = False,
         sleep: Any = None,
         monotonic: Any = None,
     ):
@@ -136,7 +316,7 @@ class KosmosAgentUnderTest:
         self.timeout_s = timeout_s
         self.poll_interval_s = poll_interval_s
         self.min_runtime_s = min_runtime_s
-        self.min_stable_polls = max(1, int(min_stable_polls))
+        # Retain min_stable_polls for callers; message stability is not a completion signal.
         self.persona_id = persona_id
         self.project_id = str(project_id) if project_id else None
         self.persona_name = persona_name
@@ -154,15 +334,37 @@ class KosmosAgentUnderTest:
         self.history_sample_n = max(0, int(history_sample_n))
         self.cancel_while_usage_unposted = bool(cancel_while_usage_unposted)
         self.cancel_when_child_appears = bool(cancel_when_child_appears)
+        self.max_children = None if max_children is None else max(0, int(max_children))
+        self.attachments = list(attachments or [])
+        self.attachment_bases = [Path(b) for b in (attachment_bases or [])]
+        self.span_addendum = bool(span_addendum)
+        self._uploaded: list[dict[str, Any]] = []
+        self._send_meta: dict[str, Any] = {}
+        self._n_user_sends = 0
+        self._span_addendum_sent = False
+        self._continue_sent = False
+        if isinstance(span_vocab, (list, tuple)):
+            self.span_vocab = SpanVocab(roles=[str(r) for r in span_vocab])
+        else:
+            self.span_vocab = span_vocab
         self._sleep = sleep or time.sleep
         self._monotonic = monotonic or time.monotonic
         self.usage_query = UsageQuery(provider="edison", execution_type=str(execution_type))
         self.last_usage: UsageSnapshot | None = None
+        self._sql_usage = SqlUsageCollector() if sql_usage is True else sql_usage or None
+        self._last_sql_usage: UsageSnapshot | None = None
         self.last_session_id: str | None = None
         self.last_manifest: dict[str, Any] | None = None
         self._id_extra: dict[str, Any] = {}
         self._cancel_attempts: list[dict[str, Any]] = []
         self._stop_reason: str | None = None
+        self._watchdog_state: dict[str, Any] = {}
+        self._span_buffer: list[ChildSpan] = []
+        self._span_log: SpanLog | None = None
+        self._pending_headers: list[dict[str, Any]] = []
+        self._seen_child_ids: set[str] = set()
+        if self.complete_log_dir is not None:
+            self._span_log = SpanLog.in_log_dir(self.complete_log_dir, vocab=self.span_vocab)
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> KosmosAgentUnderTest:
@@ -178,18 +380,346 @@ class KosmosAgentUnderTest:
             ) from exc
         kwargs.pop("client", None)
         kwargs.setdefault("execution_type", ExecutionType.SESSION)
+        env_persona = os.environ.get("KESTREL_KOSMOS_PERSONA_ID") or None
+        if env_persona:
+            kwargs.setdefault("persona_id", env_persona)
         return cls(client=EdisonClient(), **kwargs)
+
+    def emit_span(
+        self,
+        span: ChildSpan | dict[str, Any],
+        *,
+        if_absent: bool = False,
+    ) -> ChildSpan:
+        """Record a child ``execution_id`` at dispatch. Sync; no network; no query parse."""
+        record = child_span_from_mapping(span, vocab=self.span_vocab)
+        if self.complete_log_dir is not None:
+            if self._span_log is None or self._span_log.path.parent != Path(self.complete_log_dir):
+                self._span_log = SpanLog.in_log_dir(self.complete_log_dir, vocab=self.span_vocab)
+            return self._span_log.append(record, if_absent=if_absent)
+        if if_absent:
+            for existing in reversed(self._span_buffer):
+                if existing.execution_id == record.execution_id:
+                    return existing
+        self._span_buffer.append(record)
+        return record
+
+    def _note_children_from_usage(self, usage: Any, kids: list[str]) -> None:
+        """Python-only sidecar: label child ids when they appear. Role stays unknown.
+
+        ``executions[].agent`` may be stored in attrs (e.g. heron). Query text is never read.
+        Named roles come from ``send_message.arguments.role``, a first-line
+        ``kestrel.child_span`` header on ``display_text``, or a ``kestrel_spans.jsonl`` ledger.
+        """
+        by_id = {}
+        for ex in _field(usage, "executions") or []:
+            if isinstance(ex, dict):
+                eid = as_id(ex.get("execution_id"))
+                agent = ex.get("agent")
+            else:
+                eid = as_id(getattr(ex, "execution_id", None))
+                agent = getattr(ex, "agent", None)
+            if eid:
+                by_id[eid] = agent
+        for eid in kids:
+            if eid in by_id:
+                self._emit_unknown_child(eid, agent=by_id[eid])
+
+    def _emit_unknown_child(self, eid: str, *, agent: Any = None) -> None:
+        if not eid or eid == self.last_session_id:
+            return
+        payload: dict[str, Any] = {
+            "execution_id": eid,
+            "parent_id": self.last_session_id,
+            "role": "unknown",
+        }
+        if agent:
+            payload["attrs"] = {"agent": str(agent)[:80]}
+        self.emit_span(payload, if_absent=True)
+
+    def _apply_structured_send_message_roles(self, conv: Any) -> None:
+        """Named roles from arguments.role or a first-line display_text header. Never query."""
+        if conv is None:
+            return
+        if isinstance(conv, dict):
+            messages = conv.get("messages") or []
+        else:
+            messages = getattr(conv, "messages", None) or []
+        for msg in messages:
+            data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
+            for item in data.get("tool_calls") or []:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+                name = item.get("name") or fn.get("name")
+                if name != "send_message":
+                    continue
+                args = _tool_call_arguments(item)
+                if not args:
+                    continue
+                role = args.get("role") or args.get("kestrel_role") or args.get("span_role")
+                source = "arguments.role" if role else None
+                eid = as_id(
+                    args.get("execution_id") or args.get("task_id") or args.get("trajectory_id")
+                )
+                unit = args.get("unit_id")
+                header = parse_child_span_header(args.get("display_text"))
+                if header:
+                    if not role:
+                        role = header.get("role")
+                        source = "display_text_header"
+                    eid = eid or as_id(
+                        header.get("execution_id")
+                        or header.get("task_id")
+                        or header.get("trajectory_id")
+                    )
+                    if unit is None:
+                        unit = header.get("unit_id")
+                if not role:
+                    continue
+                if not eid:
+                    unit_s = None
+                    if unit is not None and not isinstance(unit, (dict, list)):
+                        unit_s = str(unit)
+                    self._queue_pending_role(
+                        role=str(role),
+                        unit_id=unit_s,
+                        source=source or "display_text_header",
+                    )
+                    continue
+                payload: dict[str, Any] = {
+                    "execution_id": eid,
+                    "parent_id": self.last_session_id,
+                    "role": str(role),
+                    "attrs": {"role_source": source or "arguments.role"},
+                }
+                if unit is not None and not isinstance(unit, (dict, list)):
+                    payload["unit_id"] = str(unit)
+                self.emit_span(payload, if_absent=False)
+
+    def _queue_pending_role(self, *, role: str, unit_id: str | None, source: str) -> None:
+        key = (role, unit_id, source)
+        for pending in self._pending_headers:
+            if (
+                pending.get("role") == role
+                and pending.get("unit_id") == unit_id
+                and pending.get("source") == source
+                and not pending.get("resolved")
+            ):
+                return
+            if (pending.get("role"), pending.get("unit_id"), pending.get("source")) == key:
+                return
+        self._pending_headers.append(
+            {
+                "role": role,
+                "unit_id": unit_id,
+                "source": source,
+                "children_at_seen": set(self._seen_child_ids),
+                "resolved": False,
+            }
+        )
+
+    def _has_unresolved_pending(self) -> bool:
+        return any(not p.get("resolved") for p in self._pending_headers)
+
+    def _resolve_pending_roles(self, child_ids: list[str]) -> None:
+        """Assign a header-without-id only if exactly one unnamed this-project child appeared.
+
+        Two new children: do not guess; leave unlabeled. Record the heuristic in ``attrs``.
+        """
+        named = {
+            span.execution_id
+            for span in self._loaded_spans()
+            if span.role not in {"", "unknown"}
+        }
+        current = list(child_ids)
+        for pending in self._pending_headers:
+            if pending.get("resolved"):
+                continue
+            seen = pending.get("children_at_seen") or set()
+            new_kids = [cid for cid in current if cid not in seen]
+            unnamed_new = [cid for cid in new_kids if cid not in named]
+            if len(unnamed_new) == 0:
+                continue
+            if len(unnamed_new) != 1:
+                pending["resolved"] = True
+                pending["abandoned"] = True
+                continue
+            eid = unnamed_new[0]
+            payload: dict[str, Any] = {
+                "execution_id": eid,
+                "parent_id": self.last_session_id,
+                "role": str(pending["role"]),
+                "attrs": {
+                    "role_source": pending.get("source") or "display_text_header",
+                    "role_join": "pending_one_child",
+                },
+            }
+            unit = pending.get("unit_id")
+            if unit:
+                payload["unit_id"] = str(unit)
+            self.emit_span(payload, if_absent=False)
+            pending["resolved"] = True
+            named.add(eid)
+
+    def _loaded_spans(self) -> list[ChildSpan]:
+        rows: list[ChildSpan] = []
+        if self._span_log is not None:
+            rows.extend(self._span_log.load())
+        rows.extend(self._span_buffer)
+        return rows
+
+    def _has_named_child_role(self, child_ids: list[str]) -> bool:
+        wanted = set(child_ids)
+        for span in self._loaded_spans():
+            if span.execution_id in wanted and span.role not in {"", "unknown"}:
+                return True
+        return False
+
+    def _maybe_span_addendum(self, child_ids: list[str]) -> None:
+        """One follow-up in the same session if children exist but stay unnamed.
+
+        Not a silent resend of the scientific prompt. Off by default (``span_addendum``).
+        """
+        if not self.span_addendum or self._span_addendum_sent:
+            return
+        if not child_ids or self._has_named_child_role(child_ids):
+            return
+        if not self.last_session_id or not self.project_id:
+            return
+        send = getattr(self.client, "send_chat_message", None)
+        if not callable(send):
+            return
+        send(
+            project_id=uuid_or_str(self.project_id),
+            message=KOSMOS_SPAN_LEDGER_ADDENDUM,
+            job_name=self.job_name,
+            session_id=uuid_or_str(self.last_session_id),
+            timeout=int(self.timeout_s),
+        )
+        self._span_addendum_sent = True
+        self._n_user_sends += 1
+        self._send_meta["span_addendum_sent"] = True
+        self._send_meta["n_user_sends"] = self._n_user_sends
+
+    def _maybe_continue_after_app_gate(self, conv: Any) -> bool:
+        """One same-session proceed when Aries posted channel=app wait=true.
+
+        Not a resend of the scientific prompt. The UI text lives on
+        ``send_message.display_text``; ``get_conversation`` last role is the tool result.
+        """
+        if self._continue_sent or not app_channel_waiting(conv):
+            return False
+        if not self.last_session_id or not self.project_id:
+            return False
+        send = getattr(self.client, "send_chat_message", None)
+        if not callable(send):
+            return False
+        excerpt = app_channel_display_text(conv)
+        print(
+            f"kosmos awaiting_human session={self.last_session_id} channel=app "
+            f"excerpt={excerpt!r}",
+            flush=True,
+        )
+        send(
+            project_id=uuid_or_str(self.project_id),
+            message=KOSMOS_CONTINUE_ADDENDUM,
+            job_name=self.job_name,
+            session_id=uuid_or_str(self.last_session_id),
+            timeout=int(self.timeout_s),
+        )
+        self._continue_sent = True
+        self._n_user_sends += 1
+        self._send_meta["continue_sent"] = True
+        self._send_meta["n_user_sends"] = self._n_user_sends
+        print(
+            f"kosmos continue_sent session={self.last_session_id}",
+            flush=True,
+        )
+        return True
+
+    def _harvest_child_ids(self) -> list[str]:
+        """This-project child ids only. Prefer ``project_task_ids`` over usage remainder."""
+        man = self.last_manifest or {}
+        parent = self.last_session_id
+        foreign = set(man.get("foreign_execution_ids") or [])
+        preferred = [eid for eid in man.get("project_task_ids") or [] if eid not in foreign]
+        out: list[str] = []
+        for raw in preferred:
+            eid = as_id(raw)
+            if eid and eid != parent and eid not in out:
+                out.append(eid)
+        return out
+
+    def _apply_span_protocol_from_dest(self, dest: Path) -> None:
+        """Replay send_message headers from harvested conversation. Does not read Heron query."""
+        conv_path = Path(dest) / "conversation.json"
+        conv = None
+        if conv_path.is_file():
+            try:
+                conv = json.loads(conv_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                conv = None
+        self._apply_structured_send_message_roles(conv)
+        self._resolve_pending_roles(self._harvest_child_ids())
+
+    def _write_span_log(self, dest: Path) -> None:
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        self._apply_span_protocol_from_dest(dest)
+        log = SpanLog.in_log_dir(dest, vocab=self.span_vocab)
+        if self._span_log is not None and self._span_log.path.resolve() != log.path.resolve():
+            for span in self._span_log.load():
+                log.append(span)
+        for span in self._span_buffer:
+            log.append(span)
+        extra_ledger = dest / "kestrel_spans.jsonl"
+        harvested = _materialize_harvested_span_ledger(dest)
+        if harvested is not None and extra_ledger.resolve() != harvested.resolve():
+            extra_ledger.write_text(harvested.read_text(encoding="utf-8"), encoding="utf-8")
+        if extra_ledger.is_file() and extra_ledger.resolve() != log.path.resolve():
+            log.ingest_jsonl(extra_ledger, role_source="kestrel_spans.jsonl")
+        spans = log.compact()
+        self._span_log = log
+        man = self.last_manifest
+        if not isinstance(man, dict):
+            man = {}
+        kids = set(self._harvest_child_ids())
+        exec_rows = [
+            row for row in (man.get("cost_usd") or {}).get("executions") or []
+            if row.get("execution_id") in kids
+        ]
+        report = join_spans_to_usage(spans, exec_rows, parent_id=self.last_session_id)
+        counts = coverage_manifest_counts(report)
+        man["child_spans"] = counts
+        paths = list(man.get("paths") or [])
+        if SPANS_FILENAME not in paths:
+            paths.append(SPANS_FILENAME)
+        man["paths"] = paths
+        sizes = dict(man.get("byte_sizes") or {})
+        if (dest / SPANS_FILENAME).is_file():
+            sizes[SPANS_FILENAME] = (dest / SPANS_FILENAME).stat().st_size
+        man["byte_sizes"] = sizes
+        write_json(dest / "manifest.json", man)
+        self.last_manifest = man
 
     def complete_log(self, dest: Path) -> None:
         """Harvest the last session into ``dest``. Safe to call more than once."""
         dest = Path(dest)
         self.complete_log_dir = dest
         if not self.last_session_id:
+            if (dest / MONITOR_STATE_NAME).exists() or (dest / "manifest.json").exists():
+                return
             dest.mkdir(parents=True, exist_ok=True)
             write_json(
                 dest / "manifest.json",
                 {"run_id": dest.name, "errors": [{"op": "harvest", "detail": "no session_id"}]},
             )
+            self.last_manifest = {
+                "run_id": dest.name,
+                "errors": [{"op": "harvest", "detail": "no session_id"}],
+            }
+            self._write_span_log(dest)
             return
         self.last_manifest = harvest_kosmos_session(
             self.client,
@@ -203,12 +733,24 @@ class KosmosAgentUnderTest:
             history=self.history,
             history_sample_n=self.history_sample_n,
             cancel_attempts=list(self._cancel_attempts),
-            extra_manifest=_drop_empty({"stop_reason": self._stop_reason}),
+            extra_manifest=_drop_empty(
+                {
+                    "stop_reason": self._stop_reason,
+                    "stop_requested": self._watchdog_state.get("stop_requested", False),
+                    "stop_confirmed": False,
+                    "kosmos_complete": False,
+                    "session_turn_observation": interrupt_turn_observation(self._cancel_attempts),
+                    "send": dict(self._send_meta),
+                    "span_addendum_sent": self._span_addendum_sent,
+                    "continue_sent": self._continue_sent,
+                }
+            ),
         )
         extra = dict(self.last_usage.extra) if self.last_usage is not None else {}
         extra.update(self._manifest_meta(dest))
         if self.last_usage is not None:
             self.last_usage = self.last_usage.model_copy(update={"extra": extra})
+        self._write_span_log(dest)
 
     def _manifest_meta(self, dest: Path) -> dict[str, Any]:
         man = self.last_manifest or {}
@@ -224,7 +766,14 @@ class KosmosAgentUnderTest:
                 "n_trajectories_fetched": man.get("n_trajectories_fetched"),
                 "n_files": man.get("n_files"),
                 "n_project_search_hits": man.get("n_project_search_hits"),
+                "n_spans": (man.get("child_spans") or {}).get("n_spans"),
+                "n_named": (man.get("child_spans") or {}).get("n_named"),
+                "named_role_pass": (man.get("child_spans") or {}).get("named_role_pass"),
                 "stop_reason": self._stop_reason,
+                "n_attachments": (man.get("send") or {}).get("n_attachments")
+                or self._send_meta.get("n_attachments"),
+                "span_addendum_sent": self._span_addendum_sent,
+                "continue_sent": self._continue_sent,
             }
         )
 
@@ -253,7 +802,7 @@ class KosmosAgentUnderTest:
         if self.project_id:
             return self.project_id
         if not self.persona_id:
-            self.persona_id = create_persona(
+            self.persona_id = ensure_persona(
                 self.client, name=self.persona_name, job_name=self.job_name
             )
         pid = self.client.create_project(
@@ -265,34 +814,82 @@ class KosmosAgentUnderTest:
         self.project_id = str(pid)
         return self.project_id
 
-    def _refresh_usage(self) -> Any:
+    def _save_watchdog_state(self, **fields: Any) -> None:
+        if self._watchdog_state and self.complete_log_dir is not None:
+            self._watchdog_state.update(fields)
+            write_monitor_state(self.complete_log_dir / MONITOR_STATE_NAME, self._watchdog_state)
+
+    def _scoped_spend(self, usage: Any, kids: list[str]) -> dict[str, Any]:
+        return posted_session_and_project_usd(
+            usage, session_id=self.last_session_id or "", project_child_ids=kids
+        )
+
+    def _refresh_usage(self, kids: list[str] | None = None) -> Any:
         eid = self.usage_query.execution_id
         getter = getattr(self.client, "get_job_event_usage", None)
-        if not eid or getter is None:
+        response = None
+        if eid and getter is not None:
+            with contextlib.suppress(Exception):
+                response = getter(uuid_or_str(eid), execution_type_arg(self.execution_type))
+        api = (
+            snapshot_from_job_event_usage(response, query=self.usage_query)
+            if response is not None else None
+        )
+        if self._sql_usage is not None:
+            self._last_sql_usage = poll_sql_usage(self._sql_usage, self.usage_query, api)
+        snap = api or self._last_sql_usage
+        if snap is None:
             return None
-        try:
-            response = getter(uuid_or_str(eid), execution_type_arg(self.execution_type))
-        except Exception:
-            return None
-        if response is None:
-            return None
-        snap = snapshot_from_job_event_usage(response, query=self.usage_query)
         extra = dict(snap.extra)
         extra.update(self._id_extra)
         extra["job_name"] = self.job_name
         extra["kosmos_log_dir"] = str(self.complete_log_dir) if self.complete_log_dir else None
-        self.last_usage = snap.model_copy(update={"extra": extra})
+        if api is None:
+            self.last_usage = snap.model_copy(update={"extra": extra})
+            return None
+        if self._sql_usage is not None:
+            extra["sql_usage"] = (
+                self._last_sql_usage.model_dump(mode="json")
+                if self._last_sql_usage is not None else None
+            )
+        kids = kids if kids is not None else self._this_project_child_ids()
+        spend = self._scoped_spend(response, kids)
+        self.last_usage = self._session_chat_snapshot(response, snap, extra, spend)
+        self._save_watchdog_state(
+            spend=spend, usage_posted=spend["usage_posted"], tokens=_session_tokens(response),
+            project_child_ids=kids,
+        )
+        self._note_children_from_usage(response, kids)
         return response
 
-    def _task_project_id(self, trajectory_id: str) -> str | None:
-        getter = getattr(self.client, "get_task", None)
-        if getter is None:
-            return None
-        try:
-            resp = getter(trajectory_id, lite=True)
-        except Exception:
-            return None
-        return as_id(getattr(resp, "project_id", None))
+    def _session_chat_snapshot(
+        self, usage: Any, snap: UsageSnapshot, extra: dict[str, Any], spend: dict[str, Any]
+    ) -> UsageSnapshot:
+        """AUT metrics are this Aries session plus this-project children, not persona tree."""
+        posted = spend["posted_total_usd"]
+        child_usd = spend["posted_project_children_usd"]
+        extra["persona_tree_remainder_usd"] = _field(usage, "subagent_cost_usd")
+        extra["session_chat_usd"] = spend["posted_session_usd"]
+        extra["this_project_child_usd"] = child_usd
+        extra["posted_usd_is_lower_bound"] = True
+        return snap.model_copy(
+            update={
+                "extra": extra,
+                "child_tokens": TokenCounts(),
+                "cost": CostAmount(
+                    amount=posted,
+                    currency="USD",
+                    kind=CostKind.PROVIDER_OBSERVED,
+                    attribution_scope="session_and_this_project",
+                ),
+                "child_cost": CostAmount(
+                    amount=child_usd,
+                    currency="USD",
+                    kind=CostKind.PROVIDER_OBSERVED,
+                    attribution_scope="this_project_children",
+                ),
+            }
+        )
 
     def _task_status(self, trajectory_id: str) -> str:
         getter = getattr(self.client, "get_task", None)
@@ -307,141 +904,106 @@ class KosmosAgentUnderTest:
     def _chat_failed(self, send_status: str) -> bool:
         return send_status in _CHAT_FAILED
 
-    def _over_usd_cap(self, usage: Any) -> bool:
-        cap = self.usd_cap
-        if cap is None and self.budget is not None:
-            cap = self.budget.max_usd
-        if cap is None or usage is None:
-            return False
-        parent, child = _usd_from_usage(usage)
-        for amount in (parent, child):
-            if amount is not None and amount > cap:
-                return True
-        for ex in getattr(usage, "executions", None) or []:
-            usd = ex.get("cost_usd") if isinstance(ex, dict) else getattr(ex, "cost_usd", None)
-            if usd is not None and usd > cap:
-                return True
-        return False
+    def _project_child_statuses(self) -> dict[str, str]:
+        if not self.project_id:
+            return {}
+        _, rows, _ = list_project_tasks(self.client, self.project_id)
+        return {
+            tid: _status(_field(row, "status"))
+            for row in rows
+            if (tid := _row_task_id(row)) and tid != self.last_session_id
+            and _payload_project_id(row) in (None, self.project_id)
+        }
 
-    def _budget_tripped(self, usage: Any, elapsed: float) -> bool:
-        if self._over_usd_cap(usage):
+    def _this_project_child_ids(self) -> list[str]:
+        return list(self._project_child_statuses())
+
+    def _budget_tripped(
+        self, usage: Any, elapsed: float, child_ids: list[str]
+    ) -> bool:
+        spend = self._scoped_spend(usage, child_ids)
+        cap = self.usd_cap if self.usd_cap is not None else (
+            self.budget.max_usd if self.budget is not None else None
+        )
+        if cap is not None and (spend["posted_total_usd"] or 0.0) > cap:
+            return True
+        if sql_usd_cap_tripped(self._last_sql_usage, cap):
             return True
         if (
-            self.cancel_while_usage_unposted
-            and (self.usd_cap is not None or (self.budget and self.budget.max_usd is not None))
-            and elapsed >= self.min_runtime_s
-            and not usage_has_posted(usage)
+            self.cancel_while_usage_unposted and cap is not None
+            and elapsed >= self.min_runtime_s and not spend["usage_posted"]
         ):
             return True
         if self.budget is None:
             return False
         snap = self.last_usage
         if snap is not None:
-            snap = snap.model_copy(update={"elapsed_seconds": elapsed})
+            # The scoped total already includes the project child subtotal.
+            snap = snap.model_copy(update={"elapsed_seconds": elapsed, "child_cost": None})
         decision = evaluate_budget(snap, self.budget)
         return decision.status in {WatchStatus.STOP_REQUESTED, WatchStatus.STOP_UNCONFIRMED}
 
-    def _has_agent_activity(self, conv: Any) -> bool:
-        for msg in getattr(conv, "messages", None) or []:
+    def _conversation_has_send_message(self, conv: Any) -> bool:
+        if conv is None:
+            return False
+        if isinstance(conv, dict):
+            messages = conv.get("messages") or []
+        else:
+            messages = getattr(conv, "messages", None) or []
+        for msg in messages:
             data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
-            if data.get("role") in {"assistant", "tool"}:
-                return True
-            if data.get("tool_calls"):
-                return True
+            for item in data.get("tool_calls") or []:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+                name = item.get("name") or fn.get("name")
+                if name == "send_message":
+                    return True
         return False
 
-    def _turn_idle(
-        self,
-        usage: Any,
-        n_messages: int,
-        last_n: int | None,
-        stable: int,
-        *,
-        has_activity: bool,
-        conv: Any = None,
-    ) -> tuple[bool, int]:
-        if last_n == n_messages:
-            stable += 1
-        else:
-            stable = 1
-        if not has_activity:
-            return False, stable
-        eids = _execution_ids(usage)
-        children = [e for e in eids if e != self.last_session_id]
-        # send_message / wait_for_subagents often precede child rows in executions[].
-        tools = tool_name_counts(conv)
-        waiting_children = bool(tools.get("send_message") or tools.get("wait_for_subagents")) and (
-            not children
-        )
-        in_flight = False
-        for cid in children:
-            st = self._task_status(cid)
-            if st and st not in _TERMINAL:
-                in_flight = True
-        settled = stable >= self.min_stable_polls and not in_flight and not waiting_children
-        return settled, stable
+    def _on_watchdog_signal(self, signum: int, _frame: Any) -> None:
+        """Cancel Kosmos children, then unwind so ``run`` harvests. SIGKILL/sleep cannot."""
+        with contextlib.suppress(Exception):
+            self._cancel_inflight(reason="watchdog_exit")
+        raise KeyboardInterrupt
 
-    def _project_inflight_ids(self) -> list[str]:
-        """Non-terminal ``get_tasks(project_id=)`` rows. This project only; not org-wide."""
-        if not self.project_id:
-            return []
-        getter = getattr(self.client, "get_tasks", None)
-        if getter is None:
-            return []
-        try:
-            rows = getter(project_id=uuid_or_str(self.project_id), limit=200, offset=0)
-        except Exception:
-            return []
-        out: list[str] = []
-        for row in rows or []:
-            if isinstance(row, dict):
-                tid = as_id(row.get("id") or row.get("task_id") or row.get("trajectory_id"))
-                st = _status(row.get("status"))
-            else:
-                tid = as_id(
-                    getattr(row, "id", None)
-                    or getattr(row, "task_id", None)
-                    or getattr(row, "trajectory_id", None)
-                )
-                st = _status(getattr(row, "status", None))
-            if not tid or tid == self.last_session_id:
-                continue
-            if st and st in _TERMINAL:
-                continue
-            out.append(tid)
-        return out
+    def _bind_watchdog_signals(self) -> list[tuple[int, Any]]:
+        previous: list[tuple[int, Any]] = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, self._on_watchdog_signal)
+        return previous
 
-    def _cancel_inflight(self, usage: Any, *, reason: str) -> None:
-        """POST cancel on known children; session-id cancel is attempted if no children.
+    def _cancel_inflight(self, usage: Any = None, *, reason: str) -> None:
+        """Interrupt the Aries chat, then POST cancel on this-project child trajectories.
 
         Does not resend chat. One pass per run. SDK ``cancel_task`` first GETs lite status
         and may no-op if already terminal. A 200 POST is not proof the provider stopped.
+        Session ids are not trajectory ids; they are interrupted, not cancelled.
         """
-        if self._cancel_attempts:
+        if self._cancel_attempts or self._watchdog_state.get("stop_requested"):
             return
         self._stop_reason = reason
-        fn = getattr(self.client, "cancel_task", None)
-        eids = _execution_ids(usage)
-        seen: dict[str, None] = {}
-        for eid in eids:
-            if not eid or eid == self.last_session_id:
-                continue
-            # Sibling sessions can share heron rows in executions[]; only this project.
-            pid = self._task_project_id(eid)
-            if pid is None or pid != self.project_id:
-                continue
-            seen[eid] = None
-        for tid in self._project_inflight_ids():
-            seen.setdefault(tid, None)
-        targets = list(seen)
-        if not targets and not self.cancel_when_child_appears and self.last_session_id:
-            targets = [self.last_session_id]
-        if not targets:
-            self._cancel_attempts.append(
-                {"id": None, "op": "cancel_task", "detail": "no trajectory id", "reason": reason}
+        if self.last_session_id:
+            self._save_watchdog_state(
+                stop_requested=True, stop_reason=reason, monitor_status="stop_requested"
             )
-            return
+            self._cancel_attempts.append(
+                interrupt_chat_session(self.client, self.last_session_id, reason=reason)
+            )
+            self._save_watchdog_state(
+                cancel_attempts=list(self._cancel_attempts), interrupted=True,
+                session_turn_observation=interrupt_turn_observation(self._cancel_attempts),
+            )
+        fn = getattr(self.client, "cancel_task", None)
+        eids = set(_execution_ids(usage))
+        targets = [
+            tid for tid, status in self._project_child_statuses().items()
+            if status not in _TERMINAL or tid in eids
+        ]
         for tid in targets:
+            cancelled_ids = [*self._watchdog_state.get("cancelled_ids", []), tid]
+            self._save_watchdog_state(cancelled_ids=cancelled_ids)
             if fn is None:
                 self._cancel_attempts.append(
                     {
@@ -452,6 +1014,7 @@ class KosmosAgentUnderTest:
                         "reason": reason,
                     }
                 )
+                self._save_watchdog_state(cancel_attempts=list(self._cancel_attempts))
                 continue
             try:
                 returned = fn(tid)
@@ -480,28 +1043,17 @@ class KosmosAgentUnderTest:
                     }
                 )
 
+            self._save_watchdog_state(cancel_attempts=list(self._cancel_attempts))
+
     def _wait_for_posted_usage(self) -> None:
-        if self.usage_post_timeout_s <= 0:
-            return
-        raw = None
-        getter = getattr(self.client, "get_job_event_usage", None)
-        if getter is not None and self.usage_query.execution_id:
-            try:
-                raw = getter(
-                    uuid_or_str(self.usage_query.execution_id),
-                    execution_type_arg(self.execution_type),
-                )
-            except Exception:
-                raw = None
-        if usage_has_posted(raw):
-            self._refresh_usage()
+        if self.usage_post_timeout_s <= 0 or self._watchdog_state.get("usage_posted"):
             return
         deadline = self._monotonic() + self.usage_post_timeout_s
         for _ in range(1000):
             if self._monotonic() >= deadline:
                 return
-            raw = self._refresh_usage()
-            if usage_has_posted(raw):
+            self._refresh_usage()
+            if self._watchdog_state.get("usage_posted"):
                 return
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -510,19 +1062,82 @@ class KosmosAgentUnderTest:
             self._sleep(min(wait, remaining) if wait else 0.0)
 
     def run(self, task: TaskInput) -> AgentResponse:
+        if self.complete_log_dir is None:
+            self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
+        dest = self.complete_log_dir
+        state_path = dest / MONITOR_STATE_NAME
+        if state_path.exists() or (dest / "manifest.json").exists():
+            raise ValueError(f"Kosmos complete-log destination already contains a run: {dest}")
+        dest.mkdir(parents=True, exist_ok=True)
         project_id = self._ensure_project()
-        query = render_edison_query(task)
-        sent = self.client.send_chat_message(
-            project_id=uuid_or_str(project_id),
-            message=query,
-            job_name=self.job_name,
-            timeout=int(self.timeout_s),
+        bases = list(self.attachment_bases) or [Path.cwd()]
+        files = normalize_attachments(
+            self.attachments,
+            (task.context.get("attachments") or task.context.get("kestrel_attachments")),
+            bases=bases,
         )
-        session_id = as_id(getattr(sent, "session_id", None) or sent)
+        storage_ids = list(data_storage_ids_from_task(task))
+        if files:
+            self._uploaded = upload_attachments(self.client, project_id, files)
+            for rec in self._uploaded:
+                dsid = rec.get("data_storage_id")
+                if dsid:
+                    storage_ids.append(str(dsid))
+        query = render_edison_query(task)
+        path_in_query = any(
+            str(path) in query or path.name in query for _, path in files if path.name
+        )
+        self._send_meta = {
+            "n_attachments": len(self._uploaded),
+            "attachment_names": [r.get("name") for r in self._uploaded if r.get("name")],
+            "attachment_bytes": [r.get("bytes") for r in self._uploaded],
+            "data_storage_ids": [str(s) for s in storage_ids],
+            "query_contains_attachment_path": path_in_query,
+            "n_user_sends": 0,
+            "span_addendum_sent": False,
+            "continue_sent": False,
+        }
+        send_kw: dict[str, Any] = {
+            "project_id": uuid_or_str(project_id),
+            "message": query,
+            "job_name": self.job_name,
+            "timeout": int(self.timeout_s),
+        }
+        if storage_ids:
+            send_kw["data_storage_ids"] = storage_ids
+        sent = self.client.send_chat_message(**send_kw)
+        session_id = as_id(sent if isinstance(sent, (str, UUID)) else _field(sent, "session_id"))
         if not session_id:
             raise RuntimeError("send_chat_message returned no session_id")
         self.last_session_id = session_id
-        send_status = _status(getattr(sent, "status", None))
+        cap = self.usd_cap if self.usd_cap is not None else (
+            self.budget.max_usd if self.budget is not None else None
+        )
+        self._watchdog_state = {
+            "schema_version": MONITOR_SCHEMA,
+            "session_id": session_id,
+            "project_id": project_id,
+            "persona_id": self.persona_id,
+            "job_name": self.job_name,
+            "complete_log_dir": str(dest.resolve()),
+            "max_usd": cap,
+            "max_wall_s": self.timeout_s,
+            "launched_at": datetime.now(UTC).isoformat(),
+            "spend": self._scoped_spend(None, []),
+            "usage_posted": False,
+            "tokens": _session_tokens(None),
+            "posted_usd_is_lower_bound": True,
+            "stop_requested": False,
+            "stop_confirmed": False,
+            "kosmos_complete": False,
+            "monitor_status": "launched",
+        }
+        self._save_watchdog_state()
+        print(f"kosmos session_id={session_id} project_id={project_id} "
+              f"state={state_path.resolve()} complete_log={dest.resolve()}", flush=True)
+        self._n_user_sends = 1
+        self._send_meta["n_user_sends"] = 1
+        send_status = _status(_field(sent, "status"))
         self.usage_query = UsageQuery(
             task_id=task.task_id,
             execution_id=session_id,
@@ -534,22 +1149,26 @@ class KosmosAgentUnderTest:
             "session_id": session_id,
             "project_id": self.project_id,
             "persona_id": self.persona_id,
+            "n_attachments": len(self._uploaded),
+            "attachment_names": [r.get("name") for r in self._uploaded if r.get("name")],
+            "data_storage_ids": [r.get("data_storage_id") for r in self._uploaded],
         }
         if self._chat_failed(send_status):
             self._finish_harvest()
             raise RuntimeError(f"kosmos chat {session_id} dispatch status {send_status}")
 
-        deadline = self._monotonic() + self.timeout_s
         started = self._monotonic()
-        last_n: int | None = None
-        stable = 0
-        n_messages = 0
+        deadline = started + self.timeout_s
         usage = None
         conv = None
-        timed_out = False
+        bound = self._bind_watchdog_signals()
         try:
             while self._monotonic() < deadline:
-                usage = self._refresh_usage()
+                statuses = self._project_child_statuses()
+                usage = self._refresh_usage(list(statuses))
+                used_ids = set(_execution_ids(usage))
+                kids = [tid for tid, status in statuses.items()
+                        if status not in _TERMINAL or tid in used_ids]
                 conv_fn = getattr(self.client, "get_conversation", None)
                 if conv_fn is not None:
                     try:
@@ -558,48 +1177,47 @@ class KosmosAgentUnderTest:
                         conv = conv_fn(uuid_or_str(session_id))
                     except Exception:
                         conv = None
-                n_messages = len(getattr(conv, "messages", None) or [])
                 elapsed = self._monotonic() - started
-                idle, stable = self._turn_idle(
-                    usage,
-                    n_messages,
-                    last_n,
-                    stable,
-                    has_activity=self._has_agent_activity(conv),
-                    conv=conv,
-                )
-                last_n = n_messages
-                if self.cancel_when_child_appears:
-                    if self._project_inflight_ids():
+                self._apply_structured_send_message_roles(conv)
+                self._maybe_continue_after_app_gate(conv)
+                self._resolve_pending_roles(kids)
+                for kid in kids:
+                    self._emit_unknown_child(kid)
+                self._seen_child_ids.update(kids)
+                if self.cancel_when_child_appears and kids:
+                    saw_send = self._conversation_has_send_message(conv)
+                    named = self._has_named_child_role(kids)
+                    pending = self._has_unresolved_pending()
+                    if named or (saw_send and not pending):
+                        self._maybe_span_addendum(kids)
                         self._cancel_inflight(usage, reason="child_trajectory")
                         break
-                    # Parent run_cell can look idle before Aries submits a heron.
-                    idle = False
-                if self._budget_tripped(usage, elapsed):
-                    self._cancel_inflight(usage, reason="budget_cap")
+                if self.max_children is not None and len(kids) >= self.max_children > 0:
+                    self._maybe_span_addendum(kids)
+                    self._cancel_inflight(usage, reason="max_children")
                     break
-                if elapsed >= self.min_runtime_s and idle:
+                if self._budget_tripped(usage, elapsed, child_ids=list(statuses)):
+                    self._cancel_inflight(usage, reason="budget_cap")
                     break
                 if self.poll_interval_s:
                     remaining = deadline - self._monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        break
-                    self._sleep(min(self.poll_interval_s, remaining))
+                    if remaining > 0:
+                        self._sleep(min(self.poll_interval_s, remaining))
             else:
-                timed_out = True
-            if timed_out:
                 self._cancel_inflight(usage, reason="timeout")
-        finally:
             self._wait_for_posted_usage()
             self._finish_harvest()
-
-        if timed_out:
-            n_c = len(self._cancel_attempts)
-            raise AgentIncomplete(
-                f"kosmos session {session_id} still non-terminal after {self.timeout_s}s "
-                f"(cancel_task attempts={n_c}; polling cannot abort an in-flight token stream)"
-            )
+        except (Exception, KeyboardInterrupt):
+            with contextlib.suppress(Exception):
+                self._cancel_inflight(usage, reason="watchdog_exit")
+            with contextlib.suppress(Exception):
+                self._finish_harvest()
+            raise
+        finally:
+            for sig, prev in bound:
+                signal.signal(sig, prev)
+            if self._watchdog_state.get("stop_requested"):
+                self._save_watchdog_state(monitor_status="incomplete", final=True)
 
         mapped = self._map_response(conv)
         mapped.metadata.update(self._manifest_meta(self.complete_log_dir or Path(".")))
@@ -610,7 +1228,14 @@ class KosmosAgentUnderTest:
             mapped.metadata["usd_cap_reached"] = self._stop_reason == "budget_cap"
             mapped.metadata["cancel_n_attempts"] = len(self._cancel_attempts)
         mapped.trace = self._thin_trace(self.complete_log_dir)
-        return mapped
+        reason = (
+            f"wall limit of {self.timeout_s}s reached" if self._stop_reason == "timeout"
+            else f"watchdog stop requested ({self._stop_reason})"
+        )
+        raise AgentIncomplete(
+            f"kosmos session {session_id}: {reason}; provider completion unknown",
+            response=mapped,
+        )
 
     def _finish_harvest(self) -> None:
         self._refresh_usage()
@@ -649,28 +1274,124 @@ class KosmosAgentUnderTest:
         )
 
 
+KOSMOS_PROBE_ATTACHMENT_NAME = "kestrel_probe.json"
+KOSMOS_CONTINUE_ADDENDUM = (
+    "Proceed. Do not wait for a human reply. Continue the assigned work until the "
+    "required output files are written and uploaded."
+)
+KOSMOS_SPAN_LEDGER_ADDENDUM = (
+    "If a helper child already started, write a sandbox file named kestrel_spans.jsonl "
+    "with one JSON object per child: schema_version kestrel.child_span/v1, execution_id, "
+    "role (extract|verify|deep_dive|paperqa|unknown), optional unit_id. No claim or query text."
+)
+
+
+def kosmos_probe_dir() -> Path:
+    return Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "kosmos_probe"
+
+
+def kosmos_probe_attachment_path() -> Path:
+    return kosmos_probe_dir() / "probe.json"
+
+
+def kosmos_probe_artifact_path() -> Path:
+    return kosmos_probe_dir() / "artifact.json"
+
+
 def kosmos_test_prompt() -> str:
     """Short public toy ask: tools likely; a child trajectory if Aries spawns one."""
     return (
         "Use analysis tools only. In a notebook cell (or equivalent), evaluate 17 * 19 "
-        "and print the integer. If you can send a short task to a helper agent, ask it "
-        "only to confirm that product in one line. Do not search papers, do not read "
-        "genomes, and do not write a report. Final assistant reply: the integer only."
+        "and print the integer. You must send_message a helper agent a one-line confirm "
+        "of that product so a child trajectory exists. Every send_message display_text MUST "
+        "begin with this first line, then a newline, then the confirm: "
+        "kestrel.child_span role=verify "
+        "Do not omit that header. Do not search papers, do not read genomes, and do not "
+        "write a report. Final assistant reply: the integer only. Optional second channel: "
+        "if you spawn a helper, you may write a sandbox file named kestrel_spans.jsonl "
+        "with one JSON object per child (schema_version kestrel.child_span/v1, execution_id, "
+        "role extract|verify|deep_dive|paperqa|unknown, optional unit_id). No claim or query text."
     )
 
 
-def kosmos_test_artifact():
+def kosmos_test_artifact(*, with_attachment: bool = False):
     from kestrel.models import EvalTask, EvaluationArtifact, GenerationRecord, GraderSpec
 
+    ctx: dict[str, Any] = {}
+    if with_attachment:
+        path = kosmos_probe_attachment_path()
+        ctx["attachments"] = [{"path": str(path), "name": KOSMOS_PROBE_ATTACHMENT_NAME}]
     return EvaluationArtifact(
         case_id="kosmos-watchdog-live",
         title="Kosmos watchdog live ping",
         tasks=[
             EvalTask(
                 prompt=kosmos_test_prompt(),
+                context=ctx,
                 grader=GraderSpec(kind="keyword_rubric", params={"groups": [["323"]]}),
             )
         ],
         generation=GenerationRecord(designer="manual", designer_version="kosmos-watchdog"),
         known_gaps=["Live collection probe, not a scientific evaluation."],
+        review=None,
     )
+
+
+def kosmos_cli_probe_artifact():
+    """Committed CLI fixture: relative ``probe.json`` next to ``artifact.json``, ``review=None``."""
+    art = kosmos_test_artifact(with_attachment=True)
+    task = art.tasks[0]
+    ctx = dict(task.context)
+    ctx["attachments"] = [{"path": "probe.json", "name": KOSMOS_PROBE_ATTACHMENT_NAME}]
+    return art.model_copy(update={"tasks": [task.model_copy(update={"context": ctx})]})
+
+
+def _materialize_harvested_span_ledger(dest: Path) -> Path | None:
+    """Copy a harvested ``kestrel_spans.jsonl`` body into ``dest`` if present.
+
+    Matches the ledger filename only. Does not parse Heron query or claim text.
+    """
+    dest = Path(dest)
+    named = dest / "kestrel_spans.jsonl"
+    if named.is_file():
+        return named
+    entries = dest / "files" / "project_entries"
+    if not entries.is_dir():
+        return None
+    for path in sorted(entries.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        name = _entry_name(payload)
+        if name != "kestrel_spans.jsonl":
+            continue
+        body = _entry_text(payload)
+        if not body:
+            continue
+        named.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")
+        return named
+    return None
+
+
+def _entry_name(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    ds = payload.get("data_storage") if isinstance(payload.get("data_storage"), dict) else payload
+    raw = ds.get("name") if isinstance(ds, dict) else None
+    return str(raw or "")
+
+
+def _entry_text(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("content", "entry_data"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    ds = payload.get("data_storage")
+    if isinstance(ds, dict):
+        val = ds.get("content")
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""

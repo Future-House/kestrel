@@ -1,0 +1,53 @@
+schema_version: kestrel.pipeline_package/v1
+pipeline_id: table-profile
+title: Table profile and summary
+description: Profile a small measurement table, then summarize the profile in plain
+  language. Use when a scientist wants a checked description of a CSV before analysis.
+harness: null
+stages:
+- stage_id: profile-table
+  description: Profile each column of the table. A person can check the output with
+    `python files/scripts/check_profile.py files/data/measurements.csv column_profile.json`,
+    which needs only the Python standard library.
+  instructions:
+  - stages/profile-table.md
+  parameters: []
+  inputs:
+  - name: measurements.csv
+    path: data/measurements.csv
+  consumes: []
+  produces:
+  - column_profile.json
+- stage_id: write-summary
+  description: Describe the profile in plain language.
+  instructions:
+  - stages/write-summary.md
+  parameters: []
+  inputs: []
+  consumes:
+  - stage: profile-table
+    name: column_profile.json
+  produces:
+  - summary.md
+include:
+- scripts/check_profile.py
+requirements:
+  services: []
+  packages: []
+  credentials: []
+  environment:
+  - Python 3 to run the optional check script
+  data: []
+files:
+- path: data/measurements.csv
+  sha256: sha256:d287324521e00f0293357af1db62f2b7bc5451ac44ea0a5560013429b5da1e07
+  bytes: 114
+- path: scripts/check_profile.py
+  sha256: sha256:9b9e53596afbcee175aa015b3f992f642cb0fa2efe074d72e38ec1bd4b903816
+  bytes: 1382
+- path: stages/profile-table.md
+  sha256: sha256:e32afb213f193528c04f09810e2a656cab0fcbe3cfd54fab7d66c1ebede60dde
+  bytes: 568
+- path: stages/write-summary.md
+  sha256: sha256:aef681e880999ca28a93eed61ad0ba6a0d3f6013c1f02e4910b784be3bdcf676
+  bytes: 368

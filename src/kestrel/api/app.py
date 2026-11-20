@@ -21,12 +21,13 @@ import asyncio
 import hmac
 import json
 import secrets
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -34,12 +35,16 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from kestrel import __version__
-from kestrel.api.events import EventBus, WorkspaceWatcher
+from kestrel.api.events import EventBus, WorkspaceWatcher, next_event
+from kestrel.api.paths import UnsafePath, check_id
 from kestrel.api.protocol import api_event_adapter
+from kestrel.api.run_review import batch_group, batch_results, kosmos_records, run_review
 from kestrel.api.schemas import API_VERSION, SUPPORTED_RUN_SCHEMAS
 from kestrel.api.service import ServiceError, WorkspaceService
 from kestrel.api.store import NotFound, RunStore, SchemaDrift
+from kestrel.api.usage import UsageStore
 from kestrel.api.workspace import Workspace, WorkspaceError
+from kestrel.integrations.trajectory_history import read_history_page
 from kestrel.models.common import ARTIFACT_SCHEMA_VERSION
 from kestrel.models.run import AGENT_RUNS_MANIFEST_SCHEMA_VERSION
 
@@ -62,7 +67,7 @@ class Settings:
     runs_dir: Path | None = None
     ui_dir: Path | None = None
     dev_origins: tuple[str, ...] = field(default=DEFAULT_DEV_ORIGINS)
-    workspace: Path | None = None  # when set, runs live in <workspace>/runs
+    workspace: Path | None = None  # default checkout workspace uses the checkout's runs/
     allow_writes: bool = False
     actor: str | None = None  # read once at startup from ~/.kestrel/config.yaml
     csrf_token: str | None = None  # default: random per process
@@ -72,6 +77,7 @@ class Settings:
     chat_replay_delay_ms: int = 0
     watch_poll_s: float = 0.7
     heartbeat_s: float = 15.0
+    kosmos_logs_dir: Path | None = None
 
 
 def _now() -> str:
@@ -91,8 +97,8 @@ def create_app(settings: Settings) -> FastAPI:
             ws = Workspace(settings.workspace)
         except WorkspaceError as exc:
             raise SystemExit(f"error: {exc}") from None
-    if settings.allow_writes and ws is None:
-        raise SystemExit("error: --allow-writes needs --workspace")
+    if settings.allow_writes and ws is None and settings.chat is None:
+        raise SystemExit("error: --allow-writes needs --workspace or --chat")
     runs_dir = ws.runs_dir if ws else settings.runs_dir
     if runs_dir is None:
         raise SystemExit("error: need --runs-dir or --workspace")
@@ -115,11 +121,9 @@ def create_app(settings: Settings) -> FastAPI:
 
     chat_mgr = None
     if settings.chat is not None:
-        if ws is None:
-            raise SystemExit("error: --chat needs --workspace")
         from kestrel.api.chat.manager import ChatManager
 
-        chat_mgr = ChatManager(settings, ws.root)
+        chat_mgr = ChatManager(settings, ws.root if ws else Path.cwd().resolve())
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -133,7 +137,9 @@ def create_app(settings: Settings) -> FastAPI:
             if watcher is not None:
                 watcher.stop()
 
+    shutdown_event = asyncio.Event()
     store = RunStore(runs_dir)
+    usage = UsageStore(store, settings.kosmos_logs_dir or store.root)
     app = FastAPI(
         lifespan=lifespan,
         title="Kestrel local API",
@@ -150,6 +156,7 @@ def create_app(settings: Settings) -> FastAPI:
         allow_headers=["Content-Type", "X-Kestrel-Token"] if settings.allow_writes else [],
         allow_credentials=False,
     )
+    app.state.shutdown_event = shutdown_event
     app.state.settings = settings
     app.state.workspace = ws
     app.state.service = svc
@@ -252,9 +259,80 @@ def create_app(settings: Settings) -> FastAPI:
         }
 
     @app.get("/api/runs")
-    def list_runs() -> dict[str, Any]:
-        runs = store.list_runs()
-        return {"api_version": API_VERSION, "runs": [r.model_dump(mode="json") for r in runs]}
+    def list_runs(catalog: bool = False) -> dict[str, Any]:
+        return {
+            "api_version": API_VERSION,
+            "runs": [
+                r.model_dump(mode="json") for r in store.list_runs() if not catalog or not r.error
+            ],
+        }
+
+    @app.get("/api/run-catalog")
+    def run_catalog() -> dict[str, Any]:
+        batches = list(batch_results(store.root))
+        if usage.harvest_root is not None and usage.harvest_root != store.root:
+            batches.extend(batch_results(usage.harvest_root))
+        counts = Counter(key for key, _, _, _ in batches)
+        records = list(kosmos_records(store.root))
+        indexed = {
+            r["batch_result"] for _, r in records if isinstance(r.get("batch_result"), str)
+        }
+        return {
+            "runs": [
+                {"run_id": r.run_id, "label": r.run_id, "kind": "benchmark"}
+                for r in store.list_runs()
+                if not r.error
+            ]
+            + [
+                {
+                    "run_id": key,
+                    "label": Path(path).stem,
+                    "kind": "batch result",
+                    "group": batch_group(key, item.case_id),
+                }
+                for key, path, item, _ in batches
+                if counts[key] == 1 and path not in indexed
+            ]
+            + [
+                {
+                    "run_id": r["run_id"],
+                    "label": f"{r['collection_mode']} · {directory.name[:8]}",
+                    "kind": "provider run",
+                    "group": "/".join(directory.relative_to(store.root).parts[1:4]),
+                }
+                for directory, r in records
+            ],
+        }
+
+    @app.get("/api/runs/{run_id}/review")
+    def review(run_id: str) -> dict[str, Any]:
+        try:
+            return run_review(store, run_id, usage.harvest_root)
+        except SchemaDrift as exc:
+            raise SchemaDrift(exc.file, ["run record failed validation"]) from None
+
+    @app.get("/api/runs/{run_id}/trajectory-history/{trajectory_id}")
+    def trajectory_history(
+        run_id: str,
+        trajectory_id: str,
+        offset: int = Query(0, ge=0, le=100_000),
+        limit: int = Query(10, ge=1, le=25),
+    ) -> dict[str, Any]:
+        try:
+            check_id(trajectory_id, "trajectory id")
+        except UnsafePath:
+            raise NotFound(trajectory_id) from None
+        records = list(kosmos_records(store.root, run_id))
+        if len(records) != 1:
+            raise NotFound(run_id)
+        directory, _ = records[0]
+        path = directory / "provider" / "trajectories" / f"{trajectory_id}.history.json"
+        if path.resolve() != path or not path.is_file():
+            raise NotFound(trajectory_id)
+        try:
+            return read_history_page(path, offset=offset, limit=limit)
+        except (OSError, ValueError, RecursionError):
+            raise SchemaDrift(path.name, ["Trajectory history could not be read"]) from None
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
@@ -281,6 +359,18 @@ def create_app(settings: Settings) -> FastAPI:
         loaded = store.agent_runs(run_id, case_id, designer)
         return {"api_version": API_VERSION, "path": loaded.path, **loaded.data}
 
+    @app.get("/api/usage")
+    def list_usage() -> dict[str, Any]:
+        return {"api_version": API_VERSION, **usage.index()}
+
+    @app.get("/api/usage/harvest")
+    def harvest_usage(key: str) -> dict[str, Any]:
+        return {"api_version": API_VERSION, **usage.harvest(key)}
+
+    @app.get("/api/usage/bench/{run_id}")
+    def bench_usage(run_id: str) -> dict[str, Any]:
+        return {"api_version": API_VERSION, **usage.bench(run_id)}
+
     @app.get("/api/session")
     def session() -> dict[str, Any]:
         """Per-process CSRF token + capabilities. Cross-origin pages cannot read this response."""
@@ -288,7 +378,7 @@ def create_app(settings: Settings) -> FastAPI:
             "api_version": API_VERSION,
             "csrf_token": token,
             "writes_allowed": settings.allow_writes,
-            "workspace": ws.manifest.name if ws else None,
+            "workspace": ws.manifest.name if ws else (Path.cwd().name if chat_mgr else None),
             "actor": settings.actor,
             "actor_help": None
             if settings.actor
@@ -320,7 +410,9 @@ def create_app(settings: Settings) -> FastAPI:
                         if deadline is not None:
                             wait = max(0.01, min(wait, deadline - loop.time()))
                         try:
-                            ev = await asyncio.wait_for(q.get(), timeout=wait)
+                            ev = await next_event(q, shutdown_event, wait)
+                            if ev is None:
+                                return
                         except TimeoutError:
                             if deadline is not None and loop.time() >= deadline:
                                 return

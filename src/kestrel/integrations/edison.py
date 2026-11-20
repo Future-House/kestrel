@@ -16,13 +16,17 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import suppress
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
+from kestrel.execution.attachments import query_context
 from kestrel.execution.runner import AgentIncomplete
 from kestrel.integrations.edison_usage import execution_type_arg, snapshot_from_job_event_usage
 from kestrel.integrations.kosmos_logs import usage_has_posted
+from kestrel.integrations.sql_usage import SqlUsageCollector, poll_sql_usage, sql_usd_cap_tripped
 from kestrel.models import AgentResponse, TaskInput, ToolCallRecord, UsageQuery, UsageSnapshot
+from kestrel.usage.collect import UsageCollector
 from kestrel.usage.watch import BudgetThresholds, WatchStatus, evaluate_budget
 
 # Aliases from edison-client 0.18.0 ``JobNames``. Custom deployed jobs pass through as-is.
@@ -58,8 +62,9 @@ def resolve_job_name(name: str) -> str:
 
 def render_edison_query(task: TaskInput) -> str:
     parts = [task.prompt]
-    if task.context:
-        parts.append("Context:\n" + json.dumps(task.context, indent=1, sort_keys=True))
+    ctx = query_context(task)
+    if ctx:
+        parts.append("Context:\n" + json.dumps(ctx, indent=1, sort_keys=True))
     if task.options:
         parts.append(
             "Options:\n" + "\n".join(f"{chr(65 + i)}. {o}" for i, o in enumerate(task.options))
@@ -206,6 +211,7 @@ class EdisonAgentUnderTest:
         usd_cap: float | None = None,
         budget: BudgetThresholds | None = None,
         cancel_while_usage_unposted: bool = False,
+        sql_usage: bool | UsageCollector = False,
         sleep: Any = time.sleep,
         monotonic: Any = time.monotonic,
     ):
@@ -234,6 +240,8 @@ class EdisonAgentUnderTest:
         self._monotonic = monotonic
         self.usage_query = UsageQuery(provider="edison", execution_type=execution_type)
         self.last_usage: UsageSnapshot | None = None
+        self._sql_usage = SqlUsageCollector() if sql_usage is True else sql_usage or None
+        self._last_sql_usage: UsageSnapshot | None = None
         self.last_trajectory_id: str | None = None
         self._id_extra: dict[str, Any] = {}
         self._cancel_attempts: list[dict[str, Any]] = []
@@ -272,7 +280,10 @@ class EdisonAgentUnderTest:
         return False
 
     def _budget_tripped(self, usage: Any, elapsed: float) -> bool:
-        if self._over_usd_cap(usage):
+        cap = self.usd_cap if self.usd_cap is not None else (
+            self.budget.max_usd if self.budget else None
+        )
+        if self._over_usd_cap(usage) or sql_usd_cap_tripped(self._last_sql_usage, cap):
             return True
         if (
             self.cancel_while_usage_unposted
@@ -441,18 +452,27 @@ class EdisonAgentUnderTest:
     def _refresh_usage(self) -> Any:
         eid = self.usage_query.execution_id
         getter = getattr(self.client, "get_job_event_usage", None)
-        if not eid or getter is None:
+        response = None
+        if eid and getter is not None:
+            with suppress(Exception):
+                response = getter(
+                    _uuid_or_str(eid), execution_type_arg(self.usage_query.execution_type)
+                )
+        api = (
+            snapshot_from_job_event_usage(response, query=self.usage_query)
+            if response is not None else None
+        )
+        if self._sql_usage is not None:
+            self._last_sql_usage = poll_sql_usage(self._sql_usage, self.usage_query, api)
+        snap = api or self._last_sql_usage
+        if snap is None:
             return None
-        try:
-            response = getter(
-                _uuid_or_str(eid), execution_type_arg(self.usage_query.execution_type)
-            )
-        except Exception:
-            return None
-        if response is None:
-            return None
-        snap = snapshot_from_job_event_usage(response, query=self.usage_query)
         extra = dict(snap.extra)
+        if api is not None and self._sql_usage is not None:
+            extra["sql_usage"] = (
+                self._last_sql_usage.model_dump(mode="json")
+                if self._last_sql_usage is not None else None
+            )
         extra.update(getattr(self, "_id_extra", {}))
         extra["job_name"] = self.job_name
         extra["stop_reason"] = self._stop_reason

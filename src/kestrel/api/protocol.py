@@ -200,4 +200,4 @@ class ChatProtocolSchema(StrictModel):
     client_message: ChatClientMessage
 
 
-ChatMode = Literal["design", "analysis"]
+ChatMode = Literal["design", "analysis", "workspace"]

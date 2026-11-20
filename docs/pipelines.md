@@ -1,0 +1,161 @@
+# Pipeline packages
+
+A pipeline package is a directory of instructions and supporting files that a scientist can
+read, copy into another project, or give to an agent harness. Kestrel can import a package
+from an existing local project or create a new one, check it, and export a copy. The format
+is `kestrel.pipeline_package/v1`. It covers a linear sequence of stages, each starting in a
+fresh context. It is narrower than the open `kestrel.pipeline/v1` proposal in
+[architecture §12.2](architecture.md#122-pipeline-declaration-open), which remains open.
+
+Status: import, creation, validation, pinning, export, and stage-task compilation are
+**[built, offline tests]**. The Kosmos path uploads a stage's files and sends its
+instructions only in offline tests with a fake client. Live Kestrel-run stages are
+**[planned]**.
+
+## Layout
+
+```text
+<pipeline_id>/
+  README.md                portable instructions, generated from the manifest
+  SKILL.md                 Agent Skills entry point that points at README.md
+  files/                   instruction and supporting files, at their source-relative paths
+  kestrel/pipeline.yaml    Kestrel metadata: stages, requirements, pinned sha256 per file
+  kestrel/provenance.json  source directory, git commit, source checksums, change log
+```
+
+`README.md`, `SKILL.md`, and `files/` are the portable part. They contain no Kestrel-specific
+syntax. A person or agent can follow `README.md` without Kestrel installed, if the harness,
+packages, services, and credentials listed under "Requirements not bundled" are available.
+`kestrel/` is Kestrel metadata that other tools can ignore. The manifest's `harness` field
+records the harness the instructions were written for, such as Kosmos. It is not a claim that
+the instructions work elsewhere. Kestrel binds a harness in code (see
+[Kosmos stage tasks](#kosmos-stage-tasks)); a package contains no harness configuration.
+
+`SKILL.md` follows the [Agent Skills](https://agentskills.io/specification) layout: YAML
+frontmatter with `name` (the `pipeline_id`) and `description`, then a short body that defers to
+`README.md`. Pi and other Agent Skills implementations can discover it when the directory is
+placed in a skills location. Discovery and invocation differ by harness, and a skill does not
+enforce stage boundaries or fresh contexts. Kestrel does not rely on `SKILL.md` for execution.
+
+## Manifest
+
+`kestrel/pipeline.yaml` is YAML with duplicate keys rejected. Paths are relative to `files/`.
+
+| Field | Meaning |
+|---|---|
+| `pipeline_id` | Lowercase letters, digits, and single hyphens; at most 64 characters (Agent Skills `name` rules). |
+| `title`, `description` | Shown in `README.md`; `description` also routes `SKILL.md` (at most 1024 characters). |
+| `harness` | Harness the instructions were written for, or `null`. |
+| `stages[]` | `stage_id`, `description`, ordered `instructions` files sent as one opening message, `parameters` (`name`, literal `placeholder`), `inputs` (`name` the instructions use, `path`), `consumes` (`stage`, `name` of an earlier stage's output), `produces` (output file names). |
+| `include` | Other files to copy, such as an optional submission script. Kestrel never runs them. |
+| `requirements` | `services`, `packages`, `credentials` (names only), `environment`, and `data` that are not bundled. |
+| `files[]` | `path`, `sha256`, `bytes` for every referenced file. Kestrel writes this list. |
+
+A stage can consume outputs from any earlier stage. There is no field for continuing an
+earlier stage's conversation; each stage receives only its instructions, inputs, and consumed
+outputs.
+
+`kestrel/provenance.json` (`kestrel.pipeline_provenance/v1`) records `origin` (`import` or
+`new`), the creation time, the Kestrel version, and for imports the absolute source path, the
+git commit, any copied paths that had uncommitted changes, and the sha256 of each copied file
+as it was in the source. Every `kestrel pipeline pin` appends `changes` with before and after
+checksums. `kestrel pipeline validate` lists `modified_since_source`, so a modified copy is
+not mistaken for the source version. The source path stays in exported copies; remove the
+package's provenance before sharing if the local path is private.
+
+## Import an existing project
+
+```bash
+kestrel pipeline inspect ../my-project --out my-project.mapping.yaml
+# review and edit the mapping: stages, produces, requirements
+kestrel pipeline import ../my-project --mapping my-project.mapping.yaml
+```
+
+`inspect` writes nothing except the optional `--out` file, which must be a new file outside the
+source. It walks the source without following symlinks and skips `.git`, virtual environments,
+and caches. It parses Python files with `ast` and never imports or runs them. It proposes one
+stage per instruction file whose name contains `prompt`, preferring files a script names. A
+stage's proposed inputs are the files its scripts and instruction text name.
+Bracketed upper-case tokens such as `[TRAIT_NAME]` become proposed parameters. It reports
+skipped symlinks, excluded secret-like paths (contents are not read), referenced but absent
+files, files with the same name and different contents, imported non-standard-library modules,
+and environment variables read by scripts. The proposal is a starting point. Stage outputs and
+external services are not detected and must be declared by hand.
+
+`import` accepts only an explicit mapping (a manifest without `files`). It:
+
+- rejects absolute paths, `.` or `..` segments, backslashes, and secret-like names (`.env*`,
+  `.git`, `.ssh`, `*.pem`, `*.key`, `credentials`, `secrets.*`, and similar) in the mapping;
+- requires every mapped path to be a regular file inside the source, with no symlink in the
+  file or any parent directory, and lists all missing files before writing anything;
+- refuses an output root that resolves inside the source, including through a symlink;
+- writes to `.kestrel/pipelines/<pipeline_id>` under the current directory, or under an
+  explicit `--root`, and refuses an existing directory;
+- builds the copy in a staging directory and publishes it only after it validates;
+- runs read-only `git rev-parse` and `git status` with `core.fsmonitor` disabled for
+  provenance, and otherwise never writes to or executes anything in the source.
+
+After import, the source is not needed to validate, export, or compile a stage. Import
+reports requirements the mapping declares and warns about modules, credentials, or environment
+variables a copied script uses but the mapping does not declare. Kestrel cannot detect private
+data by content; review the mapping before import.
+
+`examples/pipelines/dto-v21-discovery.mapping.yaml` maps the Directed Trait Ontology v21
+discovery stage from a neighboring checkout. Its comments explain which of the two differing
+copies of the prompt in that checkout it uses and why. It is an example; Kestrel core does not
+read the DTO checkout, and the DTO pipeline keeps working independently.
+
+## Create a new pipeline
+
+```bash
+kestrel pipeline new table-profile --title "Table profile" \
+  --description "Profile a CSV, then summarize it." --stage profile-table --stage write-summary
+# edit files/stages/*.md and kestrel/pipeline.yaml; add supporting files under files/
+kestrel pipeline pin .kestrel/pipelines/table-profile
+kestrel pipeline validate .kestrel/pipelines/table-profile
+```
+
+`new` writes one placeholder instruction file per stage. `pin` re-hashes every referenced file,
+records the changes, and regenerates `README.md` and `SKILL.md` from the manifest, so edits to
+those two files are overwritten. `validate` reports missing files, symlinks and special files,
+files under `files/` that the manifest does not reference, checksum changes since the last pin,
+and entries outside the package layout (warnings; export omits them).
+
+`examples/pipelines/table-profile/` is a two-stage demo made this way, with synthetic data. Its
+`files/scripts/check_profile.py` uses only the Python standard library to check the first
+stage's output against the table.
+
+## Export
+
+```bash
+kestrel pipeline export .kestrel/pipelines/table-profile ~/projects/study/table-profile
+```
+
+Export requires a valid package, a destination that does not exist (including dangling
+symlinks), an existing parent directory, and a destination that does not resolve inside the
+package. It copies only `README.md`, `SKILL.md`, the two metadata files, and the pinned files,
+then validates the copy before publishing it. A redacted evaluation or run record is a
+separate, proposed exchange ([architecture §12.3](architecture.md#123-canonical-run-and-exchange-open));
+export is the runnable pipeline itself.
+
+## Kosmos stage tasks
+
+```bash
+kestrel pipeline stage-task PKG discovery --param TRAIT_NAME="LDL levels"
+kestrel pipeline stage-task PKG write-summary --handoff profile-table=path/to/freeze_dir
+```
+
+`stage-task` validates the package and compiles one stage into a `TaskInput`, without any
+network call. The prompt is the instruction files joined in order with parameters substituted.
+All declared parameters must be supplied and no placeholder may remain. `context.attachments`
+lists the stage inputs from the package and, for each consumed output, the file named in that
+earlier stage's `handoff.json` (`kestrel.handoff/v1`). The handoff must belong to that stage,
+have no pending items, and pin a sha256 that matches the file bytes. The output includes
+`input_checksums` for every attachment.
+
+`KosmosAgentUnderTest.run` uploads those attachments and opens a new session with the prompt;
+an offline test with a fake client checks this after the source directory has been deleted.
+Not built: a CLI command that runs a package stage on Kosmos, freezing its outputs into a
+handoff, and live verification. Until then, uploading a package folder to Kosmos by hand runs
+whatever the session does with it; Kestrel does not enforce stage order, fresh contexts, or
+checksums in that case. Other harnesses (Pi, Claude Code, Codex) have no Kestrel stage adapter.

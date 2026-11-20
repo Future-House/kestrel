@@ -15,6 +15,13 @@
     ".kestrel/design_view/bench/a.variants.dev.yaml"
   ],
   "cases": [
+    {"name": "workspace chat reads runs", "mode": "workspace", "tool": "read", "input": {"path": "runs/r1/run.json"}, "action": "allow"},
+    {"name": "workspace chat cannot read raw variants", "mode": "workspace", "tool": "read", "input": {"path": "suites/bench/variants/a.variants.yaml"}, "action": "deny", "reason": "held-out"},
+    {"name": "workspace chat asks before drafting", "mode": "workspace", "tool": "write", "input": {"path": "proposals/draft.md"}, "action": "ask", "kind": "write"},
+    {"name": "workspace chat reads scientist uploads", "mode": "workspace", "tool": "read", "input": {"path": "uploads/notes.md"}, "action": "allow"},
+    {"name": "workspace chat cannot write uploads", "mode": "workspace", "tool": "write", "input": {"path": "uploads/notes.md", "content": "x"}, "action": "deny", "reason": "only write drafts"},
+    {"name": "workspace chat cannot edit registered files", "mode": "workspace", "tool": "edit", "input": {"path": "profiles/p.yaml"}, "action": "deny", "reason": "only write drafts"},
+    {"name": "workspace chat cannot run shell commands", "mode": "workspace", "tool": "bash", "input": {"command": "kestrel version"}, "action": "deny", "reason": "bash is not available"},
     {"name": "design reads a suite file", "mode": "design", "tool": "read", "input": {"path": "suites/bench/suite.yaml"}, "action": "allow"},
     {"name": "design reads with absolute path inside", "mode": "design", "tool": "read", "input": {"path": "$WS/suites/bench/agents/a.yaml"}, "action": "allow"},
     {"name": "design reads the dev-only projection", "mode": "design", "tool": "read", "input": {"path": ".kestrel/design_view/bench/a.variants.dev.yaml"}, "action": "allow"},

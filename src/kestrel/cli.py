@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ import typer
 import yaml
 
 from kestrel import __version__
+from kestrel.api.workspace import DEFAULT_WORKSPACE
 
 app = typer.Typer(
     help="Kestrel: construct, validate, and execute scientific agent evaluations.",
@@ -57,9 +59,86 @@ app.add_typer(workspace_app, name="workspace")
 app.add_typer(config_app, name="config")
 app.add_typer(recipe_app, name="recipe")
 app.add_typer(review_app, name="review")
+stages_app = typer.Typer(
+    help="Freeze/promote stage handoffs and decide non-inferiority (toy-tested).",
+    no_args_is_help=True,
+)
+app.add_typer(stages_app, name="stages")
+kosmos_app = typer.Typer(
+    help="Reattach and harvest an existing Kosmos/Aries session.",
+    no_args_is_help=True,
+)
+app.add_typer(kosmos_app, name="kosmos")
+pipeline_app = typer.Typer(
+    help="Pipeline packages: inspect, import, new, validate, pin, export, stage-task.",
+    no_args_is_help=True,
+)
+app.add_typer(pipeline_app, name="pipeline")
 
-RUNS_DIR = ".kestrel/runs"
-DEFAULT_WORKSPACE = Path.home() / "kestrel-workspace"
+RUNS_DIR = "runs"
+
+
+def _runs_batches() -> Path:
+    return Path(RUNS_DIR) / "batches"
+
+
+def _is_runs_batch_dir(path: Path) -> bool:
+    try:
+        return path.resolve().parent == _runs_batches().resolve()
+    except OSError:
+        return False
+
+
+def _catalog_batch_dir(preferred: str | None = None) -> Path:
+    """A new ``runs/batches/<id>`` directory. ``preferred`` is used when free."""
+    root = _runs_batches()
+    root.mkdir(parents=True, exist_ok=True)
+    name_ok = preferred and preferred not in {".", ".."} and "/" not in preferred
+    if name_ok and "\\" not in preferred:
+        candidate = root / preferred
+        if not candidate.exists():
+            candidate.mkdir(parents=True)
+            return candidate
+    dest = root / f"agent-{uuid.uuid4().hex}"
+    dest.mkdir(parents=True, exist_ok=False)
+    return dest
+
+
+def _write_batch_index(
+    dests: list[Path],
+    items,
+    *,
+    repeats: int,
+    max_batch_usd: float | None,
+    stopped_reason: str | None,
+    echo: bool,
+) -> None:
+    from kestrel.execution.batch import summarize_batch
+
+    summary = summarize_batch(
+        items,
+        repeats=repeats,
+        max_batch_usd=max_batch_usd,
+        stopped_reason=stopped_reason,
+    )
+    payload = summary.model_dump_json(indent=2)
+    for dest in dests:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "batch.json").write_text(payload, encoding="utf-8")
+    if echo:
+        for dest in dests:
+            typer.echo(f"batch={dest / 'batch.json'}")
+        for group in summary.groups:
+            cost = group.cost_amount
+            tokens = group.token_subtotal
+            quality = group.file_json_score
+            typer.echo(
+                f"  {group.key}  n={group.n}  "
+                f"file_json mean={quality.mean} range={quality.range} "
+                f"agree={group.file_json_outcomes_agree}  "
+                f"cost mean={cost.mean} range={cost.range}  "
+                f"tokens mean={tokens.mean} range={tokens.range}"
+            )
 
 
 def _registry(
@@ -114,35 +193,65 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8765,
     ui_dir: Path | None = None,
+    kosmos_logs_dir: Annotated[
+        Path | None, typer.Option(help="Local Kosmos harvests and indexed batch results.")
+    ] = None,
     workspace: Annotated[
         Path | None,
         typer.Option(
             help="Serve a workspace (suites, variants, history, events). Read-only unless "
-            "--allow-writes. Refused inside a Kestrel git checkout."
+            "--allow-writes."
         ),
     ] = None,
     allow_writes: Annotated[
-        bool, typer.Option(help="Enable panel writes (needs --workspace; token + origin checks).")
+        bool,
+        typer.Option(help="Enable writes (needs --workspace or --chat; token + origin checks)."),
     ] = False,
     chat: Annotated[
         str | None,
         typer.Option(
-            help="Chat engine: 'replay' (recorded events, offline), 'ldp' (in-process LDP; "
-            "live; needs --allow-chat and a budget confirmation in the UI), or 'pi' (optional "
-            "adapter; never run against real Pi here)."
+            help="Chat engine: 'ldp' (default), 'pi', or 'replay' (offline). Live sessions "
+            "require budget confirmation in the UI and may incur provider charges."
         ),
     ] = None,
     allow_chat: Annotated[
         bool,
-        typer.Option(help="Permit LIVE chat (spends model tokens). Required for --chat ldp|pi."),
+        typer.Option(help="Permit LIVE chat (spends model tokens)."),
+    ] = False,
+    read_only: Annotated[
+        bool, typer.Option(help="Use the read-only runs browser without default workspace or chat.")
     ] = False,
 ) -> None:
-    """Serve the local API and UI (needs the `api` extra). Loopback only; read-only by default."""
-    from kestrel.api.__main__ import main
+    """Serve the local UI with a workspace and LDP chat (needs the api and ldp extras)."""
+    from kestrel.api.__main__ import LOOPBACK_BIND, main
+    from kestrel.api.workspace import MANIFEST_NAME, WorkspaceError, init_workspace
+
+    if host not in LOOPBACK_BIND:
+        raise typer.BadParameter(f"--host must be a loopback address {LOOPBACK_BIND}")
+    if not 0 < port < 65536:
+        raise typer.BadParameter("--port out of range")
+    if read_only and allow_writes:
+        raise typer.BadParameter("cannot combine --read-only and --allow-writes")
+    if not read_only:
+        if workspace is None:
+            workspace = DEFAULT_WORKSPACE
+            if not (workspace / MANIFEST_NAME).exists():
+                try:
+                    init_workspace(workspace)
+                except WorkspaceError as exc:
+                    typer.echo(f"error: {exc}", err=True)
+                    raise typer.Exit(1) from None
+        allow_writes = True
+        if chat is None:
+            chat = "ldp"
+        if chat in ("ldp", "pi"):
+            allow_chat = True
 
     argv = ["--runs-dir", str(runs_dir), "--host", host, "--port", str(port)]
     if ui_dir:
         argv += ["--ui-dir", str(ui_dir)]
+    if kosmos_logs_dir is not None:
+        argv += ["--kosmos-logs-dir", str(kosmos_logs_dir)]
     if workspace:
         argv += ["--workspace", str(workspace)]
     if allow_writes:
@@ -162,7 +271,7 @@ def workspace_init(
     directory: Annotated[Path, typer.Argument(help="New workspace directory.")] = DEFAULT_WORKSPACE,
     name: Annotated[str | None, typer.Option(help="Workspace name (default: dir name).")] = None,
 ) -> None:
-    """Create a workspace (refused inside a Kestrel git checkout)."""
+    """Create a workspace (default: .kestrel/workspace)."""
     from kestrel.api.workspace import WorkspaceError, init_workspace
 
     try:
@@ -269,6 +378,48 @@ def runs_list(
             f"cases: {r.n_dev_cases} dev / {r.n_heldout_cases} held-out  "
             f"designers: {', '.join(r.designers) or '-'}"
         )
+
+
+@runs_app.command("execution-graph")
+def runs_execution_graph(
+    log_dir: Annotated[Path, typer.Argument(help="Harvested Kosmos complete-log directory.")],
+) -> None:
+    """Print a redacted execution graph as JSON."""
+    import json
+
+    from kestrel.integrations.execution_graph import build_execution_graph
+
+    typer.echo(json.dumps(build_execution_graph(log_dir), indent=2))
+
+
+@runs_app.command("sql-usage")
+def runs_sql_usage(
+    execution_id: Annotated[uuid.UUID, typer.Argument(help="Edison execution UUID.")],
+    execution_type: Annotated[str, typer.Option(help="session or trajectory.")] = "trajectory",
+    child_id: Annotated[
+        list[uuid.UUID] | None, typer.Option(help="Known trajectory UUID; repeat as needed.")
+    ] = None,
+) -> None:
+    """Print posted LLM usage from the read replica as JSON."""
+    from kestrel.integrations.sql_usage import SqlUsageCollector, SqlUsageError
+    from kestrel.models.usage import UsageQuery
+
+    collector = SqlUsageCollector()
+    try:
+        parent = collector.collect(
+            UsageQuery(execution_id=str(execution_id), execution_type=execution_type)
+        )
+        children = [
+            collector.collect(UsageQuery(execution_id=str(eid), execution_type="trajectory"))
+            for eid in dict.fromkeys(child_id or [])
+        ]
+    except SqlUsageError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    readout = parent.model_dump(mode="json")
+    if child_id:
+        readout["extra"]["child_trace"] = [child.model_dump(mode="json") for child in children]
+    typer.echo(json.dumps(readout, indent=2))
 
 
 # ============================================================== bench
@@ -545,14 +696,56 @@ def inspect(
 
 @app.command("run-agent")
 def run_agent(
-    artifact: Annotated[Path, typer.Option(help="Evaluation artifact JSON.")],
+    artifact: Annotated[
+        list[Path],
+        typer.Option(
+            "--artifact",
+            help="Evaluation artifact JSON. Repeat for a sequential batch.",
+        ),
+    ],
     agent: Annotated[
         str, typer.Option(help="'toy', 'edison', 'kosmos', or 'python:<module>:<factory>'.")
     ] = "toy",
     mutation: Annotated[str | None, typer.Option(help="Apply a mutation before running.")] = None,
     variant_file: Annotated[Path | None, typer.Option(help="Variant set YAML.")] = None,
     variant: Annotated[str | None, typer.Option(help="Variant id from --variant-file.")] = None,
-    out: Annotated[Path | None, typer.Option(help="Write AgentRunResult JSON here.")] = None,
+    repeats: Annotated[
+        int,
+        typer.Option(
+            "--repeats",
+            min=1,
+            help="Independent runs of each artifact. Spread is written to batch.json.",
+        ),
+    ] = 1,
+    out: Annotated[
+        Path | None,
+        typer.Option(help="Write AgentRunResult JSON here (single run)."),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--out-dir",
+            help="Also write results here. A runs/batches catalog copy is always written.",
+        ),
+    ] = None,
+    max_batch_usd: Annotated[
+        float | None,
+        typer.Option(
+            "--max-batch-usd",
+            help=(
+                "Stop launching remaining replicates when observed provider USD "
+                "for this command reaches this sum. Unknown cost is not under-budget. "
+                "Each replicate still has --max-usd."
+            ),
+        ),
+    ] = None,
+    stop_on_incomplete: Annotated[
+        bool,
+        typer.Option(
+            "--stop-on-incomplete/--continue-on-incomplete",
+            help="Skip remaining replicates if a run is incomplete (default: stop).",
+        ),
+    ] = True,
     allow_paid_api: Annotated[
         bool, typer.Option("--allow-paid-api", help="Permit live Edison/platform calls.")
     ] = False,
@@ -562,7 +755,8 @@ def run_agent(
             "--max-usd",
             help=(
                 "AUT provider-USD cap (Kosmos/Edison). Default $5 on paid runs, or "
-                "KESTREL_AUT_MAX_USD. Not an invoice cap; usage may lag until the job ends."
+                "KESTREL_AUT_MAX_USD. No hard USD ceiling without incremental provider "
+                "usage or provider-enforced request budgets."
             ),
         ),
     ] = None,
@@ -583,48 +777,270 @@ def run_agent(
             ),
         ),
     ] = False,
+    cancel_when_child: Annotated[
+        bool,
+        typer.Option(
+            "--cancel-when-child",
+            help="Kosmos: cancel_task on the first this-project child (small-spend probe).",
+        ),
+    ] = False,
+    max_children: Annotated[
+        int | None,
+        typer.Option(
+            "--max-children",
+            help="Kosmos: cancel when this many this-project child execution_ids have appeared.",
+        ),
+    ] = None,
+    span_addendum: Annotated[
+        bool,
+        typer.Option(
+            "--span-addendum",
+            help=(
+                "Kosmos: if this-project children appear with role=unknown only, send one "
+                "same-session line asking for kestrel_spans.jsonl (ids/role/unit_id)."
+            ),
+        ),
+    ] = False,
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--run-id",
+            help=(
+                "Complete-log directory under data/kosmos_logs (slash-separated parts "
+                "allowed). Default is extra.complete_log_id or {case_id}/{utc}."
+            ),
+        ),
+    ] = None,
+    complete_log_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--complete-log-dir",
+            help="Write the Kosmos launch state and complete log here (overrides --run-id).",
+        ),
+    ] = None,
 ) -> None:
-    """Execute an evaluation artifact against an agent (optionally a variant) and grade it."""
+    """Execute evaluation artifacts against an agent (optionally a variant) and grade them.
+
+    Kosmos prints session and project IDs and the monitor state path immediately after launch.
+    A watchdog stop leaves the run incomplete.
+    """
     from kestrel.execution import run_artifact
+    from kestrel.execution.batch import (
+        batch_stop_reason,
+        item_from_result,
+        skipped_item,
+    )
+    from kestrel.metrics.file_json import score_files
     from kestrel.models.validate import validate_artifact_file
     from kestrel.mutations import resolve_agent, resolve_mutation
     from kestrel.recipes.verifier import review_gate
     from kestrel.usage.watch import budget_from_caps
     from kestrel.variants import apply_variant, load_variant_set
 
-    art, errors = validate_artifact_file(artifact)
-    if art is None or errors:
-        typer.echo(f"Invalid artifact: {errors}")
+    if not artifact:
+        raise typer.BadParameter("Provide at least one --artifact")
+    batch_mode = repeats > 1 or len(artifact) > 1
+    if batch_mode and complete_log_dir is not None:
+        raise typer.BadParameter(
+            "omit --complete-log-dir when batching; each replicate needs its own log"
+        )
+    if batch_mode and run_id is not None:
+        raise typer.BadParameter(
+            "omit --run-id when batching; replicate is appended via extra.complete_log_id"
+        )
+    extra_out_dir = out_dir
+    catalog_dir = None
+    if out is None:
+        if extra_out_dir is not None and _is_runs_batch_dir(extra_out_dir):
+            catalog_dir = extra_out_dir
+            catalog_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            catalog_dir = _catalog_batch_dir(
+                extra_out_dir.name if extra_out_dir is not None else None
+            )
+        if extra_out_dir is None:
+            extra_out_dir = catalog_dir
+    elif batch_mode and extra_out_dir is None:
+        raise typer.BadParameter("--out-dir is required when --repeats > 1 or multiple --artifact")
+    out_dir = extra_out_dir
+    write_dirs = list(dict.fromkeys(p.resolve() for p in (out_dir, catalog_dir) if p is not None))
+
+    items = []
+    last = None
+    spent = 0.0
+    stopped_reason = None
+    for art_path in artifact:
+        art, errors = validate_artifact_file(art_path)
+        if art is None or errors:
+            typer.echo(f"Invalid artifact: {errors}")
+            raise typer.Exit(1)
+        gate_ok, why = review_gate(art)
+        if not gate_ok:
+            typer.echo(f"Refusing to run: {why}. See `kestrel review show {art_path}`.", err=True)
+            raise typer.Exit(1)
+        for replicate in range(1, repeats + 1):
+            if stopped_reason is not None:
+                items.append(
+                    skipped_item(
+                        artifact=str(art_path),
+                        artifact_id=art.artifact_id,
+                        case_id=art.case_id,
+                        replicate=replicate,
+                        reason=stopped_reason,
+                    )
+                )
+                typer.echo(f"skip {art.case_id or art_path.stem} r{replicate:02d} {stopped_reason}")
+                if write_dirs:
+                    _write_batch_index(
+                        write_dirs,
+                        items,
+                        repeats=repeats,
+                        max_batch_usd=max_batch_usd,
+                        stopped_reason=stopped_reason,
+                        echo=False,
+                    )
+                continue
+            agent_kw: dict = {}
+            if agent in {"edison", "kosmos", "edison-chat"}:
+                if max_usd is not None:
+                    agent_kw["usd_cap"] = max_usd
+                if max_wall_s is not None:
+                    agent_kw["timeout_s"] = max_wall_s
+                if stop_if_usage_unposted:
+                    agent_kw["cancel_while_usage_unposted"] = True
+                if agent in {"kosmos", "edison-chat"}:
+                    if cancel_when_child:
+                        agent_kw["cancel_when_child_appears"] = True
+                    if max_children is not None:
+                        agent_kw["max_children"] = max_children
+                    if span_addendum:
+                        agent_kw["span_addendum"] = True
+                    agent_kw["attachment_bases"] = [art_path.resolve().parent, Path.cwd()]
+                    if complete_log_dir is not None:
+                        agent_kw["complete_log_dir"] = complete_log_dir
+            a = resolve_agent(agent, allow_paid=allow_paid_api, **agent_kw)
+            if mutation:
+                a = resolve_mutation(mutation).apply(a)
+            if variant:
+                if variant_file is None:
+                    raise typer.BadParameter("--variant needs --variant-file")
+                a = apply_variant(
+                    a, load_variant_set(variant_file, require_logged=False).by_id()[variant]
+                )
+            res = run_artifact(
+                art,
+                a,
+                budget=budget_from_caps(max_usd=max_usd, max_wall_s=max_wall_s),
+                complete_log_root=(
+                    None
+                    if complete_log_dir is not None or catalog_dir is None
+                    else catalog_dir / "harvests"
+                ),
+                run_id=run_id,
+                log_fields={"replicate": f"r{replicate:02d}"},
+            )
+            last = res
+            log_dest = getattr(a, "complete_log_dir", None)
+            file_score = None
+            file_passed = None
+            extra = art.extra if isinstance(art.extra, dict) else {}
+            handoff_name = extra.get("handoff_file") or "dto_splice_handoff.json"
+            freeze_names = extra.get("freeze_files") or [handoff_name]
+            if log_dest is not None:
+                from kestrel.execution.splice_freeze import prepare_log_for_promote
+
+                prepare_log_for_promote(
+                    Path(log_dest),
+                    names=[str(n) for n in freeze_names],
+                    source_name=str(handoff_name),
+                )
+            scored = score_files(art, res, path_bases=(art_path.resolve().parent, Path.cwd()))
+            if scored.value is not None:
+                file_score = float(scored.value)
+                file_passed = bool(scored.evidence.get("passed")) if scored.evidence else None
+            stem = art.case_id or art_path.stem
+            name = f"{stem}_r{replicate:02d}.json"
+            if (
+                agent in {"kosmos", "edison-chat"}
+                and log_dest is not None
+                and getattr(a, "last_session_id", None)
+                and (Path(log_dest) / "manifest.json").is_file()
+            ):
+                from kestrel.integrations.kosmos_archive import publish_run
+
+                log_dest = publish_run(
+                    Path(RUNS_DIR),
+                    Path(log_dest),
+                    mode="live",
+                    result=res,
+                    batch_result=(catalog_dir.resolve() / name)
+                    .relative_to(Path(RUNS_DIR).resolve()).as_posix()
+                    if catalog_dir is not None
+                    else None,
+                    move=catalog_dir is not None
+                    and Path(log_dest).resolve().is_relative_to(catalog_dir.resolve() / "harvests"),
+                )
+            result_path = None
+            if write_dirs:
+                payload = res.model_dump_json(indent=2)
+                for dest in write_dirs:
+                    dest.mkdir(parents=True, exist_ok=True)
+                    (dest / name).write_text(payload, encoding="utf-8")
+                result_path = (catalog_dir or out_dir) / name
+            items.append(
+                item_from_result(
+                    res,
+                    artifact=str(art_path),
+                    case_id=art.case_id,
+                    replicate=replicate,
+                    complete_log=str(log_dest) if log_dest is not None else None,
+                    result_path=str(result_path) if result_path is not None else None,
+                    file_json_score=file_score,
+                    file_json_passed=file_passed,
+                )
+            )
+            if log_dest is not None:
+                typer.echo(f"complete_log={log_dest}")
+            for row in res.results:
+                typer.echo(f"  {row.task_id}  {row.status:24s} score={row.score}")
+            typer.echo(
+                f"agent={res.agent_name} mean_score={res.mean_score()} "
+                f"file_json_score={file_score} replicate={replicate}"
+            )
+            why = batch_stop_reason(
+                items[-1],
+                spent=spent,
+                max_batch_usd=max_batch_usd,
+                stop_on_incomplete=stop_on_incomplete,
+            )
+            if items[-1].cost_amount is not None:
+                spent += items[-1].cost_amount
+            if why:
+                stopped_reason = why
+                typer.echo(f"batch_stop={why} spent_usd={spent}")
+            if write_dirs:
+                _write_batch_index(
+                    write_dirs,
+                    items,
+                    repeats=repeats,
+                    max_batch_usd=max_batch_usd,
+                    stopped_reason=stopped_reason,
+                    echo=False,
+                )
+
+    if last is None:
         raise typer.Exit(1)
-    gate_ok, why = review_gate(art)
-    if not gate_ok:
-        typer.echo(f"Refusing to run: {why}. See `kestrel review show {artifact}`.", err=True)
-        raise typer.Exit(1)
-    agent_kw: dict = {}
-    if agent in {"edison", "kosmos", "edison-chat"}:
-        if max_usd is not None:
-            agent_kw["usd_cap"] = max_usd
-        if max_wall_s is not None:
-            agent_kw["timeout_s"] = max_wall_s
-        if stop_if_usage_unposted:
-            agent_kw["cancel_while_usage_unposted"] = True
-    a = resolve_agent(agent, allow_paid=allow_paid_api, **agent_kw)
-    if mutation:
-        a = resolve_mutation(mutation).apply(a)
-    if variant:
-        if variant_file is None:
-            raise typer.BadParameter("--variant needs --variant-file")
-        a = apply_variant(a, load_variant_set(variant_file, require_logged=False).by_id()[variant])
-    res = run_artifact(
-        art,
-        a,
-        budget=budget_from_caps(max_usd=max_usd, max_wall_s=max_wall_s),
-    )
-    for r in res.results:
-        typer.echo(f"  {r.task_id}  {r.status:24s} score={r.score}")
-    typer.echo(f"agent={res.agent_name} mean_score={res.mean_score()}")
-    if out:
-        out.write_text(res.model_dump_json(indent=2))
+    if out and not batch_mode:
+        out.write_text(last.model_dump_json(indent=2), encoding="utf-8")
+    if write_dirs:
+        _write_batch_index(
+            write_dirs,
+            items,
+            repeats=repeats,
+            max_batch_usd=max_batch_usd,
+            stopped_reason=stopped_reason,
+            echo=True,
+        )
 
 
 @app.command("schema")
@@ -633,7 +1049,8 @@ def schema(
         str,
         typer.Argument(
             help="artifact | request | run | agent-runs-manifest | variant-set | profile | "
-            "prereg | recipe | agent-spec | chat-events | api-events | usage"
+            "prereg | recipe | agent-spec | chat-events | api-events | usage | child-span | "
+            "handoff | stage-graph | non-inferiority | batch"
         ),
     ] = "artifact",
 ) -> None:
@@ -657,6 +1074,26 @@ def schema(
         from kestrel.models.usage import UsageSnapshot
 
         models["usage"] = UsageSnapshot
+    if kind == "child-span":
+        from kestrel.models.child_span import ChildSpan
+
+        models["child-span"] = ChildSpan
+    if kind == "handoff":
+        from kestrel.models.handoff import HandoffManifest
+
+        models["handoff"] = HandoffManifest
+    if kind == "stage-graph":
+        from kestrel.models.handoff import StageGraph
+
+        models["stage-graph"] = StageGraph
+    if kind == "non-inferiority":
+        from kestrel.stages.non_inferiority import NonInferiorityDecision
+
+        models["non-inferiority"] = NonInferiorityDecision
+    if kind == "batch":
+        from kestrel.models.batch import BatchRun
+
+        models["batch"] = BatchRun
     if kind in ("agent-spec", "chat-events", "api-events"):
         from kestrel.api.protocol import ApiEventsSchema, ChatProtocolSchema
         from kestrel.models import AgentSpec
@@ -1099,6 +1536,191 @@ def review_approve(
     _review_decide(artifact, by, note, approve=True)
 
 
+@stages_app.command("freeze")
+def stages_freeze(
+    log_dir: Annotated[Path, typer.Option(help="Complete-log directory containing handoff.json.")],
+    graph: Annotated[Path, typer.Option(help="kestrel.stage_graph/v1 YAML.")],
+    stage: Annotated[str, typer.Option(help="stage_id to freeze.")],
+    freeze_dir: Annotated[
+        Path | None,
+        typer.Option(help="Gitignored freeze root (default: graph freeze_dir)."),
+    ] = None,
+) -> None:
+    """Verify produced files and copy them into a gitignored freeze directory."""
+    from kestrel.models.handoff import load_stage_graph
+    from kestrel.stages.promote import freeze_stage
+
+    g = load_stage_graph(graph)
+    dest = freeze_dir if freeze_dir is not None else Path(g.freeze_dir)
+    man = freeze_stage(log_dir, g, stage, dest)
+    typer.echo(f"froze {stage} -> {dest / stage} ({len(man.outputs)} files)")
+    for item in man.outputs:
+        typer.echo(f"  {item.name}  {item.sha256}")
+
+
+@stages_app.command("promote")
+def stages_promote(
+    log_dir: Annotated[Path, typer.Option(help="Complete-log directory containing handoff.json.")],
+    graph: Annotated[Path, typer.Option(help="kestrel.stage_graph/v1 YAML.")],
+    stage: Annotated[str, typer.Option(help="Completed stage_id whose outputs are frozen.")],
+    artifact: Annotated[
+        Path, typer.Option(help="Next stage EvaluationArtifact JSON to rewrite attachments on.")
+    ],
+    out: Annotated[Path, typer.Option(help="Write the promoted artifact JSON here.")],
+    freeze_dir: Annotated[
+        Path | None,
+        typer.Option(help="Gitignored freeze root (default: graph freeze_dir)."),
+    ] = None,
+) -> None:
+    """Freeze outputs and set the next artifact's context.attachments to {path, name}."""
+    from kestrel.models import EvaluationArtifact
+    from kestrel.models.handoff import load_stage_graph
+    from kestrel.stages.promote import promote_stage, write_artifact_json
+
+    g = load_stage_graph(graph)
+    dest = freeze_dir if freeze_dir is not None else Path(g.freeze_dir)
+    nxt = EvaluationArtifact.model_validate_json(artifact.read_text(encoding="utf-8"))
+    man, promoted = promote_stage(log_dir, g, stage, dest, nxt)
+    if promoted is None:
+        raise typer.BadParameter(f"stage {stage!r} has no successor")
+    write_artifact_json(promoted, out)
+    typer.echo(f"promoted {stage} -> {out} ({len(man.outputs)} attachments)")
+
+
+@stages_app.command("decide")
+def stages_decide(
+    reference: Annotated[Path, typer.Option(help="Reference AgentRunResult JSON.")],
+    candidate: Annotated[Path, typer.Option(help="Candidate AgentRunResult JSON.")],
+    epsilon: Annotated[
+        float,
+        typer.Option(
+            help="Quality margin (candidate >= reference - epsilon). Required; no silent 0."
+        ),
+    ],
+    resource: Annotated[
+        list[str] | None,
+        typer.Option(help="Resource field to require strictly lower (repeatable)."),
+    ] = None,
+    out: Annotated[Path | None, typer.Option(help="Write NonInferiorityDecision JSON.")] = None,
+) -> None:
+    """Non-inferiority vs a working reference: quality within ε and strictly less resource."""
+    from kestrel.models.results import AgentRunResult
+    from kestrel.stages.non_inferiority import decide_non_inferiority
+
+    ref = AgentRunResult.model_validate_json(reference.read_text(encoding="utf-8"))
+    cand = AgentRunResult.model_validate_json(candidate.read_text(encoding="utf-8"))
+    fields = resource or None
+    decision = decide_non_inferiority(ref, cand, epsilon=epsilon, resource=fields)
+    typer.echo(decision.outcome.value)
+    typer.echo(decision.notes)
+    if out:
+        out.write_text(decision.model_dump_json(indent=2) + "\n")
+
+
+@kosmos_app.command("migrate")
+def kosmos_migrate(
+    legacy_root: Annotated[Path, typer.Option("--legacy-root")] = Path("data/kosmos_logs"),
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Move the listed capture directories.")
+    ] = False,
+) -> None:
+    """Inventory legacy Kosmos captures; only move them with --apply."""
+    from kestrel.integrations.kosmos_archive import migrate_legacy
+
+    rows = migrate_legacy(Path(RUNS_DIR), legacy_root, apply=apply)
+    for row in rows:
+        typer.echo(json.dumps(row))
+    if any("error" in row for row in rows):
+        raise typer.Exit(1)
+
+
+@kosmos_app.command("monitor")
+def kosmos_monitor(
+    session_id: Annotated[
+        str | None, typer.Option("--session-id", help="Existing Aries session id.")
+    ] = None,
+    project_id: Annotated[
+        str | None, typer.Option("--project-id", help="This Kosmos project id.")
+    ] = None,
+    complete_log_dir: Annotated[
+        Path | None, typer.Option("--complete-log-dir", help="Harvest and state destination.")
+    ] = None,
+    max_usd: Annotated[
+        float | None,
+        typer.Option(
+            "--max-usd",
+            help="Posted session+project USD cap (lower bound, not a hard ceiling).",
+        ),
+    ] = None,
+    max_wall_s: Annotated[
+        float | None,
+        typer.Option("--max-wall-s", help="Monitor wall-clock seconds; timeout is incomplete."),
+    ] = None,
+    persona_id: Annotated[
+        str | None, typer.Option("--persona-id", help="Persona id when known.")
+    ] = None,
+    state: Annotated[
+        Path | None, typer.Option("--state", help="Exact monitor.json path printed at launch.")
+    ] = None,
+    allow_paid_api: Annotated[
+        bool, typer.Option("--allow-paid-api", help="Permit live Edison GETs and stop POSTs.")
+    ] = False,
+    poll_interval_s: Annotated[
+        float, typer.Option("--poll-interval-s", help="Seconds between polls.")
+    ] = 5.0,
+) -> None:
+    """Reattach to a Kosmos run after the original Kestrel process exits.
+
+    Use --state or explicit session/project IDs and caps.
+    Posted USD is a lower bound. Kestrel cannot guarantee a hard USD ceiling without
+    incremental provider usage or provider-enforced request budgets.
+    """
+    from kestrel.integrations.kosmos_archive import new_run_dir, publish_run
+    from kestrel.integrations.kosmos_monitor import (
+        KosmosMonitor,
+        read_monitor_state,
+        require_monitor_caps,
+    )
+
+    if not allow_paid_api:
+        raise typer.BadParameter("Kosmos monitor needs --allow-paid-api for live access")
+    try:
+        if state is not None:
+            if any(v is not None for v in (session_id, project_id, persona_id, complete_log_dir)):
+                raise ValueError("Use --state or explicit IDs and destination, not both")
+            state = state.resolve()
+            saved = read_monitor_state(state)
+            session_id, project_id = saved["session_id"], saved["project_id"]
+            persona_id = saved.get("persona_id")
+            complete_log_dir = Path(saved.get("complete_log_dir") or state.parent)
+            max_usd = saved.get("max_usd") if max_usd is None else max_usd
+            max_wall_s = saved.get("max_wall_s") if max_wall_s is None else max_wall_s
+        if not session_id or not project_id:
+            raise ValueError("Provide --state or --session-id and --project-id")
+        require_monitor_caps(max_usd, max_wall_s)
+        if complete_log_dir is None:
+            complete_log_dir = new_run_dir(
+                Path(RUNS_DIR), session_id=session_id, project_id=project_id, persona_id=persona_id
+            ) / "provider"
+        monitor = KosmosMonitor.from_env(
+            session_id=session_id,
+            project_id=project_id,
+            persona_id=persona_id,
+            dest=complete_log_dir,
+            max_usd=max_usd,
+            max_wall_s=max_wall_s,
+            state_path=state,
+            poll_interval_s=poll_interval_s,
+        )
+        result = monitor.run()
+        if (complete_log_dir / "manifest.json").is_file():
+            published = publish_run(Path(RUNS_DIR), complete_log_dir, mode="posthoc")
+            typer.echo(f"run={published.parent}", err=True)
+    except (ValueError, TypeError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    typer.echo(json.dumps(result, indent=2, default=str))
+
+
 @review_app.command("reject")
 def review_reject(
     artifact: Annotated[Path, typer.Argument(help="Recipe-built artifact JSON.")],
@@ -1107,6 +1729,182 @@ def review_reject(
 ) -> None:
     """Reject the artifact (recorded as a ManualIntervention)."""
     _review_decide(artifact, by, note, approve=False)
+
+
+# ============================================================== pipeline packages
+
+
+def _pipeline_fail(exc: Exception) -> None:
+    typer.echo(f"error: {exc}", err=True)
+    raise typer.Exit(1)
+
+
+def _pairs(values: list[str], what: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw in values:
+        key, sep, val = raw.partition("=")
+        if not sep or not key or key in out:
+            raise typer.BadParameter(f"{what} must be unique KEY=VALUE pairs: {raw!r}")
+        out[key] = val
+    return out
+
+
+def _write_new(path: Path, text: str, *, forbidden: list[Path]) -> None:
+    from kestrel.pipelines.package import check_destination
+
+    real = check_destination(path, forbidden=forbidden)
+    with real.open("x", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+@pipeline_app.command("inspect")
+def pipeline_inspect(
+    source: Annotated[Path, typer.Argument(help="Local project directory (read only).")],
+    out: Annotated[
+        Path | None,
+        typer.Option(help="Write the proposed mapping to this new file (outside the source)."),
+    ] = None,
+) -> None:
+    """Propose an import mapping without executing or modifying the source."""
+    from kestrel.pipelines import PipelineError, inspect_source
+    from kestrel.pipelines.package import dump_yaml
+
+    try:
+        proposal = inspect_source(source)
+        text = dump_yaml(proposal.mapping)
+        if out:
+            _write_new(out, text, forbidden=[source])
+        else:
+            typer.echo(text)
+    except PipelineError as exc:
+        _pipeline_fail(exc)
+    for line in proposal.findings:
+        typer.echo(f"finding: {line}", err=True)
+
+
+@pipeline_app.command("import")
+def pipeline_import(
+    source: Annotated[Path, typer.Argument(help="Local project directory (read only).")],
+    mapping: Annotated[Path, typer.Option(help="Reviewed mapping YAML (see `inspect`).")],
+    root: Annotated[
+        Path, typer.Option(help="Pipeline output root. Must be outside the source.")
+    ] = Path(".kestrel/pipelines"),
+) -> None:
+    """Copy the mapped files into a new owned package under the output root."""
+    from kestrel.pipelines import PipelineError, PipelineManifest, import_pipeline
+    from kestrel.pipelines.package import load_yaml_model
+
+    try:
+        report = import_pipeline(source, load_yaml_model(mapping, PipelineManifest), root)
+    except PipelineError as exc:
+        _pipeline_fail(exc)
+    typer.echo(report.model_dump_json(indent=2))
+
+
+@pipeline_app.command("new")
+def pipeline_new(
+    pipeline_id: Annotated[str, typer.Argument(help="Lowercase id with hyphens.")],
+    title: Annotated[str, typer.Option(help="Human-readable title.")],
+    description: Annotated[str, typer.Option(help="What the pipeline does and when to use it.")],
+    stage: Annotated[
+        list[str] | None, typer.Option("--stage", help="Stage id, in order. Repeatable.")
+    ] = None,
+    harness: Annotated[
+        str | None, typer.Option(help="Harness the instructions are written for.")
+    ] = None,
+    root: Annotated[Path, typer.Option(help="Pipeline output root.")] = Path(
+        ".kestrel/pipelines"
+    ),
+) -> None:
+    """Create a new package with one placeholder instruction file per stage."""
+    from kestrel.pipelines import PipelineError, new_pipeline
+
+    try:
+        path = new_pipeline(
+            root,
+            pipeline_id,
+            title=title,
+            description=description,
+            stages=list(stage or []),
+            harness=harness,
+        )
+    except PipelineError as exc:
+        _pipeline_fail(exc)
+    typer.echo(f"Created {path}")
+
+
+@pipeline_app.command("validate")
+def pipeline_validate(
+    package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+) -> None:
+    """Check files, links, and pinned checksums. Exit 1 on any error."""
+    from kestrel.pipelines import validate_package
+
+    report = validate_package(package)
+    typer.echo(report.model_dump_json(indent=2))
+    if not report.ok:
+        raise typer.Exit(1)
+
+
+@pipeline_app.command("pin")
+def pipeline_pin(
+    package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+) -> None:
+    """Re-pin checksums after an edit, record the changes, and regenerate README/SKILL."""
+    from kestrel.pipelines import PipelineError, pin_package
+
+    try:
+        changes = pin_package(package)
+    except PipelineError as exc:
+        _pipeline_fail(exc)
+    typer.echo(json.dumps([c.model_dump() for c in changes], indent=2))
+
+
+@pipeline_app.command("export")
+def pipeline_export(
+    package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+    dest: Annotated[Path, typer.Argument(help="New destination directory (must not exist).")],
+) -> None:
+    """Copy a valid package to a new directory, then validate the copy."""
+    from kestrel.pipelines import PipelineError, export_package
+
+    try:
+        path = export_package(package, dest)
+    except PipelineError as exc:
+        _pipeline_fail(exc)
+    typer.echo(f"Exported {path}")
+
+
+@pipeline_app.command("stage-task")
+def pipeline_stage_task(
+    package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+    stage_id: Annotated[str, typer.Argument(help="Stage to compile.")],
+    param: Annotated[
+        list[str] | None, typer.Option("--param", help="NAME=VALUE. Repeatable.")
+    ] = None,
+    handoff: Annotated[
+        list[str] | None,
+        typer.Option("--handoff", help="STAGE_ID=DIR with handoff.json. Repeatable."),
+    ] = None,
+    out: Annotated[Path | None, typer.Option(help="Write JSON to this new file.")] = None,
+) -> None:
+    """Print the fresh-context task (prompt, attachments, checksums). No network call."""
+    from kestrel.pipelines import PipelineError, build_stage_task
+
+    try:
+        st = build_stage_task(
+            package,
+            stage_id,
+            params=_pairs(list(param or []), "--param"),
+            handoffs={k: Path(v) for k, v in _pairs(list(handoff or []), "--handoff").items()},
+        )
+        text = st.model_dump_json(indent=2)
+        if out:
+            _write_new(out, text + "\n", forbidden=[package])
+        else:
+            typer.echo(text)
+    except (PipelineError, ValueError, OSError) as exc:
+        _pipeline_fail(exc)
 
 
 if __name__ == "__main__":  # pragma: no cover

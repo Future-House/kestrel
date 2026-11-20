@@ -249,7 +249,7 @@ def run_bench(
     designers: list[str] | None = None,
     split: str = "all",
     case_ids: list[str] | None = None,
-    runs_dir: str | Path = ".kestrel/runs",
+    runs_dir: str | Path = "runs",
     run_id: str | None = None,
     seed: int = 0,
     imports_dir: str | Path | None = None,
@@ -320,6 +320,8 @@ def run_bench(
     created = dt.datetime.now(dt.UTC)
     run_id = run_id or f"{created:%Y%m%dT%H%M%SZ}-{stable_hash(config, fingerprint, length=8)}"
     run_dir = Path(runs_dir) / run_id
+    if (run_dir / "run.json").exists():
+        raise FileExistsError(f"run {run_id!r} already exists; choose a new run ID")
     run_dir.mkdir(parents=True, exist_ok=True)
     # Snapshot inputs before anything runs, so the copies are what was loaded and checked.
     inputs = snapshot_inputs(
@@ -475,7 +477,7 @@ def run_bench(
     return run_dir
 
 
-def resolve_run_dir(run: str, runs_dir: str | Path = ".kestrel/runs") -> Path:
+def resolve_run_dir(run: str, runs_dir: str | Path = "runs") -> Path:
     p = Path(run)
     if (p / "run.json").exists():
         return p

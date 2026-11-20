@@ -1,4 +1,4 @@
-"""``python -m kestrel.api --runs-dir .kestrel/runs`` : serve the read-only local API (and UI).
+"""``python -m kestrel.api --runs-dir runs`` : serve the read-only local API (and UI).
 
 Binds to loopback only; non-loopback hosts are refused (there is no override).
 """
@@ -18,7 +18,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="python -m kestrel.api", description="Kestrel local read-only API and UI."
     )
-    p.add_argument("--runs-dir", type=Path, default=Path(".kestrel/runs"))
+    p.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    p.add_argument(
+        "--kosmos-logs-dir", type=Path, help="Local Kosmos harvests and indexed batch results."
+    )
     p.add_argument("--host", default="127.0.0.1", help="Loopback only: 127.0.0.1, ::1, localhost.")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument(
@@ -34,15 +37,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Allowed CORS origin (loopback URLs only; repeatable). Default: Vite dev server.",
     )
     p.add_argument(
-        "--workspace",
-        type=Path,
-        default=None,
-        help="Serve a workspace (kestrel workspace init). Refused inside a Kestrel git checkout.",
+        "--workspace", type=Path, default=None, help="Serve a workspace (kestrel workspace init)."
     )
     p.add_argument(
         "--allow-writes",
         action="store_true",
-        help="Enable panel writes (needs --workspace). Default: read-only.",
+        help="Enable writes (needs --workspace or --chat). Default: read-only.",
     )
     p.add_argument(
         "--chat",
@@ -62,22 +62,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--chat-replay-delay-ms", type=int, default=0, help="Delay between replayed events."
     )
     args = p.parse_args(argv)
-    if args.workspace is not None:
-        from kestrel.api.workspace import WorkspaceError, refuse_inside_checkout
-
-        try:
-            refuse_inside_checkout(args.workspace)
-        except WorkspaceError as exc:
-            p.error(str(exc))
-    if args.allow_writes and args.workspace is None:
-        p.error("--allow-writes needs --workspace")
-    if args.chat and args.workspace is None:
-        p.error("--chat needs --workspace")
+    if args.allow_writes and args.workspace is None and args.chat is None:
+        p.error("--allow-writes needs --workspace or --chat")
     if args.chat in ("ldp", "pi") and not args.allow_chat:
         p.error(
-            f"--chat {args.chat} is live and spends model tokens: add --allow-chat (the UI will "
-            "still ask you to confirm the budget per session). Use --chat replay for the "
-            "offline demo."
+            f"--chat {args.chat} is live and spends model tokens: add --allow-chat. "
+            "Use --chat replay for offline testing."
         )
     if args.allow_chat and args.chat not in ("ldp", "pi"):
         p.error("--allow-chat only applies to --chat ldp or --chat pi")
@@ -106,6 +96,7 @@ def build_config(args: argparse.Namespace):  # -> uvicorn.Config (lazy import)
 
     settings = Settings(
         runs_dir=args.runs_dir,
+        kosmos_logs_dir=args.kosmos_logs_dir,
         ui_dir=args.ui_dir,
         dev_origins=tuple(args.dev_origin or DEFAULT_DEV_ORIGINS),
         workspace=args.workspace,
@@ -123,6 +114,7 @@ def build_config(args: argparse.Namespace):  # -> uvicorn.Config (lazy import)
         log_level="info",
         server_header=False,
         proxy_headers=False,
+        timeout_graceful_shutdown=5,
     )
 
 
@@ -154,7 +146,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Run `kestrel config set actor expert:<handle>` and restart.",
             file=sys.stderr,
         )
-    uvicorn.Server(config).run()
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            # Uvicorn waits for connections before running FastAPI lifespan cleanup.
+            config.app.state.shutdown_event.set()
+            await super().shutdown(sockets=sockets)
+
+    Server(config).run()
     return 0
 
 

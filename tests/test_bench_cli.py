@@ -62,7 +62,7 @@ def test_runs_are_reproducible(tmp_path):
     assert strip(art_a) == strip(art_b)
 
 
-def test_cli_workflow(tmp_path):
+def test_cli_workflow(tmp_path, monkeypatch):
     r = runner.invoke(
         app,
         [
@@ -95,6 +95,7 @@ def test_cli_workflow(tmp_path):
     assert r.exit_code == 0 and "design request dev-lit-evidence" in r.output
     r = runner.invoke(app, ["inspect", str(tmp_path / "cli")])
     assert r.exit_code == 0 and "run cli" in r.output
+    monkeypatch.chdir(tmp_path)
     r = runner.invoke(app, ["run-agent", "--artifact", str(art), "--mutation", "trust_citations"])
     assert r.exit_code == 0 and "toy-science-agent+trust_citations" in r.output
 

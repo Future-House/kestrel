@@ -15,6 +15,7 @@ from enum import StrEnum
 
 from pydantic import Field, JsonValue, field_validator
 
+from kestrel.models.child_span import SpanVocab
 from kestrel.models.common import StrictModel, stable_hash
 
 
@@ -61,6 +62,11 @@ class AgentSpec(StrictModel):
     io_contract: str = ""
     components: list[AgentComponent] = Field(default_factory=list)
     claimed_capabilities: list[str] = Field(default_factory=list)
+    span_vocab: SpanVocab | None = Field(
+        default=None,
+        description="Allowed child-span role strings for this AUT. Out-of-vocab roles "
+        "become role=unknown with the original in attrs. Not DTO pass names in Kestrel core.",
+    )
     adapter: AdapterHandle | None = None
 
     @field_validator("components")

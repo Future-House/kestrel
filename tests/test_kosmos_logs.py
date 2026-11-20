@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -10,9 +12,19 @@ from uuid import UUID
 import pytest
 
 from kestrel.execution.runner import run_artifact
-from kestrel.integrations.kosmos import KosmosAgentUnderTest, kosmos_test_artifact
-from kestrel.integrations.kosmos_logs import harvest_kosmos_session, usage_has_posted
-from kestrel.models import AgentRunStatus, GradeStatus
+from kestrel.integrations.kosmos import (
+    KOSMOS_CONTINUE_ADDENDUM,
+    KosmosAgentUnderTest,
+    app_channel_waiting,
+    kosmos_test_artifact,
+)
+from kestrel.integrations.kosmos_logs import (
+    assistant_turn_stopped,
+    harvest_kosmos_session,
+    unanswered_child_dispatch,
+    usage_has_posted,
+)
+from kestrel.models import AgentRunStatus, GradeStatus, UsageQuery
 from kestrel.models.usage import CostAmount, CostKind, UsageSnapshot, UsageSource
 from kestrel.mutations import resolve_agent
 from kestrel.usage.watch import BudgetThresholds, WatchStatus, evaluate_budget
@@ -113,7 +125,10 @@ class FakeKosmos:
         self.task_calls = []
         self.task_kwargs = []
         self.cancels = []
+        self.interrupts = []
         self.search_calls = []
+        self.uploads = []
+        self.last_storage_ids = None
         self._missing_child = missing_child
         self._extra_task = extra_task
         self._task_status = ["in progress", "success"]
@@ -132,7 +147,14 @@ class FakeKosmos:
     def send_chat_message(self, project_id, message, **kwargs):
         self.sends += 1
         assert kwargs.get("job_name")
+        self.last_message = message
+        self.last_session_kw = kwargs.get("session_id")
+        self.last_storage_ids = kwargs.get("data_storage_ids")
         return DumpNS(session_id=SESSION, status="dispatched")
+
+    def store_file_content(self, name, file_path, project_id=None):
+        self.uploads.append({"name": name, "path": str(file_path), "project_id": str(project_id)})
+        return DumpNS(data_storage=DumpNS(id=f"ds-{len(self.uploads)}"))
 
     def get_session(self, session_id):
         return [
@@ -220,9 +242,14 @@ class FakeKosmos:
         self.cancels.append(str(task_id))
         return True
 
+    def interrupt_chat_session(self, session_id=None):
+        self.interrupts.append(str(session_id))
+        return {"status": "interrupted", "session_id": str(session_id)}
+
 
 def _agent(fake, tmp_path: Path, **kw):
-    kw.setdefault("timeout_s", 30)
+    kw.setdefault("timeout_s", 3)
+    kw.setdefault("monotonic", count(step=0.1).__next__)
     kw.setdefault("poll_interval_s", 0)
     kw.setdefault("min_runtime_s", 0)
     kw.setdefault("min_stable_polls", 1)
@@ -273,12 +300,66 @@ def test_harvest_writes_files_and_records_404(tmp_path):
     assert "notebook_preview.py" in man["file_name_prefixes"]
     assert man["cost_usd"]["requested"] == 0.1
     assert man["cost_usd"]["subagent"] == 0.2
+    assert man["cost_usd"]["subagent_scope"] == "persona_tree_remainder_not_this_session"
+    assert man["cost_usd"]["session_and_this_project"] == pytest.approx(0.3)
+    assert man["cost_usd"]["this_project_children"] == pytest.approx(0.2)
     assert any(e["id"] == MISSING and e["status"] == 404 for e in man["errors"])
     assert any(e["id"] == SESSION and e["op"] == "get_task" for e in man["errors"])
     last_state = [kw for kw in fake.task_kwargs if kw.get("verbose") and not kw.get("history")]
     assert last_state
     raw = (dest / "conversation.json").read_text()
     assert "print(17*19)" in raw
+
+
+def test_harvest_follows_conversation_cursors_and_deduplicates(tmp_path):
+    def msg(mid, text):
+        return {"message_id": mid, "role": "assistant", "content": text}
+
+    def page(messages, cursor=None):
+        return {"session_id": SESSION, "messages": messages, "has_more": bool(cursor),
+                "continuation_cursor": cursor}
+
+    cursor1 = {"message_id": "overlap", "block_index": 2}
+    cursor2 = {"message_id": "older", "block_index": 0}
+    overlap = msg("overlap", "boundary")
+    block_a = {**msg("split", [{"text": "a"}]), "content_block_start": 0, "content_block_end": 1}
+    block_b = {**msg("split", [{"text": "b"}]), "content_block_start": 1, "content_block_end": 2}
+
+    class Paged(FakeKosmos):
+        def get_conversation(self, session_id, limit=50):
+            assert str(session_id) == SESSION
+            return page([block_b, overlap, msg(None, "new" )], cursor1)
+
+        def get_client(self):
+            return self
+
+        def get(self, path, *, params):
+            assert path == f"/v0.1/conversations/{SESSION}"
+            mid, index = params["continuation_message_id"], params["continuation_block_index"]
+            self.cursors.append((mid, index))
+            if (mid, index) == ("overlap", 2):
+                payload = page([msg("older", "older"), block_a, overlap], cursor2)
+            else:
+                assert (mid, index) == ("older", 0)
+                payload = page([msg(None, "oldest"), msg("older", "older")])
+            return DumpNS(raise_for_status=lambda: None, json=lambda: payload)
+
+    fake = Paged()
+    fake.cursors = []
+    for _ in range(2):
+        manifest = harvest_kosmos_session(fake, tmp_path, session_id=SESSION, project_id=PROJECT)
+        assert manifest["n_messages"] == 5
+        current = (tmp_path / "conversation.json").read_bytes()
+        if len(fake.cursors) == 2:
+            first = current
+        assert current == first
+    assert fake.cursors == [("overlap", 2), ("older", 0)] * 2
+    payload = json.loads(first)
+    assert payload["has_more"] is False
+    assert payload["continuation_cursor"] is None
+    assert [m["content"] for m in payload["messages"]] == [
+        "oldest", "older", [{"text": "a"}, {"text": "b"}], "boundary", "new",
+    ]
 
 
 def test_harvest_skips_foreign_project_usage_children(tmp_path):
@@ -370,15 +451,18 @@ def test_runner_calls_complete_log_and_does_not_sum_children(tmp_path):
     assert fake.sends == 1
     assert fake.personas == 1
     assert len(fake.projects) == 1
-    assert run.status in {AgentRunStatus.COMPLETE, AgentRunStatus.INCOMPLETE}
+    assert run.status == AgentRunStatus.INCOMPLETE
     log_dir = dest_root / "live1"
     assert (log_dir / "manifest.json").is_file()
     assert (log_dir / "conversation.json").is_file()
     assert run.usage is not None
     assert run.usage.tokens.input == 10
-    assert run.usage.child_tokens.input == 4
-    assert run.usage.cost.amount == 0.1
-    assert run.usage.child_cost.amount == 0.2
+    assert run.usage.child_tokens.input is None
+    assert run.usage.cost.amount == pytest.approx(0.3)
+    assert run.usage.cost.attribution_scope == "session_and_this_project"
+    assert run.usage.child_cost.amount == pytest.approx(0.2)
+    assert run.usage.child_cost.attribution_scope == "this_project_children"
+    assert run.usage.extra.get("persona_tree_remainder_usd") == pytest.approx(0.2)
     from kestrel.usage import combine_parent_and_child
 
     assert combine_parent_and_child(run.usage) is None
@@ -393,7 +477,7 @@ def test_runner_calls_complete_log_and_does_not_sum_children(tmp_path):
     assert "agent_state" not in (resp.trace or {})
     assert fake.usage_calls[0][0] == SESSION
     UUID(fake.usage_calls[0][0])
-    assert fake.cancels == []
+    assert fake.interrupts == [SESSION]
 
 
 def test_echo_complete_log_hook(tmp_path):
@@ -418,6 +502,159 @@ def test_echo_complete_log_hook(tmp_path):
     )
     run_artifact(art, LoggingEcho(), complete_log_root=tmp_path, run_id="x")
     assert (tmp_path / "x" / "touched").read_text() == "1"
+
+
+def test_reuses_persona_by_name(tmp_path):
+    class Listed(FakeKosmos):
+        def list_personas(self):
+            return [{"id": "persona-1", "name": "kestrel-kosmos-watchdog", "enabled": True}]
+
+    fake = Listed()
+    agent = _agent(fake, tmp_path)
+    run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="p")
+    assert fake.personas == 0
+    assert fake.projects == ["kestrel-kosmos-watchdog-project"]
+
+
+def test_app_channel_wait_sends_one_continue(tmp_path):
+    class Gate(FakeKosmos):
+        def get_job_event_usage(self, execution_id, execution_type):
+            self.usage_calls.append((str(execution_id), str(execution_type)))
+            return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            conv = _conv()
+            if self.sends >= 2:
+                conv.messages.append(
+                    {"role": "assistant", "content": "working", "tool_calls": None}
+                )
+                return conv
+            conv.messages = [
+                {"role": "user", "content": "run splice", "tool_calls": None},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "name": "send_message",
+                            "arguments": {
+                                "channel": "app",
+                                "wait": True,
+                                "display_text": "Approve this plan and I will proceed.",
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "name": "send_message",
+                    "content": "Message sent.",
+                    "tool_calls": None,
+                },
+            ]
+            return conv
+
+        def get_task(self, task_id=None, **kwargs):
+            raise Http404()
+
+    fake = Gate()
+    agent = _agent(fake, tmp_path, timeout_s=1.0, min_runtime_s=0)
+    gated = fake.get_conversation(SESSION)
+    assert app_channel_waiting(gated) is True
+    run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="gate")
+    assert fake.sends == 2
+    assert fake.last_message == KOSMOS_CONTINUE_ADDENDUM
+    assert str(fake.last_session_kw) == SESSION
+    assert run.status == AgentRunStatus.INCOMPLETE
+    assert fake.cancels == []
+
+
+def test_stable_assistant_text_without_children_is_incomplete(tmp_path):
+    class AnsweredNoChild(FakeKosmos):
+        def get_job_event_usage(self, execution_id, execution_type):
+            self.usage_calls.append((str(execution_id), str(execution_type)))
+            return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            conv = _conv()
+            conv.messages = [
+                {"role": "user", "content": "run splice", "tool_calls": None},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"name": "send_message", "arguments": {"text": "check"}}],
+                },
+                {"role": "tool", "name": "send_message", "content": "ok", "tool_calls": None},
+                {
+                    "role": "assistant",
+                    "content": "handoff incomplete",
+                    "tool_calls": None,
+                },
+            ]
+            return conv
+
+        def get_task(self, task_id=None, **kwargs):
+            raise Http404()
+
+        def get_tasks(self, **kwargs):
+            return []
+
+        def interrupt_chat_session(self, session_id=None):
+            self.interrupts.append(str(session_id))
+            return {"status": "no_session"}
+
+    fake = AnsweredNoChild()
+    agent = _agent(fake, tmp_path, timeout_s=1.0, min_runtime_s=0)
+    run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="idle")
+    assert fake.sends == 1
+    assert fake.cancels == []
+    assert run.status == AgentRunStatus.INCOMPLETE
+    assert fake.interrupts == [SESSION]
+    state = json.loads((tmp_path / "idle" / "monitor.json").read_text())
+    assert state["stop_requested"] is True
+    assert state["stop_confirmed"] is False
+    assert state["kosmos_complete"] is False
+    assert state["session_turn_observation"] == "no_active_turn_at_interrupt"
+    assert state["cancel_attempts"][0]["status_after"] == "no_session"
+    manifest = json.loads((tmp_path / "idle" / "manifest.json").read_text())
+    assert manifest["cancel"]["observed_stop"] is False
+    assert (tmp_path / "idle" / "sandbox_claim.json").is_file()
+    assert unanswered_child_dispatch(fake.get_conversation(SESSION)) is False
+    assert assistant_turn_stopped(fake.get_conversation(SESSION)) is True
+
+
+def test_send_message_tool_result_is_not_idle_without_children(tmp_path):
+    class ToolResultNoChild(FakeKosmos):
+        def get_job_event_usage(self, execution_id, execution_type):
+            self.usage_calls.append((str(execution_id), str(execution_type)))
+            return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            conv = _conv()
+            conv.messages = [
+                {"role": "user", "content": "run splice", "tool_calls": None},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"name": "send_message", "arguments": {"text": "check"}}],
+                },
+                {"role": "tool", "name": "send_message", "content": "ok", "tool_calls": None},
+            ]
+            return conv
+
+        def get_task(self, task_id=None, **kwargs):
+            raise Http404()
+
+    fake = ToolResultNoChild()
+    clock = iter([0.0, 0.0, 2.0])
+    agent = _agent(
+        fake, tmp_path, timeout_s=1.0, min_runtime_s=0, monotonic=lambda: next(clock, 2.0)
+    )
+    run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="mid")
+    assert fake.sends == 1
+    assert run.status == AgentRunStatus.INCOMPLETE
+    assert unanswered_child_dispatch(fake.get_conversation(SESSION)) is False
+    assert assistant_turn_stopped(fake.get_conversation(SESSION)) is False
 
 
 def test_send_message_without_children_does_not_idle_before_timeout(tmp_path):
@@ -483,11 +720,73 @@ def test_resolve_agent_kosmos_needs_paid_or_client():
     assert agent.max_concurrency == 1
 
 
+def test_watchdog_sigterm_cancels_children(tmp_path):
+    import signal
+
+    class InFlight(FakeKosmos):
+        def get_tasks(self, **kwargs):
+            return [{"id": CHILD, "status": "in progress"}]
+
+    fake = InFlight()
+    agent = _agent(fake, tmp_path, min_runtime_s=0)
+    agent.last_session_id = SESSION
+    agent.project_id = PROJECT
+    agent.usage_query = UsageQuery(
+        execution_id=SESSION, execution_type="session", provider="edison"
+    )
+    with pytest.raises(KeyboardInterrupt):
+        agent._on_watchdog_signal(signal.SIGTERM, None)
+    assert fake.interrupts == [SESSION]
+    assert CHILD in fake.cancels
+    assert SESSION not in fake.cancels
+
+
+def test_chat_interrupt_404_still_cancels_children(tmp_path):
+    class Interrupt404(FakeKosmos):
+        def interrupt_chat_session(self, session_id=None):
+            self.interrupts.append(str(session_id))
+            raise Http404()
+
+    fake = Interrupt404()
+    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="int404")
+    assert fake.interrupts == [SESSION]
+    assert CHILD in fake.cancels
+    payload = json.loads((tmp_path / "int404" / "manifest.json").read_text())
+    assert payload["cancel"]["attempts"][0]["op"] == "chat_interrupt"
+    assert payload["cancel"]["attempts"][0]["status"] == 404
+    assert payload["stop_confirmed"] is False
+
+
+def test_chat_interrupt_uses_http_client_post(tmp_path):
+    class HttpClient:
+        def __init__(self):
+            self.urls = []
+
+        def post(self, url):
+            self.urls.append(url)
+            return DumpNS(status_code=200, json=lambda: {"status": "interrupted"})
+
+    class NoSdkInterrupt(FakeKosmos):
+        interrupt_chat_session = None
+
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.client = HttpClient()
+
+    fake = NoSdkInterrupt()
+    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="inthttp")
+    assert fake.client.urls == [f"/v0.1/chat/{SESSION}/interrupt"]
+    assert CHILD in fake.cancels
+
+
 def test_cancel_on_cap_once_then_harvest(tmp_path):
     fake = FakeKosmos()
     agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
     run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="cap")
     assert fake.sends == 1
+    assert fake.interrupts == [SESSION]
     assert CHILD in fake.cancels
     assert SESSION not in fake.cancels
     assert fake.cancels[0] == CHILD
@@ -495,11 +794,14 @@ def test_cancel_on_cap_once_then_harvest(tmp_path):
     assert run.results[0].response.metadata.get("usd_cap_reached") is True
     man = tmp_path / "cap" / "manifest.json"
     assert man.is_file()
-    import json
-
     payload = json.loads(man.read_text())
-    assert payload["cancel"]["n_attempts"] >= 1
-    assert payload["cancel"]["attempts"][0]["id"] == CHILD
+    assert payload["cancel"]["n_attempts"] >= 2
+    assert payload["cancel"]["attempts"][0]["op"] == "chat_interrupt"
+    assert payload["cancel"]["attempts"][0]["id"] == SESSION
+    child_cancels = [
+        a for a in payload["cancel"]["attempts"] if a.get("id") == CHILD
+    ]
+    assert child_cancels and child_cancels[0].get("op") == "cancel_task"
 
 
 def test_cancel_uses_get_tasks_when_usage_has_no_children(tmp_path):
@@ -517,6 +819,7 @@ def test_cancel_uses_get_tasks_when_usage_has_no_children(tmp_path):
     agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
     run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="cap2")
     assert fake.sends == 1
+    assert fake.interrupts == [SESSION]
     assert fake.cancels == [EXTRA]
     assert SESSION not in fake.cancels
 
@@ -549,11 +852,92 @@ def test_cancel_skips_usage_heron_from_other_project(tmp_path):
     assert CHILD not in fake.cancels
 
 
+def test_usd_cap_ignores_sibling_persona_usage(tmp_path):
+    class SiblingTree(FakeKosmos):
+        def get_job_event_usage(self, execution_id, execution_type):
+            self.usage_calls.append((str(execution_id), str(execution_type)))
+            return DumpNS(
+                execution_id=SESSION,
+                execution_type="session",
+                input_token_count=10,
+                completion_token_count=2,
+                cost_usd=0.05,
+                subagent_input_token_count=4,
+                subagent_completion_token_count=1,
+                subagent_cost_usd=50.0,
+                executions=[
+                    DumpNS(
+                        execution_id=SESSION,
+                        execution_type="session",
+                        agent="aries",
+                        cost_usd=0.05,
+                    ),
+                    DumpNS(
+                        execution_id=FOREIGN,
+                        execution_type="trajectory",
+                        agent="heron",
+                        cost_usd=50.0,
+                    ),
+                ],
+            )
+
+        def get_task(self, task_id=None, **kwargs):
+            tid = str(task_id)
+            if tid == FOREIGN:
+                self.task_calls.append(tid)
+                self.task_kwargs.append(dict(kwargs))
+                return DumpNS(
+                    status="success",
+                    task_id=tid,
+                    job_name="job-futurehouse-data-analysis-heron",
+                    project_id="99999999-9999-9999-9999-999999999999",
+                    agent_state=[],
+                )
+            return super().get_task(task_id=task_id, **kwargs)
+
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            if offset:
+                return []
+            return []
+
+    fake = SiblingTree()
+    agent = _agent(fake, tmp_path, usd_cap=1.0, min_runtime_s=0)
+    run = run_artifact(
+        kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="sibling-cap"
+    )
+    assert fake.interrupts == [SESSION]  # wall timeout, not USD cap
+    assert fake.cancels == []
+    assert run.usage.cost.amount == pytest.approx(0.05)
+    meta = run.results[0].response.metadata if run.results[0].response else {}
+    assert meta.get("usd_cap_reached") is not True
+    assert meta.get("stop_reason") != "budget_cap"
+
+
 def test_cancel_when_child_appears_uses_project_task_id(tmp_path):
     class ChildOnProject(FakeKosmos):
         def get_job_event_usage(self, execution_id, execution_type):
             self.usage_calls.append((str(execution_id), str(execution_type)))
             return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            conv = super().get_conversation(session_id, limit=limit)
+            conv.messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "name": "send_message",
+                            "arguments": {
+                                "channel": "agent",
+                                "wait": True,
+                                "display_text": "confirm 323",
+                            },
+                        }
+                    ],
+                }
+            )
+            return conv
 
         def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
             if offset:
@@ -573,7 +957,12 @@ def test_cancel_when_child_appears_uses_project_task_id(tmp_path):
     assert fake.sends == 1
     assert EXTRA in fake.cancels
     assert SESSION not in fake.cancels
+    assert fake.interrupts == [SESSION]
     assert run.results[0].response.metadata.get("stop_reason") == "child_trajectory"
+    from kestrel.usage.span_log import SpanLog
+
+    roles = {s.execution_id: s.role for s in SpanLog.in_log_dir(tmp_path / "kid").load()}
+    assert roles.get(EXTRA) == "unknown"
 
 
 def test_wait_until_usage_posts(tmp_path):
@@ -612,7 +1001,7 @@ def test_wait_until_usage_posts(tmp_path):
     assert fake.sends == 1
     assert len(fake.usage_calls) >= 3
     assert run.usage is not None
-    assert run.usage.cost.amount == 0.1
+    assert run.usage.cost.amount == pytest.approx(0.3)
     assert (tmp_path / "lag" / "usage_session.json").is_file()
 
 

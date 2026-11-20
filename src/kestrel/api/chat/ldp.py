@@ -9,7 +9,8 @@ not fake ``assistant_delta`` streaming.
 
 Every tool call goes through ``policy.decide``. ``ask`` becomes a ``permission_request`` and waits
 for the UI. Subprocesses set ``KESTREL_AGENT_SESSION=1`` so scientific approvals are refused in
-the backend. Design mode regenerates ``design_view.materialize`` before each turn.
+the backend. Design mode (API/tests only) regenerates ``design_view.materialize`` before each
+turn; workspace chat does not.
 """
 
 from __future__ import annotations
@@ -36,7 +37,15 @@ from kestrel.agent_session import AGENT_SESSION_ENV
 from kestrel.api.chat.design_view import materialize
 from kestrel.api.chat.engine import ChatEngine, EngineContext, SessionClosed
 from kestrel.api.chat.pi_rpc import changed_paths, summarize_args, tree_state
-from kestrel.api.chat.policy import DENY_PREFIX, Policy, decide, redact, resolve_rel
+from kestrel.api.chat.policy import (
+    DENY_PREFIX,
+    WORKSPACE_PROMPT,
+    Policy,
+    decide,
+    redact,
+    resolve_rel,
+    uses_design_view,
+)
 from kestrel.api.chat.replay import UnknownPermission
 from kestrel.api.files import atomic_write_text
 from kestrel.api.protocol import Cancel, PermissionResponse, UserMessage
@@ -51,6 +60,7 @@ DEFAULT_MODEL = "claude-sonnet-4-6"
 TOOL_NAMES_DESIGN = ("read", "ls", "grep", "find", "write", "edit", "kestrel")
 TOOL_NAMES_ANALYSIS = ("read", "ls", "grep", "find")
 MODE_PROMPT = {
+    "workspace": WORKSPACE_PROMPT,
     "design": (
         "Kestrel DESIGN mode. You help design an evaluation. You must not look for run results "
         "or held-out variants; they are withheld. Propose, never approve. Use only the provided "
@@ -142,7 +152,10 @@ def make_live_agent(
     from lmi.config import LLMConfig, ModelSpec
 
     spec = ModelSpec.from_name(model, temperature=temperature, max_tokens=max_tokens)
-    return SimpleAgent(llm_config=LLMConfig(models=[spec]), sys_prompt=sys_prompt)
+    agent = SimpleAgent(llm_config=LLMConfig(models=[spec]), sys_prompt=sys_prompt)
+    # LDP defaults to requiring a tool call, which prevents ordinary chat replies.
+    agent._llm_call_op.default_tool_choice = "auto"
+    return agent
 
 
 def _text_of(msg: Message) -> str:
@@ -420,6 +433,7 @@ class LdpChatEngine(ChatEngine):
         self._ws_tools: ChatWorkspace | None = None
         self._tools: list[Tool] = []
         self._agent_state: Any = None
+        self._pending_responses: list[Message] = []
         self._turn: _Turn | None = None
         self._turn_n = 0
         self._task: asyncio.Task[None] | None = None
@@ -433,10 +447,14 @@ class LdpChatEngine(ChatEngine):
         self._policy = Policy.for_workspace(ws, ctx.mode)
         if not (ws / "AGENTS.md").exists():
             atomic_write_text(ws / "AGENTS.md", workspace_agents_md())
-        if ctx.mode == "design":
+        if uses_design_view(ctx.mode):
             await asyncio.to_thread(materialize, ws)
         self._ws_tools = ChatWorkspace(self._policy)
-        names = TOOL_NAMES_ANALYSIS if ctx.mode == "analysis" else TOOL_NAMES_DESIGN
+        names = {
+            "analysis": TOOL_NAMES_ANALYSIS,
+            "design": TOOL_NAMES_DESIGN,
+            "workspace": (*TOOL_NAMES_ANALYSIS, "write", "edit"),
+        }[ctx.mode]
         bound = {
             "read": self._ws_tools.read,
             "ls": self._ws_tools.ls,
@@ -467,7 +485,7 @@ class LdpChatEngine(ChatEngine):
             self._turn_n += 1
             tid = f"t{self._turn_n}"
             before = await asyncio.to_thread(tree_state, ctx.workspace)
-            if ctx.mode == "design":
+            if uses_design_view(ctx.mode):
                 await asyncio.to_thread(materialize, ctx.workspace)
             t = _Turn(tid, before)
             self._turn = t
@@ -516,14 +534,23 @@ class LdpChatEngine(ChatEngine):
         t.watchdog = self._spawn(self._watchdog(t))
         reason = "complete"
         try:
-            obs: list[Message] = [Message(content=text)]
+            obs: list[Message] = [*self._pending_responses, Message(content=text)]
             while not t.cancelled and not t.capped and not self._dead:
                 action, self._agent_state, _ = await self._agent.get_asv(self._agent_state, obs)
+                self._pending_responses = []
                 msg = action.value if isinstance(action, OpResult) else action
+                calls = list(msg.tool_calls) if isinstance(msg, ToolRequestMessage) else []
+                # A returned action is already in the agent state. Every call needs a
+                # result, even if this turn stops before or during its execution.
+                self._pending_responses = [
+                    ToolResponseMessage.from_call(
+                        tc, content="ERROR: tool call interrupted; outcome unknown"
+                    )
+                    for tc in calls
+                ]
                 if t.cancelled:
                     reason = "cancelled"
                     break
-                calls = list(msg.tool_calls) if isinstance(msg, ToolRequestMessage) else []
                 if not calls:
                     await self._emit_action_text(t, msg, empty_ok=True)
                     reason = "session_cap" if self._cost_hit(ctx) else "complete"
@@ -532,13 +559,12 @@ class LdpChatEngine(ChatEngine):
                     t.capped = True
                     reason = "turn_cap"
                     break
-                responses: list[Message] = []
-                for tc in calls:
+                for i, tc in enumerate(calls):
                     out = await self._exec_tool(t, tc)
-                    responses.append(ToolResponseMessage.from_call(tc, content=out))
+                    self._pending_responses[i] = ToolResponseMessage.from_call(tc, content=out)
                     if t.cancelled or self._dead:
                         break
-                obs = responses
+                obs = list(self._pending_responses)
                 if t.cancelled:
                     reason = "cancelled"
                     break

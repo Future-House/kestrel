@@ -1,0 +1,24 @@
+{
+  "schema_version": "kestrel.evaluation_artifact/v2",
+  "case_id": "synthetic-dto-evidence",
+  "tasks": [
+    {
+      "family": "evidence_extraction",
+      "split": "dev",
+      "prompt": "Return one JSON object with string fields source_id, trait, and evidence_quote. Copy source_id and trait from the context. Quote the complete sentence reporting the trait measurement verbatim.",
+      "context": {
+        "source_id": "synthetic-paper-1",
+        "trait": "leaf width",
+        "passage": "The median leaf width was 12 mm. The plots were labeled with wooden markers."
+      },
+      "reference": {"reference_path": "reference.json"},
+      "grader": {"kind": "unknown"}
+    }
+  ],
+  "generation": {
+    "designer": "manual",
+    "designer_version": "dto-offline-pilot/v1",
+    "notes": "The source passage and reference were written for this synthetic fixture. Quality is scored on the frozen file, not by the task grader."
+  },
+  "extra": {"score_fn": "examples.dto_offline_pilot:score_evidence"}
+}

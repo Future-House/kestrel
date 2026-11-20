@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kestrel.api.chat.engine import ChatEngine, ChatSession, SessionLimits
+from kestrel.api.chat.export import persist_chat_session
 from kestrel.api.chat.replay import DEFAULT_SCENARIO, ReplayEngine, list_scenarios
 from kestrel.api.protocol import ChatMode
 
@@ -13,13 +14,15 @@ if TYPE_CHECKING:
     from kestrel.api.app import Settings
 
 MODE_LABELS: dict[str, str] = {
+    "workspace": (
+        "Can read recorded runs, traces, grades, and resource use; draft notes under proposals/."
+    ),
     "design": (
-        "Design mode: can read suites (dev variants only), AgentSpec, requests, profiles; "
-        "cannot read runs/ or held-out variants; can write proposals only."
+        "Design mode (API/tests only): can read suites (dev variants only), AgentSpec, requests, "
+        "profiles; cannot read runs/ or held-out variants; can write proposals only."
     ),
     "analysis": (
-        "Analysis mode (explicit): can read runs and reports, read-only; "
-        "writes nothing. Sees results: not for designing evaluations."
+        "Analysis mode (explicit): can read runs and reports, read-only; writes nothing."
     ),
 }
 
@@ -113,9 +116,19 @@ class ChatManager:
             scenario=scenario or (DEFAULT_SCENARIO if self.settings.chat == "replay" else None),
             limits=self.limits,
         )
+        session.archive = self._archive
         await session.start()
         self.sessions[session.id] = session
         return session
+
+    def _archive(self, session: ChatSession) -> None:
+        persist_chat_session(
+            self.workspace,
+            session_id=session.id,
+            engine=session.engine.name,
+            mode=session.mode,
+            events=session.history,
+        )
 
     def get(self, session_id: str) -> ChatSession | None:
         return self.sessions.get(session_id)

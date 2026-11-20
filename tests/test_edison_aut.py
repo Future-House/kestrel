@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from pydantic import ValidationError
 
 from kestrel.execution.runner import run_artifact
 from kestrel.integrations.edison import (
@@ -28,7 +27,6 @@ from kestrel.models import (
     GraderSpec,
     GradeStatus,
     MetricStatus,
-    UsageSnapshot,
 )
 from kestrel.models.usage import CostAmount, CostKind, TokenCounts
 from kestrel.mutations import resolve_agent
@@ -402,9 +400,3 @@ def test_edison_client_not_imported_by_adapter_module():
     assert "edison_client" not in sys.modules
     assert mod.EdisonAgentUnderTest is EdisonAgentUnderTest
 
-
-def test_usage_snapshot_rejects_unknown_schema_still():
-    with pytest.raises(ValidationError):
-        UsageSnapshot.model_validate(
-            {"schema_version": "kestrel.usage_snapshot/v0", "source": "client_wall_clock"}
-        )

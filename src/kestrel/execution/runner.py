@@ -16,8 +16,11 @@ import contextlib
 import datetime as dt
 import inspect
 import os
+import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from string import Formatter
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
@@ -42,9 +45,10 @@ from kestrel.usage.watch import BudgetThresholds, WatchStatus, evaluate_budget
 class AgentIncomplete(Exception):
     """The agent did not finish this task. Remote work may still be running."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, response: AgentResponse | None = None):
         super().__init__(reason)
         self.reason = reason
+        self.response = response
 
 
 @runtime_checkable
@@ -92,11 +96,87 @@ def _collect(collector: UsageCollector | None, query: UsageQuery) -> UsageSnapsh
     return collector.collect(query)
 
 
+_LOG_ID_PART = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def complete_log_run_id(
+    artifact: EvaluationArtifact | None = None,
+    *,
+    explicit: str | None = None,
+    now: dt.datetime | None = None,
+    extra_fields: Mapping[str, str] | None = None,
+) -> str:
+    """Relative log path under the complete-log root.
+
+    ``explicit`` wins. Else artifact ``extra.complete_log_id`` is a format string
+    whose fields come from ``case_id``, ``family``, ``utc``, ``replicate`` (default
+    ``r01``), and string/number keys on the first task ``reference``. Default
+    template is ``{case_id}/{utc}`` when ``case_id`` is set, otherwise a 12-char
+    hex id. ``..`` is rejected.
+    """
+    if explicit:
+        return _safe_log_relpath(explicit)
+    fields = _log_id_fields(artifact, now=now, extra_fields=extra_fields)
+    extra = artifact.extra if artifact is not None and isinstance(artifact.extra, dict) else {}
+    template = extra.get("complete_log_id")
+    if isinstance(template, str) and template.strip():
+        return _safe_log_relpath(_render_log_id(template.strip(), fields))
+    if fields.get("case_id"):
+        return _safe_log_relpath(_render_log_id("{case_id}/{utc}", fields))
+    return uuid4().hex[:12]
+
+
+def _log_id_fields(
+    artifact: EvaluationArtifact | None,
+    *,
+    now: dt.datetime | None,
+    extra_fields: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    stamp = (now or dt.datetime.now(dt.UTC)).strftime("%Y%m%dT%H%M%SZ")
+    fields: dict[str, str] = {"utc": stamp, "replicate": "r01"}
+    if artifact is not None:
+        fields["case_id"] = artifact.case_id or ""
+        fields["artifact_id"] = artifact.artifact_id or ""
+        if artifact.tasks:
+            task = artifact.tasks[0]
+            fields["family"] = task.family or ""
+            raw = task.reference if isinstance(task.reference, dict) else {}
+            for key, value in raw.items():
+                if key in fields:
+                    continue
+                if isinstance(value, str | int | float) and not isinstance(value, bool):
+                    fields[key] = str(value)
+    if extra_fields:
+        for key, value in extra_fields.items():
+            if value:
+                fields[key] = str(value)
+    return fields
+
+
+def _render_log_id(template: str, fields: dict[str, str]) -> str:
+    names = [name for _, name, _, _ in Formatter().parse(template) if name]
+    missing = [name for name in names if not fields.get(name)]
+    if missing:
+        raise ValueError(f"complete_log_id missing fields: {missing}")
+    return template.format(**{name: fields[name] for name in names})
+
+
+def _safe_log_relpath(value: str) -> str:
+    parts = Path(value).parts
+    if not parts or any(part in {"", ".", ".."} or not _LOG_ID_PART.match(part) for part in parts):
+        raise ValueError(
+            f"complete-log run_id must be a relative path of [A-Za-z0-9._-] parts: {value!r}"
+        )
+    return str(Path(*parts))
+
+
 def _complete_log_dest(
     agent: AgentUnderTest,
     *,
     complete_log_root: Path | None,
     run_id: str | None,
+    artifact: EvaluationArtifact | None = None,
+    extra_fields: Mapping[str, str] | None = None,
 ) -> Path | None:
     hook = getattr(agent, "complete_log", None)
     if not callable(hook):
@@ -106,7 +186,7 @@ def _complete_log_dest(
         return existing
     if complete_log_root is None:
         complete_log_root = Path(os.environ.get("KESTREL_KOSMOS_LOG_DIR", "data/kosmos_logs"))
-    rid = run_id or uuid4().hex[:12]
+    rid = complete_log_run_id(artifact, explicit=run_id, extra_fields=extra_fields)
     dest = Path(complete_log_root) / rid
     dest.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(Exception):
@@ -154,6 +234,7 @@ async def _grade_one(agent: AgentUnderTest, task: EvalTask) -> TaskResult:
             task_id=task.task_id,
             status=GradeStatus.AGENT_ERROR,
             detail=f"incomplete: {exc.reason}",
+            response=exc.response,
         )
     except Exception as exc:
         return TaskResult(
@@ -181,6 +262,7 @@ async def arun_artifact(
     budget: BudgetThresholds | None = None,
     complete_log_root: Path | None = None,
     run_id: str | None = None,
+    log_fields: Mapping[str, str] | None = None,
     clock=time.perf_counter,
 ) -> AgentRunResult:
     """Run and grade every task.
@@ -199,7 +281,13 @@ async def arun_artifact(
     agent_cap = getattr(agent, "max_concurrency", None)
     if isinstance(agent_cap, int) and agent_cap >= 1:
         max_concurrency = min(max_concurrency, agent_cap)
-    log_dest = _complete_log_dest(agent, complete_log_root=complete_log_root, run_id=run_id)
+    log_dest = _complete_log_dest(
+        agent,
+        complete_log_root=complete_log_root,
+        run_id=run_id,
+        artifact=artifact,
+        extra_fields=log_fields,
+    )
 
     if budget is None and max_concurrency > 1:
         sem = asyncio.Semaphore(max_concurrency)

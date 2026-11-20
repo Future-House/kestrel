@@ -34,6 +34,84 @@ does not exist yet. **[open]** is an undecided question. Do not describe planned
 request, find data, or write tasks. Results where it beats the template are true by construction
 and are **not** evidence for the Kestrel method.
 
+## Agent-assisted studies [planned]
+
+The [offline DTO evidence fixture](usage.md#offline-dto-evidence-extraction) exercises the
+execution and scoring boundary before study tooling is added. The runner sends a `TaskInput`
+containing the source passage to a deterministic extractor. The example freezes its JSON
+output using `kestrel.stage_graph/v1` and `kestrel.handoff/v1`, then scores the frozen file
+using the reference from the evaluation artifact. An Aviary test checks the same public task
+projection and submission interface. These checks cover what is passed to the agent, not
+filesystem isolation or the evaluation designer's view.
+
+A scientist can start or resume a study in ordinary workspace chat. The agent selects an
+intake skill from the request, asks for missing inputs, and proposes a study record containing
+an objective, source references and permissions, decisions, and unresolved questions. A new
+conversation does not imply a new study. If the workspace context is ambiguous, the agent asks
+which study to use. The study record, not the chat transcript, is the durable state. Structured
+question cards can follow if ordinary messages are insufficient.
+
+The agent can map an existing pipeline or draft a new one, design evaluations, run authorized
+development checks, and propose an edit with a rationale and diff. Chat has one user-facing
+surface, but tools receive different inputs: the evaluation designer sees the portable task
+contract and cleared development material, not candidate harness prompts, traces, outputs, or
+reserved labels; the optimization tool can see development failures and resource use but cannot
+change the locked grader or inspect held-out material. A harness snapshot can inform adapter
+binding without being supplied to the designer. The backend enforces these boundaries. The
+scientist owns approvals, locks, paid-run authorization, and reference corrections.
+
+### Pipeline, evaluation, and validation templates
+
+YAML is useful for short, human-edited manifests because a stage or handoff change can be
+reviewed as a small diff. Use a JSON-compatible subset and reject duplicate keys. Versioned
+Pydantic schemas define the contract independently of serialization. Resolved run inputs and
+results use JSON, with checksums for referenced files. Skills guide agent behavior; they are not
+executable pipeline definitions. Reuse the linear `kestrel.stage_graph/v1` and checksummed
+handoffs for the first pilot. Bind harness-specific execution separately. A checkpoint can be
+observed if it exposes an output; it is independently runnable only if the harness can consume
+the declared handoff. A general graph executor is deferred until a study requires one.
+
+Templates are reusable starting points. A recipe records how a specific evaluation was built,
+including source versions, selection, transformations, scoring, and provenance. The proposed
+catalog contains three composable template families:
+
+| Family | Responsibility | Candidate templates |
+|---|---|---|
+| Pipeline | Declare stages, dependencies, artifacts, and checkpoints. | Literature to structured database; data ingestion and harmonization; candidate discovery and prioritization; reproducible computational analysis; hypothesis generation and evidence synthesis; design–build–test–learn; model training and validation; result verification and replication. |
+| Evaluation | Define the skill, observable evidence, scoring, and limits of the score. | Literature retrieval; screening and classification; evidence extraction; entity resolution; scientific normalization; source-grounded verification; scientific computation; hypothesis evaluation; experimental prioritization; model generalization. |
+| Validation | Test a measurement claim with a controlled comparison and an audit. | Grader mutation; metamorphic invariance; capability intervention; difficulty ladders; reliability and ranking stability; benchmark contamination checks; expert-audit calibration; predictive validity. |
+
+A template declares input formats, sources, tools and constraints, upstream dependencies,
+required evidence, named output artifacts and their schemas, scientific invariants, and known
+failure modes. An evaluation template links these to deterministic checks, judge or reviewer
+criteria where needed, and conditions under which an outcome is ungraded. A validation template
+identifies valid mutations or transformations, what must stay fixed, expected responses and
+negative controls, and how to audit the result. A study supplies source permissions, case splits,
+scoring and acceptance rules, and reviewer instructions. For novel hypotheses, a rubric can
+assess evidential support, methodological quality, and falsifiability; empirical correctness
+remains unknown until there is evidence.
+
+### Foundations and records
+
+Use Aviary `Environment` and `TaskDataset` for task interaction and LDP for Kestrel chat and
+compatible agents. [`ArtifactTaskDataset`](../src/kestrel/integrations/aviary_env.py) already
+exposes artifacts to Aviary. Kestrel owns study records, recipe provenance, handoffs,
+comparison rules, and review. External systems implement the Kestrel runner contract and need
+not use LDP. Review the exact LAB-Bench 2 and BixBench 3 revisions for patterns in case
+packaging, tool constraints, grading, and trajectory capture before adopting their interfaces.
+The Aviary checkout has Hugging Face-backed loaders; that does not establish compatibility
+with those specific benchmark revisions. Keep the pinned, hash-checked recipe path for
+benchmark inputs. Use approved local documents first, and add PubMed or other connectors when
+an evaluation requires them.
+
+Save the allowed study context, artifact and recipe versions, proposed edits and rationale,
+approvals and rejections, resolved run configurations, results, and human corrections. Preserve
+null and failed attempts and distinguish missing observations from zeros. These records may
+support future training of a pipeline or eval designer if source rights and training consent
+permit it. Training permission is separate from study participation. Any training export must
+exclude confirmatory holdouts and preserve project or source-family grouping across splits.
+A stage-improvement study does not provide examples of designing whole pipelines from scratch.
+
 ## 2. Target data flow
 
 ```mermaid
@@ -270,13 +348,98 @@ import). The M4 job AUT is `kestrel.integrations.edison.EdisonAgentUnderTest` **
 offline fakes; live LITERATURE usage ping 2026-11-17]** (`create_task` named jobs only).
 Kosmos/Aries chat is `kestrel.integrations.kosmos.KosmosAgentUnderTest` **[built, offline
 fakes]** plus a gitignored raw harvest (`kestrel.integrations.kosmos_logs`,
-`data/kosmos_logs/<run_id>/`). `run_artifact` always wall-clocks, optionally collects usage,
+`data/kosmos_logs/{case_id}/{utc}/` unless `extra.complete_log_id` or `--run-id` is set).
+`run_artifact` always wall-clocks, optionally collects usage,
 watches `BudgetThresholds` (including `child_cost` when present, unsummed), and calls
 `complete_log` when the AUT implements it. Paid Kosmos/Edison default to a **$5** AUT USD
-cap (`--max-usd` / `usd_cap` / `KESTREL_AUT_MAX_USD`). Kosmos/Edison POST `cancel_task` on
-a cap or timeout (Crow trajectory cancel **observed** live; Aries session-id cancel 404s).
-Invoice equality remains unsupported.
+cap (`--max-usd` / `usd_cap` / `KESTREL_AUT_MAX_USD`). Kosmos POSTs
+`/v0.1/chat/{session_id}/interrupt` (Crow-UI stop) then `cancel_task` on this-project
+children on a cap, timeout, or SIGINT/SIGTERM (Aries interrupt is the UI Stop control;
+Crow trajectory cancel **observed** live; session-id `cancel_task` 404s and is unused).
+After dispatch returns the authoritative session ID, `run-agent` atomically writes
+`monitor.json` in the complete-log destination before it polls and prints the IDs and state path.
+`kestrel kosmos monitor --state PATH` uses that exact receipt, or accepts explicit session and
+project IDs, a complete-log destination, and both caps. It persists observations to the same state
+file, polls only session and project endpoints, and harvests the conversation across Edison
+continuation pages in chronological order without duplicate message IDs. Posted USD is a lower
+bound: it counts the requested Aries `cost_usd` and unique execution rows for children returned
+by `get_tasks(project_id=...)`, excluding `subagent_*` and unlinked executions.
+
+The optional `kestrel.integrations.sql_usage` collector reads posted LLM events for one
+execution ID in a bounded read-only transaction. Edison and Kosmos AUTs can poll it alongside
+the API and apply the existing soft stop if observed SQL USD alone exceeds the cap. The SQL
+snapshot remains separate from the API totals because source parity and exact child linkage
+have not been verified.
+
+The wall watchdog leaves the result incomplete and records the interrupt request and outcome.
+Stable messages, missing children, local process exit, and interrupt HTTP 200 do not establish
+completion. A sandbox claim belongs to the project and does not establish session activity.
+`no_session` and `already_finished` describe the turn when observed, so Kestrel records them
+separately from `stop_confirmed`. SIGKILL cannot run the shutdown handler. Kestrel cannot
+guarantee a hard USD ceiling without incremental provider usage or provider-enforced request
+budgets.
 Details: `docs/usage.md`.
+
+#### Execution graph (`kestrel.execution_graph/v1`) [built, synthetic fixtures]
+
+`kestrel.integrations.execution_graph` derives a redacted, provenance-linked execution index
+from one harvested Kosmos directory, exposed by `kestrel runs execution-graph`. Usage membership,
+conversation references, task parent fields, and span parent assertions remain distinct evidence;
+shared usage and automatically emitted span parents do not prove dispatch. Missing or conflicting
+execution costs remain null. Coverage and inference limits are described in `docs/usage.md`.
+This execution graph is distinct from the scientific stage graph.
+
+#### Child spans (`kestrel.child_span/v1`) [built, offline fakes]
+
+AUTs label child `execution_id`s at dispatch. Kestrel core stores a generic envelope
+(`execution_id`, optional `parent_id`, `role`, optional `unit_id` / `outcome` / times /
+scalar `attrs`) and joins unique-by-`execution_id` usage rows to those spans
+(`join_spans_to_usage`). Allowed `role` strings live on `AgentSpec.span_vocab` (Kosmos
+adapter may suggest `extract`, `verify`, `deep_dive`, `paperqa`). Out-of-vocab roles
+become `unknown` plus `attrs.role_original`. Unknown role is valid. A missing span is
+unlabeled, not $0; missing usage stays `null`. `subagent_*` is never added. Parent
+session rows are not children unless a span was emitted for them. `kosmos_logs` still
+does **not** invent DTO stages from Edison GETs. `SpanLog` writes `spans.jsonl` under
+the complete-log dir; the manifest holds counts and USD coverage only.
+
+Kosmos **[built, fakes]**: local file attachments (`store_file_content`, `data_storage_ids`;
+paths not copied into the chat prompt). Unique-`execution_id` USD cap and `aut.cost` for this session plus
+this-project children (`subagent_*` / sibling persona sessions are excluded). `--cancel-when-child`
+/ `--max-children`. Persona name is reused; each splice still creates a project.
+`send_message channel=app wait=true` gets one proceed line, not a wall-clock wait.
+Python-only child spans are `role=unknown` until structured `send_message.role`
+or `kestrel_spans.jsonl` (prompt-addendum ingest).
+
+Live ≤$5 first-child cancel probe **[observed 2026-11-17]** (`cancel_task` on a this-project
+trajectory id, `status_after=cancelled`; Aries `session_id` `get_task` 404). Paid Kosmos on a
+consuming suite needs `--allow-paid-api` and a named cap. `examples/dto_spliced_stages` is
+one binding (`FileJsonScore` / `extra.score_fn`). No billing kill-switch: cancel cannot abort
+an in-flight token stream.
+
+### 5.2 Spliced stages and non-inferiority [built, toy]
+
+The splice loop is a Kestrel pattern: freeze stage *k* outputs, keep quality within ε of a
+**working reference arm**, and require strictly lower `cost.amount` and/or `elapsed_seconds`.
+Domain prompts, gold, and match rules stay on the consuming suite. Variant detection still
+answers whether quality moved; this path answers constrained improvement. A working reference
+is a working run, not scientific gold. The scientist-in-the-loop sequence is in
+`docs/roadmap.md` (Pipeline improvement loop).
+
+| Piece | Status |
+|---|---|
+| `kestrel.handoff/v1` (producer, `stage_id`, `run_id`, input checksums, output name+sha256, `n_completed` / `n_pending`, scalar `extra`) | **[built]** (`kestrel schema handoff`) |
+| `kestrel.stage_graph/v1` (ordered `stage_id`s, artifact path/glob, required `consumes`, `produces`, `epsilon`, `reference_run`, `resource`) | **[built]** (`kestrel schema stage-graph`). Suites without `stage_graph` stay valid (no stages). |
+| Freeze/promote into gitignored `data/handoff_freeze/` and rewrite next `context.attachments` `{path, name}` | **[built, toy]** (`kestrel stages freeze\|promote`). Bodies are not git-added. Attachment paths stay stripped from Edison/Kosmos query text. |
+| Non-inferiority (`accepted` / `rejected_quality` / `rejected_resource` / `no_data`) | **[built]** (`kestrel.stages.non_inferiority`; `kestrel stages decide`). ε is required; there is no silent 0. Null usage is `no_data`, never “cheaper.” No quality×(1/cost) product. |
+| Two-stage echo/python AUT (write JSON ledger → promote → read attachment) | **[built, toy]** (`src/kestrel/examples/stage_splice/`, `tests/fixtures/stage_splice/`) |
+| Repeated / multi-artifact `run-agent` (`--repeats`, repeatable `--artifact`, `kestrel.batch_run/v1`) | **[built]** sequential; `batch.json` means and spread; `--max-batch-usd` skips remaining |
+| Live Kosmos freeze from `data/kosmos_logs/` | **[planned]** |
+| DTO binding (prompts, gold extracts, biology ε vs structural score) | **[planned]** (other repo); Kestrel stores ids/paths/checksums only |
+| Multi-trait / in-loop vs held-out **case** split as a first-class suite field | **[planned]** (variant `dev`/`heldout` still exists) |
+| Alex ZIP / claim-matcher grader; Pareto front | **[planned]** |
+
+Do not treat a second scientific pipeline as a finished Kestrel product until it can bind this
+graph without forking core.
 
 ## 6. Metric tiers
 
@@ -332,11 +495,12 @@ fabricated; no default single score.
 | `composer/` | rule-based composer v0 (ablatable policy flags) |
 | `validity.py` | shared dedup / leakage / ground-truth checks |
 | `execution/` | `AgentUnderTest` protocol, runner (optional usage collector + local budget watch), deterministic graders |
-| `usage/` | AUT `UsageSnapshot` helpers, collectors, aggregation, soft budget watch (not the builder meter) |
+| `usage/` | AUT `UsageSnapshot` helpers, collectors, aggregation, soft budget watch (not the builder meter), child-span JSONL + unique-`execution_id` join |
 | `mutations/` | toy agent, code-level mutations |
 | `variants/` | variant model, deterministic proposer, approval file + intervention log, direction-aware detection |
 | `metrics/` | `Metric` base, built-in metrics, acceptance criteria, `profile.py` (`MetricProfile`), `AggregationPolicy` |
 | `prereg.py` | pre-registration lock and run check |
+| `pipelines/` | `kestrel.pipeline_package/v1`: inspect and import a local project without executing it, create, validate, pin, export, and compile a stage to a `TaskInput` ([pipelines](pipelines.md)) |
 | `integrations/` | Aviary env/dataset, LDP agent adapter, Edison named-job AUT, Kosmos chat AUT + raw log harvest (lazy `[edison]` extra; fake client in tests), read-only Edison usage mapper |
 | `reports/`, `bench.py`, `cli.py` | rendering (caveats from `run.json`), orchestration (writes `run.json` via `BenchRun`, `inputs/`, agent-runs manifests), CLI |
 | `api/` | local API (`[api]` extra): runs (read), workspace files, write plumbing, SSE events, jobs, chat (`kestrel.chat/v1` replay + optional Pi RPC adapter). `paths.py`/`schemas.py`/`store.py` have no web deps. `app.py` + `__main__.py` (FastAPI/uvicorn, lazy). Empty `[chat]` extra documents Pi as npm, not pip |
@@ -383,7 +547,10 @@ Optional integrations import lazily. No private FutureHouse infrastructure is re
 - New metric: subclass `Metric` (bump `version` on semantic change).
 - AUT usage collector: implement `UsageCollector.collect(UsageQuery) -> UsageSnapshot | None`
   (`kestrel.usage`); optional Edison mapping is `kestrel.integrations.edison_usage`. Do not
-  put builder-meter logic in AUT usage or the reverse.
+  put builder-meter logic in AUT usage or the reverse. Child spans: declare `AgentSpec.span_vocab`
+  and call `SpanLog.append` / adapter `emit_span` at child dispatch (`kestrel.child_span/v1`).
+  Splice loop: suite `stage_graph:` YAML (`kestrel.stage_graph/v1`), AUT `handoff.json`,
+  `kestrel stages promote`, then `kestrel stages decide --epsilon …`. Domain pass names stay out of core.
 - New grader: add `GraderKind` + pure function in `execution/graders.py`; no code execution.
 - New recipe perturbation: add a `Perturbation` (with its known `changes_grading_semantics`) to
   `recipes/steps.py::PERTURBATIONS`; recipes must declare the same value.
@@ -397,22 +564,36 @@ Optional integrations import lazily. No private FutureHouse infrastructure is re
 
 Status: **[built]** local API `src/kestrel/api/` (`[api]` extra; `kestrel serve`; loopback only)
 and UI in `ui/` on a vendored Feathers subset; see `ui/README.md`. Runs remain readable without a
-workspace. With `--workspace` (refused inside this checkout): workspace home, request/AgentSpec
-review, variant approval, diffs, run launcher + jobs, SSE file/job events, chat panel. Writes
-need `--allow-writes` (CSRF token, Origin check, JSON-only, sha256 409, atomic writes, audit log).
-Chat: `--chat replay` (offline fixtures), `--chat ldp --allow-chat` (in-process LDP/Aviary;
-scripted tests; **live model not run**), or `--chat pi --allow-chat` (optional; **tested only
+workspace. `kestrel serve` creates or reuses the default workspace, enables writes, and selects LDP chat; `--read-only` starts the runs browser without those defaults. The default workspace is `.kestrel/workspace/` in the checkout and uses the checkout's `runs/`; other workspaces use their own `runs/`. Workspace data is gitignored on creation. Workspace features include request/AgentSpec review, variant approval, diffs, run launcher + jobs, SSE file/job events, and chat. The lower-level API requires `--allow-writes` (CSRF token, Origin check, JSON-only, sha256 409, atomic writes, audit log).
+Chat: `--chat replay` (offline fixtures), `--chat ldp` (in-process LDP/Aviary;
+scripted tests; **live model not run**), or `--chat pi` (optional; **tested only
 against `tests/api/fake_pi.py`, never against real Pi**). Protocols: `kestrel.api_events/v1`,
-`kestrel.chat/v1` (`kestrel schema chat-events|api-events|agent-spec`).
+`kestrel.chat/v1` (`kestrel schema chat-events|api-events|agent-spec`). The browser starts one live
+workspace conversation on the first send, without choosing a task mode. The agent can read workspace
+runs and scientist files under `uploads/`, and draft under `proposals/` after a write approval, but
+it cannot execute shell commands or modify registered rules. The live session is in server memory (one at a time). After each turn, and when the session
+closes, Kestrel writes the export format to `.kestrel/chat/<session_id>.txt`. That directory is
+not readable by the assistant. Archives are records, not resumable model sessions. The UI chat
+session is workspace analysis of recorded runs; it does not start eval-designer tools or prompts.
+The API still accepts explicit design and analysis modes for existing clients and offline tests.
 
 | Endpoint | Returns |
 |---|---|
 | `GET /api/health` | versions; supported schemas (run v3 + v2, artifact, agent-runs manifest) |
-| `GET /api/runs` | run summaries (CLI: `kestrel runs list`) |
+| `GET /api/runs` | run summaries (CLI: `kestrel runs list`); `?catalog=true` omits directories without a readable benchmark header and matching run ID |
+| `GET /api/runs/{run}/review` | `kestrel.run_review/v1`, the allowlisted manifest, measurements, and evidence links for the Runs workspace |
 | `GET /api/runs/{run}` | `run.json` validated as `BenchRun`; v2 files migrated to v3 on read |
 | `GET /api/runs/{run}/report` | `report.md` (CLI: `kestrel bench report --run R --no-write`) |
 | `GET /api/runs/{run}/artifacts/{case}/{designer}` | validated `EvaluationArtifact` |
 | `GET /api/runs/{run}/agent_runs/{case}/{designer}` | `{manifest, reference, variants: {variant_id: AgentRunResult}}`; file names come from the validated manifest and are id-checked and path-contained like client input |
+| `GET /api/usage` | Local harvest and benchmark index, with unique-execution cost subtotals per recorded harvest project. |
+| `GET /api/usage/harvest?key={relative_directory}` | Requested session, tree remainder, and execution and model breakdowns from `--kosmos-logs-dir`. |
+| `GET /api/usage/bench/{run}` | Usage and status projections of the benchmark's agent result files. |
+
+The Usage screen reads these dedicated endpoints, which omit raw responses, conversation
+bodies, and source material. The harvest root is opt-in, and these endpoints do not collect
+new provider data. See [usage accounting](usage.md#inspect-local-usage-in-the-ui) for scope and
+attribution limits.
 
 Workspace (needs `--workspace`): session, file reads, variant propose/edit/approve/reject/review,
 docs, diffs, history, jobs, `GET /api/events`, chat sessions/events. Writes also need
@@ -442,9 +623,118 @@ Kestrel core (Python)  ──►  local API (FastAPI, localhost only)  ──►
   card, chart, or diff components: those are built in `ui/`. Follow Feathers' `CLAUDE.md`: call
   its Storybook MCP server before UI work when that server is listed; otherwise read vendored
   sources. Do not hand-edit `ui/src/vendor/feathers`.
-- **Screens [built]:** runs + artifact viewer; workspace home; request/AgentSpec review; variant
+- **Screens [built]:** runs, artifact viewer, and local usage; workspace home; request/AgentSpec review; variant
   approval; launch/jobs; chat (replay + LDP). **[planned]:** metric profile, prereg lock, expert ratings.
 - **Boundaries:** API binds to localhost; no secrets in the browser; long runs are jobs with
   status files; the UI ships as an optional built bundle (`[api]` extra), not in the base wheel.
-- Chat and panels edit the same state, so either can drive the workflow.
+- Chat and panels use the same workspace files, but only the human can record a scientific approval.
+
+### 12.1 Runs workspace [built, offline fixtures]
+
+The right pane is only a folder-style catalog of Kestrel benchmarks and validated results named
+by batch indexes under `runs/` or the configured legacy harvest root. `runs/batches/demo-synthetic/` is a bundled synthetic batch result; other runs and chat proposals are gitignored. Batch and case identifiers form nested collapsible folders. The center shows a placeholder until a run is selected. The trace is a table. + and − collapse or expand a branch, with no child count, and each child row, including its control, is indented to the parent label. Clicking a row opens its messages, tool calls, and agent output. **Export table** writes the rows as CSV.
+Provenance and the selected record's measurements and evidence live in a
+panel opened from the info control beside the run title, not in the Runs pane. The selected run opens on this table. Metric summaries, variant detection, and artifacts remain at their hash routes. Case and designer IDs come
+from `config` and represent declared benchmark work. Agent results, per-task grades, and
+provider trace nodes are observations. The workspace keeps agent chat mounted across run and
+view changes. **Metrics** is one metric × designer summary (quality, cost, and performance as
+dimension groups), a split filter, and CSV / `report.md` downloads.
+
+A task can attach a Kosmos graph through its recorded `kosmos_complete_log_index`.
+The API accepts the recorded location only inside `runs/` or the configured harvest root, rejects symlink
+aliases, and requires the task and harvest manifest to agree on `session_id` and `project_id`.
+An attachment is evidence about an existing Kestrel run. A Kosmos catalog entry uses a
+`kestrel.kosmos_run/v1` record under `runs/kosmos/<persona>/<project>/<session>/<run-id>/`,
+whose provider IDs must match the sibling `provider/manifest.json`. Live and post-hoc entries
+share this layout, with optional evaluation data. The catalog also reads legacy `batches/*/batch.json`
+indexes and matches result files beside the index by basename, artifact ID, and status. The
+catalog has no attestation mechanism; recognition of a supported record is not authentication.
+
+### 12.2 Pipeline declaration [open]
+
+A narrower format is built: `kestrel.pipeline_package/v1` ([pipelines](pipelines.md)) copies an
+imported or new pipeline into an owned, checksummed directory of portable instructions, with
+Kestrel metadata under `kestrel/`. It declares a linear sequence of fresh-context stages whose
+inputs are bundled files or named outputs of earlier stages, verified against
+`kestrel.handoff/v1` checksums when a stage is compiled. It has no text ranges, no continued
+context, and no executor; offline tests cover Kosmos upload and send with a fake client.
+The general proposal below stays open.
+
+The proposed `kestrel.pipeline/v1` declares stable `unit_id`s in sequence. Each unit has an
+ordered list of `messages` (`role` plus `text_ref`), named `inputs` and `outputs`, and an explicit
+state policy. A `text_ref` could address a whole authored file or a UTF-8 byte range in a file
+pinned by `sha256`. A researcher can author discrete messages, split a long prompt, or use
+sections of a `SKILL.md`; all three compile to the same references. The agent can draft the
+manifest and explain boundaries and dependencies for review. `SKILL.md` does not define runtime
+semantics, and attaching a pipeline does not authorize changes to a registered grader.
+
+Start with an ordered sequence, defaulting to a fresh context per unit. A named input binds an
+output from a specified earlier `unit_id`, or a declared initial input, with a content checksum
+pinned at launch. A unit can explicitly opt into continuing a previous unit's context only when
+the chosen adapter documents that capability; otherwise preflight rejects the plan. A missing
+required output blocks its dependents. Attempts and retries are observed execution records with
+own stable IDs, optional `unit_id`, input/output artifact bindings, and evidence for the mapping.
+One unit can have zero or several executions; an execution without a substantiated mapping
+stays unattributed. Use `kestrel.stage_graph/v1`, `kestrel.handoff/v1`, and freeze/promote as
+examples of checksum-pinned handoffs; their adjacent-stage and non-inferiority rules are not the
+pipeline schema. The text selector syntax, continued-state semantics, and graph dependencies
+beyond a sequence need review before defining a public validator or executor.
+
+| Harness | Local evidence available | Boundary for a pipeline adapter |
+|---|---|---|
+| Kosmos | `KosmosAgentUnderTest`, complete-log harvest, child spans, execution graph | Only link units with explicit evidence; usage membership is not dispatch. |
+| Edison named jobs | `EdisonAgentUnderTest` and usage mapping; offline fakes | A job receipt is not a Kosmos session. |
+| Pi | Optional coding-chat RPC adapter; fake Pi tests | No AUT execution/trace adapter; use offline fixtures to evaluate the declaration. |
+| Claude Code | No execution/trace adapter | Use offline fixtures before choosing session and tool mappings. |
+| Codex | No execution/trace adapter | Use offline fixtures before choosing thread and turn mappings. |
+
+### 12.3 Canonical run and exchange [open]
+
+A proposed `kestrel.run/v1` is a Kestrel-written execution receipt with a globally stable
+`run_id`, timestamps and terminal status, Kestrel version and origin, an optional pinned pipeline
+and evaluation/preregistration references, declared units, observed attempts, and a typed evidence
+index. The ID is assigned at execution creation; directory names and provider IDs are aliases,
+not cross-machine identities. The receipt links `BenchRun` plus its artifact and agent-run
+manifests, standalone `AgentRunResult`, and `BatchRun` (whose entries refer to their own results).
+A stage's `HandoffManifest` links by producer run and unit plus checksums; `ChildSpan` joins on
+`execution_id`. A provider graph retains its adapter and namespaced node IDs, edge evidence
+classes, and source references. Existing benchmark IDs remain readable in place; an append-only
+mapping could assign legacy origin-scoped IDs without rewriting records. Standalone harvests
+have no receipt and cannot be imported as runs.
+
+The proposed default export is one bounded, versioned JSON bundle containing the redacted run
+receipt, declared unit IDs, observed attempts, metric definitions and measurements, typed
+trace nodes and links, and artifact descriptors (kind, identifier, media type, checksum and
+redacted reference). It excludes authored text, prompts, conversation bodies, tool arguments and
+results, private sources, credentials, absolute paths, and arbitrary `extra` fields. Artifact
+bodies require an explicit future opt-in. Export preserves recorded missingness and attribution;
+an import never recomputes a score or converts provider cost into billed spend. If a body is
+omitted, its checksum is a recorded reference, not a claim that the recipient verified it.
+
+Import should validate the bundle schema, finite measurement values, ID uniqueness, reference
+integrity, checksum syntax and supported versions before registering an inspection-only record
+with its original provenance. It must not execute a plan, contact a provider, or follow a
+reference from the payload. Equal canonical digest for the same ID is an idempotent success;
+a different digest for that ID is a conflict, with no overwrite, merge, or remint. Use atomic
+exclusive creation. For any later opt-in file payload, allow only canonical POSIX relative
+paths under a fresh staging directory, reject traversal, absolute paths, duplicate targets,
+links and special files, and verify bytes and size limits before publishing. Origin fields
+alone are self-reported; the trust policy for unsigned bundles (explicit local confirmation or
+an authenticated origin) needs review before import is exposed.
+
+### 12.4 Agent shell and job approvals [open]
+
+Use the configured workspace as the fixed working directory. UI chat stays workspace analysis of
+recorded runs; do not add eval-designer tools to it. The next launch tool should accept a structured suite, designer, split,
+and run specification, then delegate to the existing `JobManager` preflight and launch path.
+Present the resolved command, write scope, estimates or caps, and expected effects before a
+one-shot human confirmation; show the result via job events and use the returned ID for the job
+and Runs links. Do not turn a browser message into a shell endpoint. A future Bash tool needs
+OS-enforced file/process isolation, a scrubbed environment, no network by default, no inherited
+credentials, bounded output and runtime, and explicit writable roots for proposals. The existing
+Pi policy controls tool calls but is not an OS sandbox. Do not expand it on the strength of a
+command classifier alone. Destructive operations need separate human action, and overwriting a
+run or approval record remains prohibited. Changes to registered evaluation rules require human
+review and a new lock. Paid jobs need explicit USD and wall-time caps and an approval bound to
+those exact parameters before spawning.
 

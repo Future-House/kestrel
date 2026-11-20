@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 import kestrel.bench as bench
@@ -25,6 +26,45 @@ from kestrel.reports import render
 from tests.conftest import SUITE_DIR
 
 runner = CliRunner()
+
+
+def test_serve_default_workspace_and_ldp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import kestrel.api.__main__ as api_main
+    import kestrel.cli as cli
+
+    workspace = tmp_path / "workspace"
+    monkeypatch.setattr(cli, "DEFAULT_WORKSPACE", workspace)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(argv) or 0)
+    for _ in range(2):
+        result = runner.invoke(app, ["serve"])
+        assert result.exit_code == 0, result.output
+    assert (workspace / "workspace.yaml").is_file()
+    assert calls[0] == calls[1]
+    assert calls[0][-6:] == [
+        "--workspace",
+        str(workspace),
+        "--allow-writes",
+        "--chat",
+        "ldp",
+        "--allow-chat",
+    ]
+
+
+def test_serve_read_only_does_not_create_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import kestrel.api.__main__ as api_main
+    import kestrel.cli as cli
+
+    workspace = tmp_path / "workspace"
+    monkeypatch.setattr(cli, "DEFAULT_WORKSPACE", workspace)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(argv) or 0)
+    result = runner.invoke(app, ["serve", "--read-only"])
+    assert result.exit_code == 0, result.output
+    assert not workspace.exists()
+    assert "--chat" not in calls[0] and "--allow-writes" not in calls[0]
 
 
 @pytest.fixture(scope="module")
@@ -231,7 +271,16 @@ def test_cli_run_agent_exposes_aut_spend_cap():
     assert r.exit_code == 0
     assert "--max-usd" in r.output
     assert "--max-wall-s" in r.output
-    assert "--stop-if-usage-unposted" in r.output
+    command = get_command(app).commands["run-agent"]
+    options = {opt for param in command.params for opt in param.opts}
+    assert {
+        "--stop-if-usage-unposted", "--cancel-when-child", "--max-children",
+        "--span-addendum", "--repeats", "--out-dir",
+    } <= options
+    with command.make_context(
+        "run-agent", ["--artifact", "unused.json", "--stop-if-usage-unposted"]
+    ) as ctx:
+        assert ctx.params["stop_if_usage_unposted"] is True
 
 
 @pytest.mark.parametrize("kind", ["run", "agent-runs-manifest"])

@@ -1,8 +1,10 @@
 """Raw complete-log sink for a Kosmos/Aries chat session.
 
 Writes whatever the Edison GET-family returns as JSON. Does not invent pipeline stages,
-DTO pass labels, or traces. A 403/404 is recorded in ``manifest.json``; nothing is
-synthesized from artifacts. Unit tests pass a fake client (no ``edison-client`` import).
+DTO pass labels, child-span roles, or traces. Child ``kestrel.child_span/v1`` records are
+emitted by the AUT (``spans.jsonl``), then counted on the manifest after harvest. A
+403/404 is recorded in ``manifest.json``; nothing is synthesized from artifacts. Unit
+tests pass a fake client (no ``edison-client`` import).
 """
 
 from __future__ import annotations
@@ -11,10 +13,12 @@ import json
 import re
 from collections import Counter
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import UUID
 
 from kestrel.integrations.edison_usage import execution_type_arg
+from kestrel.usage.spans import unique_executions, unique_known_usd
 
 _STATUS_RE = re.compile(r"\b([45]\d\d)\b")
 
@@ -33,7 +37,7 @@ def dump_jsonable(obj: Any) -> Any:
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
     if hasattr(obj, "model_dump"):
-        return obj.model_dump(mode="json")
+        return dump_jsonable(obj.model_dump(mode="json"))
     if isinstance(obj, UUID):
         return str(obj)
     if isinstance(obj, dict):
@@ -48,7 +52,18 @@ def dump_jsonable(obj: Any) -> Any:
 def write_json(path: Path, obj: Any) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(dump_jsonable(obj), indent=2, default=str)
-    path.write_text(text, encoding="utf-8")
+    if path.name.endswith(".history.json"):
+        # Readers map published history files; replace the inode rather than truncating it.
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+            staged = Path(temp.name)
+            try:
+                temp.write(text)
+                temp.close()
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+    else:
+        path.write_text(text, encoding="utf-8")
     return path.stat().st_size
 
 
@@ -89,9 +104,13 @@ def _call(op: str, fn: Any, *args: Any, **kwargs: Any) -> tuple[int, Any, str | 
         return http_status(exc) or 0, None, f"{type(exc).__name__}: {exc}"
 
 
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
 def _executions(usage: Any) -> list[dict[str, Any]]:
     rows = []
-    for ex in getattr(usage, "executions", None) or []:
+    for ex in _field(usage, "executions") or []:
         if isinstance(ex, dict):
             eid = as_id(ex.get("execution_id"))
             rows.append(
@@ -122,13 +141,17 @@ def usage_has_posted(usage: Any) -> bool:
     """True when SESSION usage is past mid-run zeros (not an invoice)."""
     if usage is None:
         return False
-    parent = getattr(usage, "cost_usd", None)
-    child = getattr(usage, "subagent_cost_usd", None)
+    def field(name: str) -> Any:
+        return usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+
+    parent = field("cost_usd")
+    child = field("subagent_cost_usd")
     if isinstance(parent, (int, float)) and parent != 0:
         return True
     if isinstance(child, (int, float)) and child != 0:
         return True
-    rows = list(getattr(usage, "executions", None) or [])
+    raw_rows = field("executions")
+    rows = raw_rows if isinstance(raw_rows, (list, tuple)) else []
     if len(rows) > 1:
         return True
     for ex in rows:
@@ -138,12 +161,105 @@ def usage_has_posted(usage: Any) -> bool:
     return False
 
 
+def posted_session_and_project_usd(
+    usage: Any, *, session_id: str, project_child_ids: list[str] | set[str]
+) -> dict[str, Any]:
+    """Count only the requested session and unique, project-listed child executions."""
+    rows = unique_executions(usage)
+    kids = set(project_child_ids) - {session_id}
+    scoped = [
+        row for eid, row in rows.items()
+        if eid in kids and (row.get("execution_type") or "").lower() != SESSION_USAGE_TYPE
+    ]
+    requested = as_id(_field(usage, "execution_id"))
+    parent = _field(usage, "cost_usd") if requested in (None, session_id) else None
+    if parent is None:
+        parent = rows.get(session_id, {}).get("cost_usd")
+    session_usd = float(parent) if parent is not None else None
+    child_usd = unique_known_usd(scoped)
+    # Persona-tree activity alone does not show that scoped spend has posted.
+    posted = bool(session_usd or child_usd or (
+        requested in (None, session_id)
+        and any(_field(usage, f) for f in ("input_token_count", "completion_token_count"))
+    ))
+    total = (session_usd or 0.0) + child_usd if posted else None
+    return {
+        "usage_posted": posted,
+        "posted_session_usd": session_usd if posted else None,
+        "posted_project_children_usd": child_usd if posted else None,
+        "posted_total_usd": total,
+        "posted_usd_is_lower_bound": True,
+        "current_spend": total,
+        "note": "Posted USD is a lower bound on provider-observed cost. subagent_* is excluded.",
+    }
+
+
 def _messages(conv: Any) -> list[Any]:
     if conv is None:
         return []
     if isinstance(conv, dict):
         return list(conv.get("messages") or [])
     return list(getattr(conv, "messages", None) or [])
+
+
+def _full_conversation(client: Any, session_id: Any) -> dict[str, Any]:
+    # SDKs may resolve continuation/offset pages internally. Follow any cursor
+    # still present on the returned page using Edison's wire parameter names.
+    getter = client.get_conversation
+    try:
+        first = dump_jsonable(getter(session_id, limit=None))
+    except TypeError as exc:
+        if "unexpected" not in str(exc) or "limit" not in str(exc):
+            raise
+        first = dump_jsonable(getter(session_id))
+    page = first
+    pages = [_messages(page)]
+    seen_cursors = set()
+    while page.get("has_more") or page.get("continuation_cursor"):
+        cursor = page.get("continuation_cursor")
+        if cursor:
+            key = (cursor["message_id"], cursor["block_index"])
+            if key in seen_cursors:
+                raise ValueError("Edison repeated a conversation continuation cursor")
+            seen_cursors.add(key)
+            factory = getattr(client, "get_client", None)
+            http = factory() if callable(factory) else client.client
+            resp = http.get(
+                f"/v0.1/conversations/{session_id}",
+                params={"continuation_message_id": key[0], "continuation_block_index": key[1]},
+            )
+            resp.raise_for_status()
+            page = dump_jsonable(resp.json())
+        else:
+            page = dump_jsonable(getter(session_id, limit=50, offset=sum(map(len, pages))))
+        messages = _messages(page)
+        if not messages or (not cursor and messages == pages[-1]):
+            raise ValueError("Edison conversation pagination did not advance")
+        pages.append(messages)
+    # Edison returns its newest page first, with messages in chronological order on each page.
+    messages = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for batch in reversed(pages):
+        for message in batch:
+            mid = as_id(_field(message, "message_id"))
+            prior = by_id.get(mid) if mid else None
+            if prior is None:
+                messages.append(message)
+                if mid:
+                    by_id[mid] = message
+            elif (
+                isinstance(prior.get("content"), list)
+                and isinstance(message.get("content"), list)
+                and prior.get("content_block_end") is not None
+                and prior["content_block_end"] == message.get("content_block_start")
+            ):
+                # A continuation can split one message across content-block ranges.
+                prior["content"].extend(message["content"])
+                prior["content_block_end"] = message.get("content_block_end")
+    return {**first, "messages": messages, "has_more": False, "continuation_cursor": None}
+
+
+_CHILD_DISPATCH_TOOLS = frozenset({"send_message", "wait_for_subagents"})
 
 
 def tool_name_counts(conv: Any) -> dict[str, int]:
@@ -162,6 +278,37 @@ def tool_name_counts(conv: Any) -> dict[str, int]:
             if tname:
                 counts[str(tname)] += 1
     return dict(counts)
+
+
+def unanswered_child_dispatch(conv: Any) -> bool:
+    """True when send_message / wait_for_subagents still lack a tool result."""
+    pending: Counter[str] = Counter()
+    for msg in _messages(conv):
+        data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
+        raw = data.get("tool_calls") or []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+            tname = item.get("name") or fn.get("name")
+            if tname in _CHILD_DISPATCH_TOOLS:
+                pending[str(tname)] += 1
+        name = data.get("name")
+        if data.get("role") == "tool" and name in _CHILD_DISPATCH_TOOLS and pending[str(name)]:
+            pending[str(name)] -= 1
+    return any(pending.values())
+
+
+def assistant_turn_stopped(conv: Any) -> bool:
+    """True when the last message is assistant text with no pending tool_calls."""
+    msgs = _messages(conv)
+    if not msgs:
+        return False
+    last = msgs[-1]
+    data = last.model_dump() if hasattr(last, "model_dump") else dict(last)
+    if data.get("role") != "assistant":
+        return False
+    return not (data.get("tool_calls") or [])
 
 
 def file_name_prefixes(payload: Any, *, n: int = 40) -> list[str]:
@@ -311,6 +458,15 @@ def _row_task_id(row: Any) -> str | None:
     )
 
 
+def list_project_tasks(
+    client: Any, project_id: str
+) -> tuple[int, list[Any], list[dict[str, Any]]]:
+    """Paginated ``get_tasks(project_id=)``. This project only; never org-wide."""
+    if not project_id:
+        raise ValueError("project_id is required for get_tasks")
+    return _page_get_tasks(client, project_id)
+
+
 def _page_get_tasks(client: Any, project_id: str) -> tuple[int, list[Any], list[dict[str, Any]]]:
     getter = getattr(client, "get_tasks", None)
     errors: list[dict[str, Any]] = []
@@ -397,6 +553,12 @@ def _search_entry_id(row: Any) -> str | None:
     return as_id(dumped.get("id") or dumped.get("data_storage_id") or dumped.get("entry_id"))
 
 
+def _attempt_looks_stopped(attempt: dict[str, Any]) -> bool:
+    return attempt.get("op") == "cancel_task" and str(
+        attempt.get("status_after") or ""
+    ).lower() in {"cancelled", "interrupted"}
+
+
 def harvest_kosmos_session(
     client: Any,
     dest: Path,
@@ -462,10 +624,7 @@ def harvest_kosmos_session(
     else:
         record("usage_session.json", usage)
 
-    conv_fn = getattr(client, "get_conversation", None)
-    code, conv, err = _call("get_conversation", conv_fn, sid, limit=None)
-    if err and "unexpected" in err.lower() and "limit" in err.lower():
-        code, conv, err = _call("get_conversation", conv_fn, sid)
+    code, conv, err = _call("get_conversation", _full_conversation, client, sid)
     status_codes["conversation"] = code or None
     if err:
         note_err("get_conversation", session_id, code, err)
@@ -497,7 +656,7 @@ def harvest_kosmos_session(
             record("project_tasks.json", trows)
         for trow in trows:
             tid = _row_task_id(trow)
-            if tid:
+            if tid and _payload_project_id(trow) in (None, project_id):
                 project_task_ids.append(tid)
                 seen_ids.setdefault(tid, None)
         disc_fn = getattr(client, "list_discoveries_for_project", None)
@@ -590,8 +749,16 @@ def harvest_kosmos_session(
                 record(f"files/project_entries/{eid}.json", entry)
                 n_project_bodies += 1
 
-    usd_parent = getattr(usage, "cost_usd", None) if usage is not None else None
-    usd_child = getattr(usage, "subagent_cost_usd", None) if usage is not None else None
+    usd_parent = _field(usage, "cost_usd")
+    usd_child = _field(usage, "subagent_cost_usd")
+    this_project = [
+        eid
+        for eid in project_task_ids
+        if eid and eid != session_id and eid not in foreign_ids
+    ]
+    spend = posted_session_and_project_usd(
+        usage, session_id=session_id, project_child_ids=this_project
+    )
     msgs = _messages(conv)
     seen_pref: set[str] = set()
     pref_out: list[str] = []
@@ -603,14 +770,13 @@ def harvest_kosmos_session(
     cancel_block = {
         "attempts": cancel_attempts or [],
         "n_attempts": len(cancel_attempts or []),
-        "observed_stop": any(
-            a.get("returned") is True or str(a.get("status_after") or "").lower() == "cancelled"
-            for a in (cancel_attempts or [])
-        ),
+        "observed_stop": any(_attempt_looks_stopped(a) for a in (cancel_attempts or [])),
         "note": (
-            "cancel_task is POST /v0.1/trajectories/{id}/cancel. Session-id cancel is "
-            "expected to 404. Polling cannot abort an in-flight token stream. Do not "
-            "treat a 200 POST as a confirmed provider stop unless status becomes cancelled."
+            "Aries stop is POST /v0.1/chat/{session_id}/interrupt (Crow-UI stop). "
+            "cancel_task is POST /v0.1/trajectories/{id}/cancel for this-project children. "
+            "Session-id cancel_task 404s and is not used. Polling cannot abort an in-flight "
+            "token stream. observed_stop denotes a child trajectory reported as cancelled "
+            "or interrupted; it does not confirm an Aries session stop."
         ),
     }
 
@@ -639,7 +805,12 @@ def harvest_kosmos_session(
         "cost_usd": {
             "requested": usd_parent,
             "subagent": usd_child,
+            "subagent_scope": "persona_tree_remainder_not_this_session",
+            "session_and_this_project": spend["posted_total_usd"],
+            "this_project_children": spend["posted_project_children_usd"],
+            "posted_usd_is_lower_bound": True,
             "kind": "provider_observed",
+            "executions_scope": "raw_provider_usage_tree",
             "executions": [
                 {
                     "execution_id": r.get("execution_id"),
@@ -655,11 +826,12 @@ def harvest_kosmos_session(
         "paths": [*rel_paths, "manifest.json"],
         "errors": errors,
         "notes": (
-            "Raw Edison GET dump. Field names are the platform's. subagent_* / child "
-            "execution_ids are the usage tree remainder, not proven descendants. "
-            "cost_usd is provider_observed, not an invoice. Cached/reasoning absent. "
-            "get_tasks(project_id=) is this project only, not org-wide. "
-            "get_task default is last-state (history=False)."
+            "Raw Edison GET dump. Field names are the platform's. subagent_* is the "
+            "persona/project tree remainder, not this session, and is not AUT cost. "
+            "session_and_this_project is unique execution_id USD for this Aries session "
+            "plus get_tasks(project_id) children. cost_usd is provider_observed, not an "
+            "invoice. Cached/reasoning absent. get_tasks(project_id=) is this project "
+            "only, not org-wide. get_task default is last-state (history=False)."
         ),
     }
     if extra_manifest:

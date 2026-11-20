@@ -13,6 +13,7 @@ from pydantic import Field, model_validator
 from kestrel.datasets.pool import TaskPool, load_pool
 from kestrel.models import AgentSpec, DataProvenance, DesignRequest, Split
 from kestrel.models.common import StrictModel
+from kestrel.models.handoff import StageGraph, load_stage_graph
 from kestrel.variants.models import Variant
 
 _DEPRECATED_KEYS = {"baselines": "designers", "mutations": "variants"}
@@ -29,9 +30,7 @@ MutationRef = VariantRef  # deprecated alias
 
 
 class AgentConfig(StrictModel):
-    kind: str = Field(
-        description="'toy', 'edison', 'kosmos', or 'python:<module>:<factory>'"
-    )
+    kind: str = Field(description="'toy', 'edison', 'kosmos', or 'python:<module>:<factory>'")
     kwargs: dict = Field(
         default_factory=dict,
         description=(
@@ -63,6 +62,17 @@ class SuiteManifest(StrictModel):
         default=0.1,
         description="Pre-declared minimum |effect| (mean score change) to call a variant detected.",
     )
+    stage_graph: str | None = Field(
+        default=None,
+        description="Optional sibling YAML (kestrel.stage_graph/v1). Null means no stages.",
+    )
+    epsilon: float | None = Field(
+        default=None,
+        description=(
+            "Quality margin for non-inferiority (candidate >= reference - epsilon). "
+            "No silent default of 0; omit this key when not using the splice loop."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -92,6 +102,7 @@ class Suite:
         pools: dict[str, TaskPool],
         case_files: dict[str, Path],
         agent_spec: AgentSpec | None = None,
+        stage_graph: StageGraph | None = None,
     ):
         self.root = root
         self.manifest = manifest
@@ -99,6 +110,7 @@ class Suite:
         self.pools = pools
         self.case_files = case_files
         self.agent_spec = agent_spec
+        self.stage_graph = stage_graph
 
     def select(self, split: str = "all", case_ids: list[str] | None = None) -> list[DesignRequest]:
         out = self.cases
@@ -194,4 +206,9 @@ def load_suite(root: str | Path) -> Suite:
         _check_provenance(manifest, f"pool {rel}", pool.provenance)
         pool.path = rel  # keep artifacts portable across machines
         pools[pool.pool_id] = pool
-    return Suite(root, manifest, cases, pools, case_files, agent_spec=spec)
+    graph = None
+    if manifest.stage_graph:
+        graph = load_stage_graph(root / manifest.stage_graph)
+        if graph.epsilon is None and manifest.epsilon is not None:
+            graph = graph.model_copy(update={"epsilon": manifest.epsilon})
+    return Suite(root, manifest, cases, pools, case_files, agent_spec=spec, stage_graph=graph)

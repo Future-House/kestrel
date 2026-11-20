@@ -23,6 +23,28 @@ from kestrel.api.workspace import READABLE_TOP, Workspace
 TRACKED_SUFFIXES = {".yaml", ".yml", ".json", ".jsonl", ".md"}
 
 
+async def next_event(
+    queue: asyncio.Queue[dict[str, Any]], shutdown: asyncio.Event, timeout: float
+) -> dict[str, Any] | None:
+    """Wait for an event, a heartbeat deadline, or server shutdown."""
+    get = asyncio.create_task(queue.get())
+    stop = asyncio.create_task(shutdown.wait())
+    try:
+        done, _ = await asyncio.wait(
+            (get, stop), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop in done:
+            return None
+        if get in done:
+            return get.result()
+        raise TimeoutError
+    finally:
+        for task in (get, stop):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(get, stop, return_exceptions=True)
+
+
 class EventBus:
     """Thread-safe fan-out to asyncio subscribers (each bound to its own loop)."""
 

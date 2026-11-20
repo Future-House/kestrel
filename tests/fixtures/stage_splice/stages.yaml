@@ -1,0 +1,18 @@
+schema_version: kestrel.stage_graph/v1
+epsilon: 0.05
+reference_run: null
+resource:
+  - cost
+  - elapsed_seconds
+freeze_dir: data/handoff_freeze
+stages:
+  - stage_id: stage_a
+    artifact: artifacts/stage_a.json
+    consumes: []
+    produces:
+      - ledger.json
+  - stage_id: stage_b
+    artifact: artifacts/stage_b.json
+    consumes:
+      - ledger.json
+    produces: []
