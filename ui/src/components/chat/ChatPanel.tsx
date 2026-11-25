@@ -55,8 +55,7 @@ export function chatLiveAllowed(chat: UseChat, workspace: boolean): boolean {
   );
 }
 
-const PLACEHOLDER =
-  'Ask about a run or its results (Enter to send, Shift+Enter for a new line)';
+const PLACEHOLDER = 'Ask about a run or its results (Enter to send, Shift+Enter for a new line)';
 
 function composeMessage(draft: string, paths: string[]): string {
   const text = draft.trim();
@@ -278,19 +277,29 @@ export function ChatPanelView({ chat, workspace = true }: { chat: UseChat; works
         aria-relevant="additions text"
         // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- scrollable region must be keyboard-focusable
         tabIndex={0}
-        className="min-h-0 flex-1 space-y-2 overflow-auto rounded-md border p-2 [scrollbar-color:var(--muted-foreground)_var(--card)]"
+        className="min-h-0 flex-1 [scrollbar-color:var(--muted-foreground)_var(--card)] space-y-2 overflow-auto rounded-md border p-2"
       >
         {state.items.map(item => {
-          const waiting = item.kind === 'user' && state.busy && !state.items.some(
-            candidate => candidate.turnId === item.turnId &&
-              (candidate.kind === 'tool' || candidate.kind === 'assistant' || candidate.kind === 'turn_end')
-          );
+          const waiting =
+            item.kind === 'user' &&
+            state.busy &&
+            !state.items.some(
+              candidate =>
+                candidate.turnId === item.turnId &&
+                (candidate.kind === 'tool' ||
+                  candidate.kind === 'assistant' ||
+                  candidate.kind === 'turn_end')
+            );
           return (
             <Fragment key={item.key}>
               <ChatItemView item={item} onRespond={(id, d) => void chat.respond(id, d)} />
               {waiting ? (
-                <li className="rounded-md border bg-muted/40 px-3 py-2 text-xs">
-                  <span role="status" aria-label="Assistant is working" className="inline-block size-4 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent motion-reduce:animate-none" />
+                <li className="flex items-center px-1 py-1">
+                  <span
+                    role="status"
+                    aria-label="Assistant is working"
+                    className="inline-block size-4 animate-spin rounded-full border-2 border-muted-foreground border-t-transparent motion-reduce:animate-none"
+                  />
                 </li>
               ) : null}
             </Fragment>
@@ -337,7 +346,7 @@ export function ChatPanelView({ chat, workspace = true }: { chat: UseChat; works
           <Textarea
             id="chat-input"
             rows={3}
-            className="min-w-0 flex-1 placeholder:text-muted-foreground/60 [scrollbar-color:var(--muted-foreground)_var(--card)]"
+            className="min-w-0 flex-1 [scrollbar-color:var(--muted-foreground)_var(--card)] placeholder:text-muted-foreground/60"
             value={draft}
             placeholder={
               state.busy

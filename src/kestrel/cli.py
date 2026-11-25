@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -49,7 +50,7 @@ recipe_app = typer.Typer(
     help="Recipes: replayable build descriptions (no agent, no model).", no_args_is_help=True
 )
 review_app = typer.Typer(
-    help="Scientist review gate for recipe-built artifacts.", no_args_is_help=True
+    help="Expert review packages, submissions, and recipe approval.", no_args_is_help=True
 )
 workspace_app = typer.Typer(
     help="Workspaces: where a scientist's suites, runs, and history live.", no_args_is_help=True
@@ -986,6 +987,10 @@ def run_agent(
                 for dest in write_dirs:
                     dest.mkdir(parents=True, exist_ok=True)
                     (dest / name).write_text(payload, encoding="utf-8")
+                if catalog_dir is not None:
+                    inputs = catalog_dir / "inputs"
+                    inputs.mkdir(exist_ok=True)
+                    (inputs / name).write_text(art.model_dump_json(), encoding="utf-8")
                 result_path = (catalog_dir or out_dir) / name
             items.append(
                 item_from_result(
@@ -1485,7 +1490,103 @@ def recipe_replay(
         typer.echo(f"  OPEN   {x}")
 
 
-# ============================================================== review gate
+# ============================================================== expert review
+
+
+@contextmanager
+def _review_store(runs_dir: Path, harvest_root: Path | None = None):
+    from kestrel.api.store import NotFound, RunStore, SchemaDrift
+    from kestrel.reviews.evidence import ReviewError
+    from kestrel.reviews.service import Reviews
+
+    try:
+        yield Reviews(RunStore(runs_dir), harvest_root)
+    except (ReviewError, NotFound, SchemaDrift, ValueError, OSError) as exc:
+        typer.echo(f"Review failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+
+
+@review_app.command("export")
+def review_export(
+    run_id: str,
+    rubric: Annotated[Path, typer.Option(help="Versioned study rubric JSON.")],
+    out: Annotated[Path, typer.Option(help="New ZIP path.")],
+    mode: Annotated[str, typer.Option(help="lite or verbose.")] = "lite",
+    evidence: Annotated[Path | None, typer.Option(help="Evidence selection JSON.")] = None,
+    allow_draft: bool = False,
+    runs_dir: Path = Path(RUNS_DIR),
+    harvest_root: Path | None = None,
+) -> None:
+    """Export a workbook and referenced evidence for one stored run."""
+    from kestrel.reviews.models import EvidenceSelection, Rubric, read_json
+
+    if mode not in {"lite", "verbose"}:
+        raise typer.BadParameter("expected lite or verbose", param_hint="--mode")
+    with _review_store(runs_dir, harvest_root) as reviews:
+        if out.exists() or out.is_symlink() or not out.parent.is_dir():
+            raise ValueError("ZIP path must be new and its parent directory must exist")
+        rb = Rubric.model_validate(read_json(rubric.read_bytes()))
+        selection = EvidenceSelection.model_validate(
+            read_json(evidence.read_bytes()) if evidence else {}
+        )
+        key, data = reviews.export(run_id, mode, rb, selection, allow_draft=allow_draft)
+        with out.open("xb") as target:
+            target.write(data)
+        typer.echo(json.dumps({"export_id": key, "path": str(out)}))
+
+
+@review_app.command("import")
+def review_import(
+    workbook: Path,
+    confirm: Annotated[str | None, typer.Option(help="Token from the import preview.")] = None,
+    runs_dir: Path = Path(RUNS_DIR),
+    harvest_root: Path | None = None,
+) -> None:
+    """Preview a workbook, or save it after confirmation."""
+    from kestrel.reviews.workbook import MAX_WORKBOOK
+
+    with _review_store(runs_dir, harvest_root) as reviews:
+        with workbook.open("rb") as source:
+            data = source.read(MAX_WORKBOOK + 1)
+        result = reviews.confirm(data, confirm) if confirm else reviews.preview(data)
+        typer.echo(json.dumps(result, indent=2))
+        if result["errors"]:
+            raise typer.Exit(1)
+
+
+@review_app.command("summary")
+def review_summary(study: str, version: str, runs_dir: Path = Path(RUNS_DIR)) -> None:
+    """Summarize item-level responses and list submission revisions."""
+    with _review_store(runs_dir) as reviews:
+        typer.echo(json.dumps(reviews.summary(study, version), indent=2))
+
+
+@review_app.command("submission")
+def review_submission(submission_id: str, runs_dir: Path = Path(RUNS_DIR)) -> None:
+    """Read a stored human or model submission, including superseded revisions."""
+    with _review_store(runs_dir) as reviews:
+        typer.echo(json.dumps(reviews.submission(submission_id), indent=2))
+
+
+@review_app.command("judge")
+def review_judge(
+    export_id: str,
+    replay: Annotated[Path, typer.Option(help="Directory of recorded prompt-SHA response files.")],
+    model: Annotated[str, typer.Option(help="Model identifier for the recorded responses.")],
+    runs_dir: Path = Path(RUNS_DIR),
+    harvest_root: Path | None = None,
+) -> None:
+    """Judge an approved export using locally recorded model responses."""
+    from kestrel.designers.generic_llm import ReplayLLMClient
+    from kestrel.reviews.judge import judge
+
+    with _review_store(runs_dir, harvest_root) as reviews:
+        if not replay.is_dir():
+            raise ValueError("replay directory does not exist")
+        typer.echo(json.dumps(judge(reviews, export_id, ReplayLLMClient(replay, model)), indent=2))
+
+
+# ============================================================== recipe review gate
 
 
 @review_app.command("show")

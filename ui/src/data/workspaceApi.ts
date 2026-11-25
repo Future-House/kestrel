@@ -112,14 +112,14 @@ async function raise(res: Response, what: string): Promise<never> {
     if (b.success) throw new RefusedError(b.data.error, b.data.detail);
   }
   const d = ApiErrorBody.safeParse(raw);
-  throw new ApiUnavailableError(`HTTP ${res.status}${d.success ? `: ${d.data.error}` : ''}`);
+  throw new ApiUnavailableError(`HTTP ${res.status}${d.success ? `: ${d.data.detail ?? d.data.error}` : ''}`);
 }
 
-async function send(
+async function request(
   path: string,
   what: string,
   init: RequestInit & { signal?: AbortSignal }
-): Promise<unknown> {
+): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(path, init);
@@ -128,6 +128,10 @@ async function send(
     throw new ApiUnavailableError(err instanceof Error ? err.message : String(err));
   }
   if (!res.ok) return raise(res, what);
+  return res;
+}
+
+async function json(res: Response, what: string): Promise<unknown> {
   try {
     return await res.json();
   } catch {
@@ -135,8 +139,8 @@ async function send(
   }
 }
 
-const get = (path: string, what: string, signal?: AbortSignal) =>
-  send(path, what, { signal, headers: { Accept: 'application/json' } });
+const get = async (path: string, what: string, signal?: AbortSignal) =>
+  json(await request(path, what, { signal, headers: { Accept: 'application/json' } }), what);
 
 // ---------------------------------------------------------------- session / token
 let cachedSession: Promise<SessionT> | null = null;
@@ -155,9 +159,9 @@ export function resetSessionCache(): void {
   cachedSession = null;
 }
 
-export async function post(path: string, what: string, body: unknown): Promise<unknown> {
+export async function postResponse(path: string, what: string, body: unknown): Promise<Response> {
   const { csrf_token } = await fetchSession();
-  return send(path, what, {
+  return request(path, what, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -166,6 +170,10 @@ export async function post(path: string, what: string, body: unknown): Promise<u
     },
     body: JSON.stringify(body),
   });
+}
+
+export async function post(path: string, what: string, body: unknown): Promise<unknown> {
+  return json(await postResponse(path, what, body), what);
 }
 
 // ---------------------------------------------------------------- reads

@@ -38,6 +38,7 @@ from kestrel import __version__
 from kestrel.api.events import EventBus, WorkspaceWatcher, next_event
 from kestrel.api.paths import UnsafePath, check_id
 from kestrel.api.protocol import api_event_adapter
+from kestrel.api.routes_reviews import routes as review_routes
 from kestrel.api.run_review import batch_group, batch_results, kosmos_records, run_review
 from kestrel.api.schemas import API_VERSION, SUPPORTED_RUN_SCHEMAS
 from kestrel.api.service import ServiceError, WorkspaceService
@@ -47,6 +48,7 @@ from kestrel.api.workspace import Workspace, WorkspaceError
 from kestrel.integrations.trajectory_history import read_history_page
 from kestrel.models.common import ARTIFACT_SCHEMA_VERSION
 from kestrel.models.run import AGENT_RUNS_MANIFEST_SCHEMA_VERSION
+from kestrel.reviews.service import Reviews
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
 DEFAULT_DEV_ORIGINS = ("http://127.0.0.1:5173", "http://localhost:5173")
@@ -310,6 +312,8 @@ def create_app(settings: Settings) -> FastAPI:
             return run_review(store, run_id, usage.harvest_root)
         except SchemaDrift as exc:
             raise SchemaDrift(exc.file, ["run record failed validation"]) from None
+
+    app.include_router(review_routes(Reviews(store, usage.harvest_root), actor=settings.actor))
 
     @app.get("/api/runs/{run_id}/trajectory-history/{trajectory_id}")
     def trajectory_history(

@@ -125,7 +125,7 @@ def freeze_stage(
 
 
 def _attachment_entry(path: Path, name: str) -> dict[str, str]:
-    return {"path": str(path.resolve()), "name": name}
+    return {"path": str(path.resolve()), "name": name, "review_role": "handoff_context"}
 
 
 def attach_frozen_outputs(
@@ -133,7 +133,7 @@ def attach_frozen_outputs(
     outputs: Sequence[HandoffOutput],
     freeze_stage_dir: Path,
 ) -> EvaluationArtifact:
-    """Rewrite every task's ``context.attachments`` with frozen ``{path, name}`` pairs."""
+    """Attach frozen files to each task and mark them as handoff context for review."""
     freeze_stage_dir = Path(freeze_stage_dir)
     entries = []
     for item in outputs:

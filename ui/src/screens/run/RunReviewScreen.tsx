@@ -1,20 +1,21 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Button } from '@feathers/components/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@feathers/components/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@feathers/components/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@feathers/components/popover';
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from '@feathers/components/table';
-import { ChevronRight, Document as DocumentIcon, Download, Information } from '@feathers/icons';
+import {
+  ChevronRight,
+  Close,
+  Document as DocumentIcon,
+  ErrorFilled,
+  Information,
+} from '@feathers/icons';
 import { href } from '@/app/routing';
 import { useResource } from '@/app/useResource';
-import type { useRunReview } from '@/app/useRunReview';
+import { useRunReview } from '@/app/useRunReview';
 import { KeyValues, LoadingBlock, NotRecorded } from '@/components/Layout';
 import { LoadErrorPanel } from '@/components/LoadErrorPanel';
+import { ApiUnavailableError, DriftError, NotFoundError, WritesDisabledError } from '@/data';
 import { fetchRunCatalog, fetchTrajectoryHistory } from '@/data/api';
 import { fmtTraceValue } from '@/data/format';
 import {
@@ -30,13 +31,18 @@ import {
   type RunReview,
   type TraceMetric,
 } from '@/data/runReview';
+import {
+  ReviewTransferControls,
+  ReviewTransferStatus,
+  useReviewTransfer,
+} from './ReviewTransfer';
+import { NativeReview } from './NativeReview';
+
 type ActivityItem = NonNullable<ReviewNode['activity']>[number];
 
 type ReviewState = ReturnType<typeof useRunReview>;
 const recorded = (n: number | string | null | undefined) =>
   typeof n === 'number' ? fmtTraceValue(n) : (n ?? <NotRecorded />);
-const recordedText = (n: number | string | null | undefined) =>
-  typeof n === 'number' ? fmtTraceValue(n) : (n ?? '');
 const label = (n: ReviewNode) => `${n.kind}: ${n.label}`;
 type Row = ReviewRow;
 // One level is the 1.5rem control plus the 0.25rem gap, so a child row, including its
@@ -46,7 +52,6 @@ const tableMetricCols = [
   'Task grade',
   ...traceMetrics.filter(m => m !== 'Task grade'),
 ] as TraceMetric[];
-const tableHeaders = ['Record', 'Status', ...tableMetricCols];
 
 function BranchToggle({
   row,
@@ -76,11 +81,109 @@ function BranchToggle({
   );
 }
 
-export function RunReviewScreen({ runId, review }: { runId: string; review: ReviewState }) {
+function describePaneError(error: unknown): { message: string; detail?: string } {
+  if (error instanceof ApiUnavailableError) {
+    return {
+      message: 'Cannot reach the local Kestrel API',
+      detail: error.detail || 'Start it with python -m kestrel.api --runs-dir .kestrel/runs',
+    };
+  }
+  if (error instanceof DriftError) {
+    return {
+      message: `Schema mismatch in ${error.what}`,
+      detail: error.issues.slice(0, 5).join('; '),
+    };
+  }
+  if (error instanceof NotFoundError) {
+    return { message: error.message };
+  }
+  if (error instanceof WritesDisabledError) {
+    return { message: 'Server is read-only', detail: error.message };
+  }
+  return { message: error instanceof Error ? error.message : String(error) };
+}
+
+function PaneInlineError({
+  error,
+  onRetry,
+  onDismiss,
+}: {
+  error: unknown;
+  onRetry?: () => void;
+  onDismiss?: () => void;
+}) {
+  const { message, detail } = describePaneError(error);
+  const full = detail && detail !== message ? `${message}: ${detail}` : message;
+  return (
+    <div
+      role="alert"
+      title={full}
+      className="flex max-w-full min-w-0 items-center gap-1.5 rounded border border-k-bad/60 bg-card px-2 py-0.5 text-xs text-foreground"
+    >
+      <ErrorFilled className="size-3.5 shrink-0 text-k-bad" aria-hidden />
+      <span className="min-w-0 truncate font-medium">{message}</span>
+      {detail && detail !== message ? (
+        <span className="hidden min-w-0 truncate text-muted-foreground xl:inline">{detail}</span>
+      ) : null}
+      {onRetry ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-auto shrink-0 px-1.5 py-0.5 text-xs"
+          onClick={onRetry}
+        >
+          Retry
+        </Button>
+      ) : null}
+      {onDismiss ? (
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="size-5 shrink-0"
+          aria-label="Dismiss error"
+          title="Dismiss error"
+          onClick={onDismiss}
+        >
+          <Close className="size-3" aria-hidden />
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+export function RunReviewScreen({ runId }: { runId: string }) {
+  const [lite, setLite] = useState(false);
+  const [liteOpened, setLiteOpened] = useState(false);
+  const [verboseOpened, setVerboseOpened] = useState(false);
+  const [liteError, setLiteError] = useState<unknown>(null);
+  const review = useRunReview(lite ? null : runId);
+  const transfer = useReviewTransfer(runId, lite ? 'lite' : 'verbose');
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const allRows = nestedRows(review.data?.nodes ?? []);
   const rows = visibleRows(allRows, collapsed);
+  const position = rows.findIndex(row => row.node.id === review.active?.id);
+  const pinned = rows[position];
+  const returnFocus = useRef<HTMLElement | null>(null);
   const title = review.data?.nodes[0]?.label ?? runId;
+
+  const paneError: { error: unknown; onRetry?: () => void; onDismiss?: () => void } | null =
+    transfer.error
+      ? { error: transfer.error, onDismiss: transfer.clearError }
+      : lite
+        ? liteError
+          ? { error: liteError, onDismiss: () => setLiteError(null) }
+          : null
+        : review.error
+          ? { error: review.error, onRetry: review.reload }
+          : null;
+
+  function select(node: ReviewNode) {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setVerboseOpened(true);
+    review.select(node);
+  }
 
   function toggle(row: Row) {
     const id = row.node.id;
@@ -96,59 +199,101 @@ export function RunReviewScreen({ runId, review }: { runId: string; review: Revi
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      {review.data && (
-        <header className="flex min-w-0 shrink-0 items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-0.5">
+      <header className="flex min-w-0 shrink-0 flex-wrap items-center gap-2">
+        {(lite || review.data) && (
+          <div className="flex min-w-0 shrink items-center gap-0.5">
             <h1 className="min-w-0 truncate text-xl font-semibold" title={title}>
               {title}
             </h1>
-            <RunDetails review={review} />
+            {!lite && <RunDetails review={review} />}
           </div>
-        </header>
+        )}
+        <div className="flex min-w-0 flex-1 items-center justify-center">
+          {paneError ? (
+            <PaneInlineError
+              error={paneError.error}
+              onRetry={paneError.onRetry}
+              onDismiss={paneError.onDismiss}
+            />
+          ) : null}
+        </div>
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+          <ReviewTransferControls transfer={transfer} />
+          <div role="group" aria-label="Review view" className="flex gap-1">
+            <Button
+              size="sm"
+              variant={lite ? 'secondary' : 'ghost'}
+              aria-pressed={lite}
+              onClick={() => {
+                setLiteOpened(true);
+                setLite(true);
+              }}
+            >
+              Lite
+            </Button>
+            <Button
+              size="sm"
+              variant={!lite ? 'secondary' : 'ghost'}
+              aria-pressed={!lite}
+              onClick={() => setLite(false)}
+            >
+              Verbose
+            </Button>
+          </div>
+        </div>
+      </header>
+      <ReviewTransferStatus transfer={transfer} />
+      {liteOpened && (
+        <div hidden={!lite} className="min-h-0 flex-1 overflow-auto">
+          <NativeReview runId={runId} mode="lite" importRevision={transfer.importRevision} onError={setLiteError} />
+        </div>
       )}
-      {review.error ? (
-        <LoadErrorPanel error={review.error} onRetry={review.reload} />
-      ) : !review.data ? (
+      {!lite && (review.error ? null : !review.data ? (
         <LoadingBlock label="run review" />
       ) : (
-        <TraceTable
-          runId={runId}
-          rows={rows}
-          allRows={allRows}
-          collapsed={collapsed}
-          toggle={toggle}
-          active={review.active}
-          select={review.select}
-          clear={review.clear}
-        />
+        <TraceTable rows={rows} collapsed={collapsed} toggle={toggle} active={review.active}
+          select={select} clear={review.clear} />
+      ))}
+      {!lite && review.data && !pinned && (
+        <p className="shrink-0 text-sm text-muted-foreground">Select a trace record to inspect and review its evidence.</p>
+      )}
+      {verboseOpened && (
+        <NativeReview runId={runId} mode="verbose" importRevision={transfer.importRevision}
+          traceSelection={pinned && reviewSources(runId, pinned.node)}
+          frame={content => (
+            <Dialog open={!lite && !!pinned} onOpenChange={open => { if (!open) review.clear(); }}>
+              <DialogContent aria-describedby={undefined}
+                className="h-[90dvh] max-w-[calc(100%-1rem)] grid-rows-[auto_minmax(0,1fr)] gap-0 overflow-hidden p-0 sm:max-w-[90vw]"
+                onCloseAutoFocus={event => {
+                  event.preventDefault();
+                  returnFocus.current?.focus();
+                }}>
+                <header className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b p-4 pr-12">
+                  <div aria-live="polite" className="min-w-0 break-words">
+                    <DialogTitle>{pinned ? label(pinned.node) : 'Trace record'}</DialogTitle>
+                    <p className="text-sm text-muted-foreground">Trace {position + 1} of {rows.length}</p>
+                  </div>
+                  <div role="group" aria-label="Trace navigation" className="flex gap-1">
+                    <Button size="icon" variant="outline" aria-label="Previous trace" title="Previous trace"
+                      disabled={position <= 0} onClick={() => review.select(rows[position - 1]!.node)}>
+                      <ChevronRight className="rotate-180" aria-hidden />
+                    </Button>
+                    <Button size="icon" variant="outline" aria-label="Next trace" title="Next trace"
+                      disabled={position + 1 >= rows.length} onClick={() => review.select(rows[position + 1]!.node)}>
+                      <ChevronRight aria-hidden />
+                    </Button>
+                  </div>
+                </header>
+                <div key={pinned?.node.id} className="min-w-0 space-y-3 overflow-auto p-4">
+                  {pinned && <RecordDetails runId={runId} row={pinned} />}
+                  {content}
+                </div>
+              </DialogContent>
+            </Dialog>
+          )} />
       )}
     </div>
   );
-}
-
-function csvCell(value: string) {
-  return /[",\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
-}
-
-function tableRow(row: Row): string[] {
-  const { node, depth } = row;
-  return [
-    `${'  '.repeat(depth)}${label(node)}`,
-    recordedText(node.status),
-    ...tableMetricCols.map(m => recordedText(traceValue(node, m))),
-  ];
-}
-
-function exportTraceTable(runId: string, rows: Row[]) {
-  const body = [tableHeaders, ...rows.map(tableRow)]
-    .map(cells => cells.map(csvCell).join(','))
-    .join('\n');
-  const url = URL.createObjectURL(new Blob([body], { type: 'text/csv;charset=utf-8' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${runId}-trace.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 function activityText(subtree: readonly ReviewNode[]) {
@@ -225,42 +370,25 @@ function RunDetails({ review }: { review: ReviewState }) {
 }
 
 function TraceTable({
-  runId,
   rows,
-  allRows,
   collapsed,
   toggle,
   active,
   select,
   clear,
 }: {
-  runId: string;
   rows: Row[];
-  allRows: Row[];
   collapsed: ReadonlySet<string>;
   toggle: (row: Row) => void;
   active?: ReviewNode;
   select: ReviewState['select'];
   clear: ReviewState['clear'];
 }) {
-  const pinned = rows.find(row => row.node.id === active?.id);
   return (
     <section
       aria-label="Trace table"
       className="flex min-h-0 flex-1 flex-col gap-2 [--trace-high:#249bff] [--trace-low:var(--color-gray-600)] dark:[--trace-low:var(--color-gray-700)]"
     >
-      <div className="flex shrink-0 flex-wrap items-center gap-4">
-        <Button
-          size="icon"
-          variant="ghost"
-          className="ml-auto"
-          aria-label="Export table"
-          title="Export table"
-          onClick={() => exportTraceTable(runId, allRows)}
-        >
-          <Download aria-hidden />
-        </Button>
-      </div>
       <div className="min-h-0 flex-1 overflow-auto rounded border" aria-label="Trace records">
         <table className="w-full min-w-max caption-bottom text-sm">
           <TableHeader className="sticky top-0 z-10 bg-card">
@@ -282,7 +410,13 @@ function TraceTable({
                   key={node.id}
                   data-state={selected ? 'selected' : undefined}
                   className="cursor-pointer"
-                  onClick={() => (selected ? clear() : select(node))}
+                  onClick={event => {
+                    if (selected) clear();
+                    else {
+                      event.currentTarget.querySelector<HTMLButtonElement>('button[aria-pressed]')?.focus();
+                      select(node);
+                    }
+                  }}
                 >
                   <TableCell className="whitespace-normal">
                     <div
@@ -327,7 +461,6 @@ function TraceTable({
           </TableBody>
         </table>
       </div>
-      <RecordDialog key={pinned?.node.id} runId={runId} row={pinned} onClose={clear} />
     </section>
   );
 }
@@ -477,55 +610,71 @@ function HistoryPage({ runId, trajectoryId }: { runId: string; trajectoryId: str
   );
 }
 
-function RecordDialog({ runId, row, onClose }: { runId: string; row?: Row; onClose: () => void }) {
+function reviewSources(runId: string, node: ReviewNode) {
+  const sources = new Set<string>();
+  const contextSources = new Set<string>();
+  for (const evidence of node.evidence) {
+    // Match this row's own evidence, rather than binding an annotation to a child or enclosing message.
+    const ref = evidence.startsWith('agent_runs/')
+      ? `${runId}/${evidence}`
+      : evidence.replace(/^Kosmos\//, '');
+    if (/#\/results\/\d+$/.test(ref)) {
+      sources.add(`${ref}/response`);
+      sources.add(`${ref}/response/trace`);
+    } else if (!['execution', 'session', 'mentioned execution', 'tool_call'].includes(node.kind)
+      || /\/trajectories\/[^/]+\.json$/.test(ref)) {
+      sources.add(ref);
+      if (/\/trajectories\/[^/]+\.json$/.test(ref) && !ref.endsWith('.history.json')) {
+        sources.add(ref.replace(/\.json$/, '.history.json'));
+      }
+    } else {
+      const message = ref.match(/^(.*conversation\.json#\/messages\/\d+)(?:\/|$)/);
+      if (message) contextSources.add(message[1]!);
+    }
+  }
+  return { kind: node.kind, sources, contextSources };
+}
+
+function RecordDetails({ runId, row }: { runId: string; row: Row }) {
   const [showHistory, setShowHistory] = useState(false);
-  if (!row) return null;
   const history = row.node.history_trajectory_id;
   const items = recordActivity(row.node, row.subtree);
   const shown = items.slice(0, ACTIVITY_CAP);
   const conflicts = row.node.execution?.conflicts ?? [];
   return (
-    <Dialog open onOpenChange={open => !open && onClose()}>
-      <DialogContent className="flex max-h-[min(40rem,85vh)] max-w-2xl flex-col gap-3 overflow-hidden sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>{label(row.node)}</DialogTitle>
-          <DialogDescription>
-            Messages, tool calls, and agent output for this record.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="min-h-0 flex-1 space-y-3 overflow-auto text-sm">
-          {conflicts.length > 0 && <p>Conflicting usage observations: {conflicts.join(', ')}.</p>}
-          {history && (
-            <Button size="sm" variant="outline" onClick={() => setShowHistory(!showHistory)}>
-              {showHistory ? 'Hide saved history' : 'View saved history'}
-            </Button>
-          )}
-          {history && showHistory && <HistoryPage runId={runId} trajectoryId={history} />}
-          {shown.length === 0 ? (
-            <p className="text-muted-foreground">
-              No message, tool call, or agent output is attached to this record.
-            </p>
-          ) : (
-            <ol className="space-y-3">
-              {shown.map((item, i) => (
-                <li key={i} className="min-w-0">
-                  <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                    {activityHeading(item)}
-                  </p>
-                  <pre className="mt-1 font-mono text-xs break-words whitespace-pre-wrap">
-                    {item.text}
-                  </pre>
-                </li>
-              ))}
-            </ol>
-          )}
-          {items.length > shown.length && (
-            <p className="text-muted-foreground">
-              {items.length - shown.length} further steps are on child rows.
-            </p>
-          )}
-        </div>
-      </DialogContent>
-    </Dialog>
+    <section aria-label="Recorded trace activity" className="min-w-0 space-y-2 text-sm">
+      <div className="space-y-3">
+        {conflicts.length > 0 && <p>Conflicting usage observations: {conflicts.join(', ')}.</p>}
+        {history && (
+          <Button size="sm" variant="outline" onClick={() => setShowHistory(!showHistory)}>
+            {showHistory ? 'Hide saved history' : 'View saved history'}
+          </Button>
+        )}
+        {history && showHistory && <HistoryPage runId={runId} trajectoryId={history} />}
+        {shown.length === 0 ? (
+          <p className="text-muted-foreground">
+            No message, tool call, or agent output is attached to this record.
+          </p>
+        ) : (
+          <ol className="space-y-3">
+            {shown.map((item, i) => (
+              <li key={i} className="min-w-0">
+                <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                  {activityHeading(item)}
+                </p>
+                <pre className="mt-1 font-mono text-xs break-words whitespace-pre-wrap">
+                  {item.text}
+                </pre>
+              </li>
+            ))}
+          </ol>
+        )}
+        {items.length > shown.length && (
+          <p className="text-muted-foreground">
+            {items.length - shown.length} further steps are on child rows.
+          </p>
+        )}
+      </div>
+    </section>
   );
 }

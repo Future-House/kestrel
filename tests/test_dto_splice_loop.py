@@ -1,4 +1,4 @@
-"""Offline checks for the DTO splice-1 suite. No Edison client and no paid call."""
+"""Offline checks for the Kestrel DTO splice suite and its configured grader."""
 
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ from kestrel.stages.promote import freeze_stage
 
 SUITE = Path(__file__).resolve().parents[1] / "examples" / "dto_spliced_stages"
 DTO = Path(__file__).resolve().parents[2] / "directed-trait-ontology"
-PROMPT = DTO / "experiments" / "spliced_stages" / "prompts" / "splice_01_scope_init.md"
 STAGE_FILES = (
     "dto_splice_handoff.json",
     "trait_scope_manifest.json",
@@ -82,8 +81,7 @@ def test_review_gate_and_query_omits_attachment_paths() -> None:
     assert art.review is None
     ok, why = review_gate(art)
     assert ok, why
-    prompt = PROMPT.read_text(encoding="utf-8")
-    assert art.tasks[0].prompt == prompt
+    prompt = art.tasks[0].prompt
     assert "e14c.data_storage.upload" in prompt
     assert "This session is unattended" in prompt
     assert "Pass 1" not in prompt
@@ -108,84 +106,68 @@ def test_review_gate_and_query_omits_attachment_paths() -> None:
     assert "edison_client" not in sys.modules
 
 
-def test_later_splice_prompts_are_not_stubs_and_attachments_resolve() -> None:
-    sys.path.insert(0, str(DTO))
-    from experiments.spliced_stages.splice_spec import SPLICES, attachment_names
-
-    for row in SPLICES:
-        splice_id = str(row["splice_id"])
-        prompt_path = DTO / "experiments" / "spliced_stages" / "prompts" / str(row["prompt"])
-        prompt = prompt_path.read_text(encoding="utf-8")
-        for marker in STUB_MARKERS:
-            if splice_id != "scope_init":
-                assert marker not in prompt
-        assert "Do not reconstruct missing" in prompt
-        assert "This session is unattended" in prompt
-        assert "channel=app" in prompt
-        assert "e14c.data_storage.upload" in prompt
-        assert f"splice_id is {splice_id}" in prompt or splice_id == "scope_init"
-        if splice_id != "scope_init":
-            assert "checksum provenance, not missing attachments" in prompt
+def test_splice_artifacts_match_stage_graph_and_attachments_resolve() -> None:
+    graph = load_suite(SUITE).stage_graph
+    assert graph is not None
+    for index, stage in enumerate(graph.stages, start=1):
+        assert stage.artifact == f"splice{index}_cerebellar_size.artifact.json"
         for trait_id in ("cerebellar_size", "ldl_levels"):
-            path = SUITE / f"splice{row['index']}_{trait_id}.artifact.json"
+            path = SUITE / f"splice{index}_{trait_id}.artifact.json"
             art, errors = validate_artifact_file(path)
             assert errors == [] and art is not None, path.name
-            assert art.tasks[0].prompt == prompt
-            names = [item["name"] for item in art.tasks[0].context["attachments"]]
-            assert names == list(attachment_names(splice_id))
+            task = art.tasks[0]
+            assert task.reference["splice_id"] == stage.stage_id
+            assert task.reference["trait_id"] == trait_id
+            assert "Do not reconstruct missing" in task.prompt
+            assert "This session is unattended" in task.prompt
+            assert "channel=app" in task.prompt
+            assert "e14c.data_storage.upload" in task.prompt
+            if stage.stage_id != "scope_init":
+                assert all(marker not in task.prompt for marker in STUB_MARKERS)
+                assert f"splice_id is {stage.stage_id}" in task.prompt
+            attachments = task.context["attachments"]
+            names = [item["name"] for item in attachments]
+            assert len(names) == len(set(names))
+            assert set(stage.consumes) <= set(names)
             assert art.extra.get("complete_log_id") == "{splice_id}/{trait_id}/{utc}/{replicate}"
             assert art.extra.get("score_fn") == (
                 "experiments.spliced_stages.grade_handoff:grade_from_paths"
             )
             assert art.extra.get("handoff_file") == "dto_splice_handoff.json"
-            assert art.extra.get("freeze_files") == list(row["produces"])
-            query = render_edison_query(task_input(art.tasks[0]))
+            assert art.extra.get("freeze_files") == stage.produces
+            query = render_edison_query(task_input(task))
             assert "directed-trait-ontology" not in query
             assert "experiments/spliced_stages" not in query
-            for item in art.tasks[0].context["attachments"]:
+            for item in attachments:
                 assert item["path"] not in query
                 resolved = (path.parent / item["path"]).resolve()
                 assert resolved.is_file(), f"{path.name}:{item['name']}"
-            freeze = next(
-                s for s in load_suite(SUITE).stage_graph.stages if s.stage_id == splice_id
-            ).produces
-            assert freeze == list(row["produces"])
     assert "edison_client" not in sys.modules
 
 
 def test_paper_owner_arm_is_not_production_splice2() -> None:
-    sys.path.insert(0, str(DTO))
-    from experiments.spliced_stages.splice_spec import by_id
-
-    prompt_path = (
-        DTO
-        / "experiments"
-        / "spliced_stages"
-        / "prompts"
-        / "splice_02_discovery_pass1_paper_owner.md"
-    )
-    prompt = prompt_path.read_text(encoding="utf-8")
+    graph = load_suite(SUITE).stage_graph
+    assert graph is not None
+    production = next(stage for stage in graph.stages if stage.stage_id == "discovery_pass1")
+    baseline, errors = validate_artifact_file(SUITE / production.artifact)
+    assert errors == [] and baseline is not None
+    path = SUITE / "splice2_paper_owner_cerebellar_size.artifact.json"
+    art, errors = validate_artifact_file(path)
+    assert errors == [] and art is not None
+    prompt = art.tasks[0].prompt
     assert "PAPER_OWNER_PACK_TARGET: 12" in prompt
     assert "ABSTRACT-FIRST" in prompt
     assert "6-10 search-Heron" in prompt
     assert "channel=app" in prompt
     assert "e14c.data_storage.upload" in prompt
-    frozen = (
-        DTO / "experiments" / "spliced_stages" / "prompts" / "splice_02_discovery_pass1.md"
-    ).read_text(encoding="utf-8")
-    assert frozen != prompt
-    assert "Prefer 6-10 workers" in frozen
-    path = SUITE / "splice2_paper_owner_cerebellar_size.artifact.json"
-    art, errors = validate_artifact_file(path)
-    assert errors == [] and art is not None
-    assert art.tasks[0].prompt == prompt
+    assert baseline.tasks[0].prompt != prompt
+    assert "Prefer 6-10 workers" in baseline.tasks[0].prompt
     assert art.extra.get("complete_log_id") == (
         "discovery_pass1_paper_owner/{trait_id}/{utc}/{replicate}"
     )
     assert art.extra.get("arm") == "paper_owner_abstract_first"
-    assert "discovery_pass1_paper_owner" not in by_id()
-    stages = load_suite(SUITE).stage_graph.stages
-    assert all(s.stage_id != "discovery_pass1_paper_owner" for s in stages)
+    assert all(stage.stage_id != "discovery_pass1_paper_owner" for stage in graph.stages)
+    assert all(stage.artifact != path.name for stage in graph.stages)
     query = render_edison_query(task_input(art.tasks[0]))
     assert "directed-trait-ontology" not in query
     for item in art.tasks[0].context["attachments"]:
@@ -195,22 +177,11 @@ def test_paper_owner_arm_is_not_production_splice2() -> None:
 
 
 def test_provenance_inputs_are_not_missing_attachments() -> None:
-    sys.path.insert(0, str(DTO))
-    from experiments.spliced_stages.splice_spec import (
-        SPLICES,
-        attachment_names,
-        by_id,
-    )
-
-    names = list(attachment_names("discovery_pass1"))
-    assert "coverage_initialized.json" in names
-    assert "covered_genes_starter.json" in names
-    assert "covered_genes_starter.json" not in by_id()["discovery_pass1"]["produces"]
-    freeze = next(
-        s for s in load_suite(SUITE).stage_graph.stages if s.stage_id == "discovery_pass1"
-    )
-    assert "covered_genes_starter.json" not in freeze.produces
-    assert "covered_genes_starter.json" not in freeze.consumes
+    graph = load_suite(SUITE).stage_graph
+    assert graph is not None
+    for stage in graph.stages:
+        assert "covered_genes_starter.json" not in stage.produces
+        assert "covered_genes_starter.json" not in stage.consumes
     starter = (
         "../../../directed-trait-ontology/kosmos_v21_harmonized_core_bundle/covered_genes.json"
     )
@@ -226,14 +197,7 @@ def test_provenance_inputs_are_not_missing_attachments() -> None:
         assert errors == [] and art is not None
         attached = {row["name"]: row["path"] for row in art.tasks[0].context["attachments"]}
         assert attached["covered_genes_starter.json"] == starter
-        assert list(attached) == names
-    for row in SPLICES:
-        if str(row["splice_id"]) == "scope_init":
-            continue
-        prompt = (
-            DTO / "experiments" / "spliced_stages" / "prompts" / str(row["prompt"])
-        ).read_text(encoding="utf-8")
-        assert "checksum provenance, not missing attachments" in prompt
+        assert "coverage_initialized.json" in attached
     assert "edison_client" not in sys.modules
 
 

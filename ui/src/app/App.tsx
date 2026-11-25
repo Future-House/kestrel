@@ -27,7 +27,6 @@ import { RunScreen } from '@/screens/run/RunScreen';
 import { UsageList, UsageRun } from '@/screens/UsageScreen';
 import { RunCatalog, RunReviewScreen } from '@/screens/run/RunReviewScreen';
 import { ThemeMenu } from './ThemeMenu';
-import { useRunReview } from './useRunReview';
 import { EventsProvider } from './events';
 import { useSessionState } from './sessionContext';
 import { href, useRoute, type Route } from './routing';
@@ -129,7 +128,6 @@ export function App() {
   const [panelOpen, setPanelOpen] = useState(true);
   const [chatOpen, setChatOpen] = useState(true);
   const reviewId = route.name === 'run' && route.tab === 'overview' ? route.runId : null;
-  const review = useRunReview(reviewId);
   const togglePanel = (p: ImperativePanelHandle | null) => {
     if (!p) return;
     if (p.isCollapsed()) p.expand();
@@ -241,7 +239,7 @@ export function App() {
                 >
                   <ErrorBoundary key={href(route)}>
                     {reviewId ? (
-                      <RunReviewScreen runId={reviewId} review={review} />
+                      <RunReviewScreen runId={reviewId} />
                     ) : (
                       <Screen route={route} />
                     )}

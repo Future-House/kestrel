@@ -155,6 +155,8 @@ def _toy_artifact(path: Path, case_id: str) -> None:
 def test_default_single_and_batch_are_catalogued(tmp_path: Path, monkeypatch) -> None:
     from kestrel.api.run_review import batch_results, run_review
     from kestrel.api.store import RunStore
+    from kestrel.reviews.evidence import collect
+    from kestrel.reviews.models import EvidenceSelection
 
     monkeypatch.chdir(tmp_path)
     art = tmp_path / "case.json"
@@ -166,6 +168,10 @@ def test_default_single_and_batch_are_catalogued(tmp_path: Path, monkeypatch) ->
     assert len(runs) == 3
     assert len({key for key, *_ in runs}) == 3
     assert all(run_review(RunStore("runs"), key, None)["nodes"] for key, *_ in runs)
+    art.unlink()  # The catalog snapshot supplies task context even if the original is gone.
+    for key, *_ in runs:
+        items = collect(RunStore("runs"), key, "lite", EvidenceSelection())
+        assert items[0].context["prompt"] == "unused"
 
 
 def test_cli_repeats_writes_batch_json(tmp_path: Path, monkeypatch) -> None:

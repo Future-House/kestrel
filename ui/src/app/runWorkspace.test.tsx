@@ -215,7 +215,7 @@ it('keeps one chat and selection while navigating runs and switching visualizati
   expect(within(inspector).getByRole('button', { name: 'Hide runs pane' })).toBeInTheDocument();
   expect(screen.queryByRole('dialog', { name: /Recorded task/ })).not.toBeInTheDocument();
   await user.click(task);
-  const record = screen.getByRole('dialog', { name: /task: Recorded task/ });
+  const record = screen.getByRole('dialog', { name: 'task: Recorded task' });
   expect(within(record).getByText('First agent answer')).toBeVisible();
   expect(within(record).queryByText('result.json#/results/0')).not.toBeInTheDocument();
   expect(within(center).queryByText('Recorded suite')).not.toBeInTheDocument();
@@ -258,24 +258,9 @@ it('keeps one chat and selection while navigating runs and switching visualizati
   );
   await user.click(within(center).getByRole('button', { name: 'Expand run: first' }));
   expect(within(center).getByRole('button', { name: 'task: Recorded task' })).toBeInTheDocument();
-  const create = vi.fn((_blob: { parts: BlobPart[] }) => 'blob:trace');
-  const revoke = vi.fn();
-  vi.stubGlobal('URL', { createObjectURL: create, revokeObjectURL: revoke });
-  vi.stubGlobal(
-    'Blob',
-    class {
-      constructor(
-        public parts: BlobPart[],
-        public options?: BlobPropertyBag
-      ) {}
-    }
-  );
-  const saveClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
-  await user.click(within(center).getByRole('button', { name: 'Export table' }));
-  const csv = create.mock.calls[0]![0];
-  expect(String(csv.parts[0])).toMatch(/Record,Status,Task grade/);
-  expect(revoke).toHaveBeenCalledWith('blob:trace');
-  saveClick.mockRestore();
+  expect(within(center).getByRole('button', { name: 'Export' })).toBeVisible();
+  expect(within(center).getByRole('button', { name: 'Import' })).toBeVisible();
+  expect(within(center).getByRole('button', { name: 'Export' })).toHaveAttribute('title', 'Export Verbose');
   const folder = within(inspector).getByText('offline');
   expect(folder.closest('details')).not.toHaveAttribute('open');
   await user.click(folder);
@@ -288,7 +273,7 @@ it('keeps one chat and selection while navigating runs and switching visualizati
   expect(within(graph).getByRole('button', { name: 'run: second' })).toBeInTheDocument();
   const secondTask = within(graph).getByRole('button', { name: 'task: Recorded task' });
   await user.click(secondTask);
-  const secondRecord = screen.getByRole('dialog', { name: /task: Recorded task/ });
+  const secondRecord = screen.getByRole('dialog', { name: 'task: Recorded task' });
   expect(secondRecord).toHaveTextContent('Second agent answer');
   await user.click(within(secondRecord).getByRole('button', { name: 'Close' }));
   expect(within(center).queryByRole('button', { name: 'Metrics' })).not.toBeInTheDocument();

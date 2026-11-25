@@ -1,8 +1,143 @@
-# Agent-under-test usage measurement
+# Kestrel usage
 
-Legend matches `docs/architecture.md`: **[built]**, **[planned]**, **[open]**. This document is
-the source of truth for what the AUT usage layer actually does. It is **not** the builder
-budget (`BuilderBudget` / `BudgetMeter` / `LMIMeter`), which meters the evaluation *designer*.
+Legend matches [the architecture](architecture.md): **[built]**, **[planned]**, **[open]**.
+
+## Bring your own designer: Pi in Zed
+
+Pi designs this evaluation by writing a recipe in Zed. Kestrel locks and replays the recipe,
+verifies it, and scores a separate deterministic agent under test (AUT) with its native runner.
+The example uses one synthetic table and tests the integration, not scientific validity.
+
+1. Install `fhkestrel` from the checkout in a fresh environment (`python -m pip install .`,
+   no extras). Open a fresh scratch project in Zed and select your existing Pi agent in the
+   Agent Panel, or run `pi` from Zed's integrated terminal. Give Pi the brief below and
+   point it to `kestrel schema recipe`. Use a model you are authorized to run; the Kestrel
+   commands themselves require no credentials.
+2. Review Pi's `draft.yaml` against the brief. For a deterministic CLI-only reproduction,
+   save this example as `draft.yaml` instead:
+
+   ```yaml
+   schema_version: kestrel.recipe/v1
+   recipe_id: table-mean-v1
+   case_id: table-mean
+   author: {kind: fixture, name: offline-example}
+   sources:
+     - source_id: measurements
+       kind: inline
+       provenance: synthetic_fixture
+       license: CC0-1.0
+       original_grading: {kind: numeric_tolerance, params: {abs_tol: 0.001}}
+       rows:
+         - {id: sample-a, measurements: '3,7', mean: 5}
+   builds:
+     - source: measurements
+       map:
+         id_field: id
+         prompt: Return the arithmetic mean of the measurements in mg as a number only.
+         context: {measurements: '{measurements}'}
+         reference_field: mean
+         family: table_summary
+       grader: {kind: numeric_tolerance, params: {abs_tol: 0.001}, preserves_source_semantics: true}
+   ```
+
+   **Brief for Pi:** Draft `draft.yaml` in `kestrel.recipe/v1` format for case `table-mean`.
+   Use the inline CC0-1.0 synthetic row `sample-a`, with `measurements` set to the string
+   `3,7` and the numeric reference `mean: 5` (mg). Map only the measurements into task
+   context and ask for the arithmetic mean in mg as a number. Preserve the source's
+   `numeric_tolerance` grading with `abs_tol: 0.001` mg. Use no Python recipe steps; record
+   your actual author information. Do not write an artifact or approval yourself. After the
+   operator accepts the draft, run the Kestrel commands below and report the review status,
+   task digest, and grades.
+3. The operator supplies `fixture_aut.py` in the command directory. This trusted Python
+   adapter reads the public `TaskInput` only. The `defect` control returns the sum rather
+   than the mean. Keep this file and the output directory under operator control for a
+   real study; never import Python supplied by an untrusted designer into the verifier.
+
+   ```python
+   from statistics import mean
+
+   from kestrel.models import AgentResponse, TaskInput
+
+
+   class MeanAgent:
+       name = "fixture-mean"
+       version = "1"
+
+       def run(self, task: TaskInput) -> AgentResponse:
+           values = [float(x) for x in task.context["measurements"].split(",")]
+           return AgentResponse(answer=str(mean(values)))
+
+
+   class DefectAgent(MeanAgent):
+       name = "fixture-sum"
+
+       def run(self, task: TaskInput) -> AgentResponse:
+           values = [float(x) for x in task.context["measurements"].split(",")]
+           return AgentResponse(answer=str(sum(values)))
+   ```
+4. Once the draft is accepted, run the following from a fresh command directory containing
+   the draft and the trusted adapter, using the base environment from step 1. In a personal
+   demo Pi can invoke these commands with your permission. For an untrusted designer, copy
+   only the reviewed recipe to a separate operator-controlled environment; Pi must not be
+   able to alter verifier inputs, outputs, or approvals there.
+
+   ```sh
+   set -eu
+   export KESTREL_SKIP_DOTENV=1 PYTHONUNBUFFERED=1
+   kestrel recipe lock draft.yaml --offline --out locked.yaml
+   for replica in a b; do
+     kestrel recipe replay locked.yaml --offline --sandbox none --out "$replica.json"
+     kestrel review show "$replica.json"
+     # Proceed only when review show reports verified and runnable: yes.
+     PYTHONPATH="$PWD" kestrel run-agent --artifact "$replica.json" \
+       --agent python:fixture_aut:MeanAgent --out "$replica.run.json"
+   done
+   PYTHONPATH="$PWD" kestrel run-agent --artifact a.json \
+     --agent python:fixture_aut:DefectAgent --out defect.run.json
+   ```
+
+   ```python
+   # Run with the same Python environment, from the directory containing the outputs.
+   import json
+   from pathlib import Path
+
+   from kestrel.models import EvaluationArtifact
+   from kestrel.recipes import artifact_task_digest
+
+
+   def digest(path):
+       return artifact_task_digest(EvaluationArtifact.model_validate_json(Path(path).read_bytes()))
+
+
+   def grade_rows(path):
+       run = json.loads(Path(path).read_text())
+       assert run["status"] == "complete"
+       keys = ("task_id", "status", "score", "passed", "detail")
+       return [tuple(row[key] for key in keys) for row in run["results"]]
+
+
+   assert digest("a.json") == digest("b.json")
+   clean = grade_rows("a.run.json")
+   assert clean == grade_rows("b.run.json") and len(clean) == 1
+   task_id = clean[0][0]
+   assert clean == [(task_id, "graded", 1.0, True, "value=5.0")]
+   assert grade_rows("defect.run.json") == [(task_id, "graded", 0.0, False, "value=10.0")]
+   print(digest("a.json"), clean)
+   ```
+
+   Retain `locked.yaml`, the trusted adapter, the artifact and run JSON, and the Kestrel and
+   dependency versions. Compare task digests and grade rows, because run timing can differ
+   between replays. The replay CLI writes a review record even when checks fail; use the
+   record and the `run-agent` review gate rather than treating replay's exit code as approval.
+   For Design Bench, place an operator-produced artifact at
+   `<imports-dir>/recipe/<case-id>/artifact.json` (keep its recipe URI resolvable), then use
+   `kestrel bench run --suite <suite> --designer recipe-import --imports-dir <imports-dir>
+   --hf-cache <cache>`. The cache flag enables the offline replay metric, not a mandatory gate.
+
+## Agent-under-test usage measurement
+
+The AUT usage layer is separate from the builder budget (`BuilderBudget` / `BudgetMeter` /
+`LMIMeter`), which meters the evaluation designer.
 
 ## AUT cost cap for scientists [built]
 
@@ -316,6 +451,152 @@ model rows can cover several executions without execution IDs; use the harvest b
 for per-execution attribution when available. Run and task snapshots are not added together
 or to harvest costs because their scope can overlap. Provider-reported LLM cost is not
 billed cost and does not measure scientific quality.
+
+### Expert review and trace annotation
+
+Open a run in a write-enabled local UI (`kestrel serve --chat replay`). **Verbose** opens
+on the trace table. Select a row to open its trace card in a modal, then use the arrows to
+move through the rows visible in the table. The card shows recorded activity and trajectory
+history where available. Expand **Comments (n)** below the trace to see the saved thread.
+Use **New comment**, **Preview comment**, and **Save comment** to add an unscored annotation.
+A row without matching reviewable evidence has no comment box.
+
+Switch to **Lite** to review outputs and task context. Use the arrows to move between evidence
+cards. Expand **Reviews (n)** below the evidence to see each saved review's scores and optional
+comment together. Below that section, each question shows its criterion instructions and a
+score dropdown, and each card has one optional evidence comment. Leave the dropdown untouched
+or use **Clear score** to leave a criterion unanswered. When the rubric allows them, dropdown
+exceptions distinguish missing or insufficient evidence from a criterion that does not apply.
+**Preview review** shows the response states and validation messages; **Save review** confirms that preview.
+Partial and invalid responses can be saved but do not count as valid scores.
+
+The Lite scoring area identifies the **Built-in draft rubric**. Expand that control to select
+an approved study and version or enter the optional evidence selection JSON described below,
+then click **Open new review**. To register an approved rubric, export once with it using
+`kestrel review` on the same runs directory.
+
+Both modes count only human entries for the card's exact evidence revision, including matching
+workbook imports. Unsaved edits stay on their cards as you navigate. If source evidence changes,
+**Open new review** loads a fresh snapshot and clears drafts for that view. **Show complete
+recorded evidence** expands a clipped text preview, and artifacts are downloads. The mode
+switch does not restrict access to other run data.
+
+Kestrel records the configured actor or local server account and the browser's local calendar
+date automatically. Native review forms, previews, and saved entries do not display those fields.
+
+**Export** downloads a ZIP for the selected view, with one `review.xlsx`, a draft rubric on
+the **Rubric** sheet, and linked evidence. Select **Lite** before exporting for blinded
+reviewers, because **Verbose** includes identifying trace evidence. **Import** opens the file
+picker and validates the selected workbook inline before you confirm. Browser review and
+workbook transfer use the local write guard and need no API key.
+
+Use `kestrel review` on the same runs directory to export with a custom or approved study
+rubric or to view summaries. Create a study rubric as JSON. For example,
+the following draft uses two ordinal score codes:
+
+```json
+{
+  "schema_version": "kestrel.rubric/v1",
+  "study_id": "output-quality",
+  "version": "draft-1",
+  "status": "draft",
+  "criteria": [{
+    "id": "support",
+    "instructions": "Assess whether the supplied evidence supports the main conclusion.",
+    "scale_type": "ordinal",
+    "scale": {"0": "Unsupported", "1": "Supported"},
+    "allow_missing": true,
+    "allow_not_applicable": true
+  }]
+}
+```
+
+A custom draft passed to the CLI requires `--allow-draft`. For production, the
+researcher reviews the instructions, score definitions, and applicability, then sets
+`status` to `approved` and records their name or ID in `approved_by`. Use a new `version` whenever
+registered content changes, including when promoting an exported draft to approved. Kestrel uses
+study and version identifiers to validate returned workbooks and keep summaries from joining
+responses collected with different rubrics. Use
+`scale_type: "nominal"` for unordered categories. Score codes are text; `missing` and
+`not_applicable` are separate responses when the criterion allows them.
+
+```sh
+kestrel review export RUN_ID --rubric rubric.json --mode lite --out review.zip
+kestrel review import review.xlsx
+kestrel review import review.xlsx --confirm PREVIEW_TOKEN
+kestrel review summary output-quality APPROVED_VERSION
+kestrel review submission SUBMISSION_ID
+```
+
+Use `--runs-dir` when the runs are outside `runs/`, and use the same directory on export and
+import. If verbose trace evidence comes from the API's separate `--kosmos-logs-dir`, pass the
+same directory with `--harvest-root` on the CLI. Keep the local export manifest with the runs;
+the ZIP does not contain the source mapping and an unrelated Kestrel store cannot import it.
+
+- **Lite** uses the recorded task answer, code, and citations plus matching prompt, options,
+  context, and readable local task attachments. Benchmarks use their stored evaluation
+  artifacts. New batches store task artifacts under `inputs/`; older batches can use a matching
+  artifact under the runs directory. A provider archive uses its `evaluation.json` if present
+  and can recover context from a matching batch. A standalone conversation is not classified
+  as a final output. Missing results, context, and inaccessible attachments are reported.
+- **Verbose** adds whole recorded task responses and trace indexes, provider message records
+  including tool calls, and available trajectory and history files. It preserves sensitive
+  contents and identifying metadata, so inspect the package before sharing it.
+- **File deliverables** can be listed as `stage_outputs` or `final_outputs` in the optional
+  evidence selection JSON (browser **Rubric and evidence selection** or CLI `--evidence`).
+  Use the same selection on both surfaces when comparing browser and workbook responses.
+  Each entry identifies a reviewable output with
+  `path`, `label`, and `context`, and can declare `inputs` with `path` and `label`. Paths are
+  relative to the runs directory; stage handoff manifests and context-only transport files are
+  not deliverables. Do not designate them as such. For example:
+
+  ```json
+  {
+    "stage_outputs": [{
+      "path": "study-run/outputs/stage-report.md",
+      "label": "Stage report",
+      "context": "Check the report against the supplied input data.",
+      "inputs": [{"path": "study-run/inputs/data.json", "label": "Input data"}]
+    }]
+  }
+  ```
+
+  If a run lacks recorded task context but you have a matching `EvaluationArtifact`, place it
+  inside the runs directory and set `task_artifact` to its relative path. Kestrel matches its
+  artifact and task IDs before using it. The exporter does not follow symlinks or copy from
+  outside the configured roots. File checksums pin the bytes present at export; they do not
+  establish that those bytes were present during execution.
+
+Lite omits stored model, harness, agent, and automated judge fields and uses randomized
+item aliases in the browser and workbook. It does not scan task context, output text, or artifact bytes for identities.
+Before sharing a ZIP, verify its contents are suitable for the reviewer. Binary artifacts with
+unrecognized extensions are packaged as `.bin`; CSV and TSV artifacts are packaged as `.txt`
+so they do not open as spreadsheets by default. Their bytes are unchanged.
+
+Extract the full ZIP and keep `review.xlsx` beside `evidence/` so the relative links resolve.
+The **Evidence** sheet shows previews and unavailable files; linked files contain full evidence.
+Enter the reviewer name or ID and date on **Package**, then add scores and comments on **Review**.
+Leave identifiers and the **Rubric** and **Evidence** sheets unchanged. Return the XLSX alone
+(up to 12 MiB). A preview reports incomplete rows and invalid cells before confirmation. The
+preview also rejects unknown packages, duplicate item/criterion rows, changed source evidence,
+and duplicate submissions. A confirmation must use the same workbook bytes. It can save partial
+reviews and row errors explicitly; these do not count as valid scores. Kestrel rechecks its local
+sources, but cannot verify what was opened or whether the reviewer modified external ZIP files.
+
+Summaries report responses, unscored status counts, and score distributions by item, evidence
+revision, and criterion. Missing includes unanswered rows, omitted rows, and permitted `missing`
+responses. Inapplicable and invalid scores have separate counts. The latest human revision
+for the same case-insensitive reviewer ID wins at that scope; earlier submissions remain
+readable. Human pairwise exact agreement appears only with at least two valid scores. It is
+unadjusted for chance and treats all score differences alike, including ordinal scores.
+
+`kestrel review judge EXPORT_ID --replay RESPONSES_DIR --model MODEL_ID` applies the same
+approved rubric to the evidence of a lite export using recorded model responses. Replay files
+are named `<sha256(prompt)>.txt`; `kestrel.reviews.judge.judge_prompt` builds the prompt. Each
+response is a JSON array with `criterion`, `score`, `comment`, and `evidence` (verbatim excerpts).
+Unusable artifacts, excessive prompt size, model failures, and invalid rows are recorded as
+errors rather than given zero scores. The summary keeps model judgments separate from human
+submissions; excerpt checks are not independent expert validation or calibration.
 
 ### Offline execution graph [built, synthetic fixtures]
 

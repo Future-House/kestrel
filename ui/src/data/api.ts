@@ -65,7 +65,7 @@ async function request(path: string, what: string, signal?: AbortSignal): Promis
   throw new ApiUnavailableError(`HTTP ${res.status}${body ? `: ${body.error}` : ''}`);
 }
 
-async function getJson(path: string, what: string, signal?: AbortSignal): Promise<unknown> {
+export async function getJson(path: string, what: string, signal?: AbortSignal): Promise<unknown> {
   const res = await request(path, what, signal);
   try {
     return await res.json();

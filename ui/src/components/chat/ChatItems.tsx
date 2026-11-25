@@ -1,15 +1,22 @@
-/** Presentational pieces of the chat transcript (plain text only: no HTML from the model). */
+/** Presentational pieces of the chat transcript (safe Markdown for model output; no raw HTML). */
+import { useState } from 'react';
 import { Button } from '@feathers/components/button';
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@feathers/components/collapsible';
+import {
+  CheckmarkFilled,
+  ChevronDown,
+  ChevronRight,
+  ErrorFilled,
+  WarningAltFilled,
+} from '@feathers/icons';
 import { href } from '@/app/routing';
-import { StatusChip, type ChipTone } from '@/components/StatusChip';
 import { isWorkspacePath, type ChatItem, type ToolCall, type TurnEndReason } from '@/data';
+import { Markdown } from './Markdown';
 
-const TOOL_TONE: Record<ToolCall['state'], ChipTone> = {
-  running: 'info',
-  done: 'good',
-  error: 'bad',
-  denied: 'warn',
-};
 const TOOL_LABEL: Record<ToolCall['state'], string> = {
   running: 'running',
   done: 'done',
@@ -22,13 +29,37 @@ const KIND_LABEL = {
   network: 'Use the network',
   paid: 'Spend money',
 } as const;
-const END_LABEL: Record<TurnEndReason, string> = {
-  complete: 'Turn finished',
+const END_LABEL: Record<Exclude<TurnEndReason, 'complete'>, string> = {
   cancelled: 'Turn cancelled',
   error: 'Turn ended with an error',
   turn_cap: 'Turn cap reached',
   session_cap: 'Session cap reached: start a new conversation',
 };
+
+function stripLineCount(summary: string | null): string | null {
+  if (!summary) return null;
+  const trimmed = summary.replace(/\s*\(\d+\s+lines?\)\s*$/i, '').trim();
+  if (!trimmed || /^\d+\s+lines?$/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function ToolStateIcon({ state }: { state: ToolCall['state'] }) {
+  switch (state) {
+    case 'running':
+      return (
+        <span
+          className="inline-block size-3 shrink-0 animate-spin rounded-full border-[1.5px] border-k-info border-t-transparent motion-reduce:animate-none"
+          aria-hidden
+        />
+      );
+    case 'done':
+      return <CheckmarkFilled className="size-3 shrink-0 text-k-good" aria-hidden />;
+    case 'error':
+      return <ErrorFilled className="size-3 shrink-0 text-k-bad" aria-hidden />;
+    case 'denied':
+      return <WarningAltFilled className="size-3 shrink-0 text-k-warn" aria-hidden />;
+  }
+}
 
 export function ChatItemView({
   item,
@@ -48,8 +79,8 @@ export function ChatItemView({
       );
     case 'assistant':
       return (
-        <li className="mr-6 text-sm whitespace-pre-wrap">
-          {item.text}
+        <li className="mr-6 text-sm">
+          <Markdown text={item.text} />
           {item.streaming ? <span className="sr-only">(still writing)</span> : null}
         </li>
       );
@@ -106,6 +137,7 @@ export function ChatItemView({
         </li>
       );
     case 'turn_end':
+      if (item.reason === 'complete') return null;
       return (
         <li aria-label={END_LABEL[item.reason]}>
           <p className="border-t pt-1 text-center text-xs text-muted-foreground">
@@ -117,20 +149,58 @@ export function ChatItemView({
 }
 
 export function ToolCallCard({ call }: { call: ToolCall }) {
+  const [open, setOpen] = useState(false);
+  const result = stripLineCount(call.result_summary);
   return (
     <section
       aria-label={`Tool call ${call.name}`}
       data-state={call.state}
-      className="rounded-md border bg-muted/40 px-3 py-2 text-xs"
+      className="rounded border bg-muted/30 text-xs"
     >
-      <div className="flex items-center gap-2">
-        <span className="font-mono font-bold">{call.name}</span>
-        <StatusChip tone={TOOL_TONE[call.state]} label={TOOL_LABEL[call.state]} />
-      </div>
-      <p className="mt-1 font-mono break-all">{call.args_summary}</p>
-      {call.result_summary ? (
-        <p className="mt-1 text-muted-foreground">{call.result_summary}</p>
-      ) : null}
+      <Collapsible open={open} onOpenChange={setOpen}>
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="flex w-full items-center gap-1.5 px-2 py-1 text-left transition-colors hover:bg-muted/60"
+          >
+            {open ? (
+              <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+            ) : (
+              <ChevronRight className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+            )}
+            <ToolStateIcon state={call.state} />
+            <span className="shrink-0 font-mono font-semibold">{call.name}</span>
+            {!open && call.args_summary ? (
+              <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
+                {call.args_summary}
+              </span>
+            ) : (
+              <span className="flex-1" />
+            )}
+            {call.state !== 'done' ? (
+              <span className="shrink-0 text-[11px] text-muted-foreground">
+                {TOOL_LABEL[call.state]}
+              </span>
+            ) : (
+              <span className="sr-only">{TOOL_LABEL[call.state]}</span>
+            )}
+          </button>
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          <div className="space-y-1 border-t px-2.5 py-1.5">
+            {call.args_summary ? (
+              <p className="font-mono text-xs break-all whitespace-pre-wrap">{call.args_summary}</p>
+            ) : null}
+            {result ? (
+              <p className="text-xs break-words whitespace-pre-wrap text-muted-foreground">
+                {result}
+              </p>
+            ) : !call.args_summary ? (
+              <p className="text-xs text-muted-foreground">{TOOL_LABEL[call.state]}</p>
+            ) : null}
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
     </section>
   );
 }

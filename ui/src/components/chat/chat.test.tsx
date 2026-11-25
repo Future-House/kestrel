@@ -46,17 +46,19 @@ function chatWith(events: ReturnType<typeof replayEvents>, over: Partial<UseChat
 }
 
 describe('chat transcript from recorded fixtures', () => {
-  it('shows a loader before the first tool call and removes it when the call arrives', () => {
+  it('shows a borderless loader before the first tool call and removes it when the call arrives', () => {
     const events = replayEvents('normal_turn');
     const { rerender } = render(<ChatPanelView chat={chatWith(events.slice(0, 1))} />);
-    expect(screen.getByRole('status', { name: 'Assistant is working' })).toBeInTheDocument();
+    const loader = screen.getByRole('status', { name: 'Assistant is working' });
+    expect(loader).toBeInTheDocument();
+    expect(loader.closest('li')).not.toHaveClass('border');
     rerender(<ChatPanelView chat={chatWith(events.slice(0, 2))} />);
     expect(screen.queryByRole('status', { name: 'Assistant is working' })).not.toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Tool call read' })).toBeInTheDocument();
     expect(screen.queryByText('You')).not.toBeInTheDocument();
   });
 
-  it('normal turn: tool calls and the final answer appear in the transcript', () => {
+  it('normal turn: tool calls and the final answer appear without a turn-finished row', async () => {
     render(
       <ChatPanelView
         chat={chatWith(replayEvents('normal_turn', { text: 'what is in the spec?' }))}
@@ -66,15 +68,41 @@ describe('chat transcript from recorded fixtures', () => {
     expect(within(log).getByText('what is in the spec?')).toBeInTheDocument();
     const tool = within(log).getByRole('region', { name: 'Tool call read' });
     expect(tool).toHaveAttribute('data-state', 'done');
+    const toggle = within(tool).getByRole('button');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(within(tool).queryByText(/82 lines/)).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(
+      within(tool).getByText('suites/bench/agents/toy-science-agent.yaml')
+    ).toBeInTheDocument();
+    expect(within(tool).queryByText(/82 lines/)).not.toBeInTheDocument();
     expect(within(log).getByText(/lists nine components/)).toBeInTheDocument();
-    expect(within(log).getByLabelText('Turn finished')).toBeInTheDocument();
+    expect(within(log).queryByText('Turn finished')).not.toBeInTheDocument();
+    expect(within(log).queryByLabelText('Turn finished')).not.toBeInTheDocument();
     expect(screen.queryByText('Design mode')).not.toBeInTheDocument();
     expect(screen.getByLabelText('Message to the assistant').getAttribute('placeholder')).toMatch(
       /Ask about a run or its results/
     );
-    expect(screen.getByLabelText('Message to the assistant').getAttribute('placeholder')).not.toMatch(
-      /design/i
+    expect(
+      screen.getByLabelText('Message to the assistant').getAttribute('placeholder')
+    ).not.toMatch(/design/i);
+  });
+
+  it('strips trailing line counts from expanded tool results while keeping useful content', async () => {
+    const events = replayEvents('normal_turn').map(e =>
+      e.type === 'tool_call' && e.state === 'done'
+        ? { ...e, result_summary: 'suite_id: bench (14 lines)' }
+        : e
     );
+    render(<ChatPanelView chat={chatWith(events)} />);
+    const tool = screen.getByRole('region', { name: 'Tool call read' });
+    expect(within(tool).queryByText(/suite_id: bench/)).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(within(tool).getByRole('button'));
+    expect(within(tool).getByText('suite_id: bench')).toBeInTheDocument();
+    expect(within(tool).queryByText(/14 lines/)).not.toBeInTheDocument();
   });
 
   it('permission request: allow/deny are keyboard-operable buttons that call respond()', async () => {
@@ -120,7 +148,7 @@ describe('chat transcript from recorded fixtures', () => {
     expect(screen.queryByText(/No answer was given/)).not.toBeInTheDocument();
   });
 
-  it('denied permission: policy denial and user denial are shown as denied tool calls', () => {
+  it('denied permission: policy denial and user denial are shown as collapsed denied tool calls', async () => {
     render(
       <ChatPanelView chat={chatWith(replayEvents('denied_permission', { branch: 'deny' }))} />
     );
@@ -128,6 +156,9 @@ describe('chat transcript from recorded fixtures', () => {
       .getAllByRole('region', { name: /Tool call/ })
       .filter(el => el.getAttribute('data-state') === 'denied');
     expect(denied).toHaveLength(2);
+    expect(screen.queryByText(/denied by design-mode policy/)).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(within(denied[0]!).getByRole('button'));
     expect(screen.getByText(/denied by design-mode policy/)).toBeInTheDocument();
     expect(screen.getByText(/Without network access/)).toBeInTheDocument();
     expect(screen.getByRole('region', { name: /Use the network/ })).toHaveTextContent(
@@ -177,11 +208,49 @@ describe('chat transcript from recorded fixtures', () => {
     expect(busy.cancel).toHaveBeenCalled();
   });
 
-  it('renders model text as plain text, never as HTML', () => {
-    const events = replayEvents('normal_turn', { text: '<img src=x onerror=alert(1)>' });
+  it('renders model markdown safely without interpreting raw HTML or unsafe links', () => {
+    const md = [
+      '## Summary',
+      '',
+      'Run `demo_run` scored **0.92** (*high*) with ~~old~~ metric_id.',
+      '',
+      '- First item',
+      '  - Nested item',
+      '- [Safe link](https://example.org/docs) and [Bad](javascript:alert(1))',
+      '',
+      '| Metric | Value |',
+      '| --- | ---: |',
+      '| accuracy | **0.92** |',
+      '',
+      '```python',
+      'x = 1',
+      '```',
+      '',
+      '> Quoted note',
+      '',
+      '<img src=x onerror=alert(1)> ![pic](https://evil.test/a.png)',
+    ].join('\n');
+    const events = replayEvents('normal_turn', { text: '<img src=x onerror=alert(1)>' }).map(e =>
+      e.type === 'assistant_message' ? { ...e, text: md } : e
+    );
     const { container } = render(<ChatPanelView chat={chatWith(events)} />);
     expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(screen.getByRole('heading', { level: 2, name: 'Summary' })).toBeInTheDocument();
+    expect(container.querySelector('strong')?.textContent).toBe('0.92');
+    expect(container.querySelector('em')?.textContent).toBe('high');
+    expect(container.querySelector('del')?.textContent).toBe('old');
+    expect(screen.getByText('demo_run').tagName).toBe('CODE');
+    expect(screen.getByText(/metric_id/)).toBeInTheDocument();
+    expect(screen.getByText('Nested item')).toBeInTheDocument();
+    const link = screen.getByRole('link', { name: 'Safe link' });
+    expect(link).toHaveAttribute('href', 'https://example.org/docs');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(container.querySelector('pre code')?.textContent).toBe('x = 1');
+    expect(container.querySelector('blockquote')?.textContent).toContain('Quoted note');
     expect(screen.getByText('<img src=x onerror=alert(1)>')).toBeInTheDocument();
+    expect(screen.getByText(/<img src=x onerror=alert\(1\)> !\[pic\]/)).toBeInTheDocument();
   });
 
   it('does not link files outside the workspace', () => {
