@@ -12,7 +12,7 @@ This is a **research prototype** (v0.1.0.dev0) in the FutureHouse ecosystem. It 
 
 - Versioned schemas for design requests, evaluation artifacts, recipes, and bench runs
 - Designers that see only a static agent spec (no live adapter handle); designs finish before any agent run
-- Deterministic graders; LLM/human-judged tasks are reported as ungraded
+- Deterministic task graders. Human and model rubric judgments are recorded separately in post-run review.
 - Scientist-approved agent variants and direction-aware detection
 - Metrics in core / request / user tiers, plus AUT tokens, cost, and time (not mixed with designer generation cost)
 - Replayable Hugging Face recipes, a review gate, and a sandbox for generated code
@@ -21,9 +21,8 @@ This is a **research prototype** (v0.1.0.dev0) in the FutureHouse ecosystem. It 
 - Pipeline packages (`kestrel pipeline`): import a local pipeline without executing it, or create one, as a checksummed directory of portable instructions; validate and export it. Kosmos stage execution is tested only with a fake client (`docs/pipelines.md`)
 - Scientist-in-the-loop improvement: measure, change one factor on the consuming suite, freeze when `stages decide` accepts (`docs/roadmap.md`, Pipeline improvement loop)
 - Sequential batch agent runs (`kestrel run-agent --repeats`, repeatable `--artifact`) with `batch.json` spread on score, cost, tokens, and wall time
-- Local CLI, JSON + Markdown reports, and a loopback UI for run traces, metrics, and usage; workspace editing and chat are opt-in
-
-What is built vs planned is in `docs/architecture.md`. Do not treat planned items as working.
+- Python and CLI workflows for constructing, inspecting, reviewing, and running evaluations, with optional loopback HTTP access to traces, metrics, usage, workspace operations, and chat.
+- Versioned JSON and YAML records, Markdown reports, and XLSX expert-review packets. [External adapters](docs/architecture.md#presentation-and-interoperability) for evaluation execution, trace viewing, and reproducible figures are planned; Kestrel's records remain authoritative.
 
 ## Install
 
@@ -33,7 +32,7 @@ Python ≥ 3.11, from a checkout:
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install -e ".[dev]"          # core + tests
 uv pip install -e ".[dev,ldp]"      # + Aviary/LDP
-uv pip install -e ".[dev,ldp,api]"  # + local UI
+uv pip install -e ".[dev,api]"      # + optional loopback HTTP API
 uv pip install -e ".[hf,builder]"   # + pinned HF + builder agent
 uv pip install -e ".[edison]"       # + Edison / Kosmos AUT
 cp .env.example .env                # gitignored; CLI loads this file
@@ -43,13 +42,14 @@ cp .env.example .env                # gitignored; CLI loads this file
 
 ```bash
 kestrel bench list --suite src/kestrel/examples/design_bench
-kestrel bench run --suite src/kestrel/examples/design_bench --runs-dir /tmp/kruns --run-id dev
+kestrel bench run --suite src/kestrel/examples/design_bench --runs-dir /tmp/kruns \
+  --run-id dev --split dev --no-variants
 kestrel bench report --run dev --runs-dir /tmp/kruns --no-write | less
 ```
 
 Outputs go to `runs/<run-id>/` by default. The checkout includes the synthetic batch example `runs/batches/demo-synthetic/`. Default `run-agent` results are indexed under `runs/batches/`. Other run directories are gitignored because runs can contain private data. Variants, metric profiles, pre-registration, recipes, and review are documented in `docs/architecture.md` and `kestrel --help`.
 
-To start the local UI, install the `api` and `ldp` extras, run `npm install && npm run build` in `ui/`, then run `kestrel serve` from the checkout root. It creates or reuses `.kestrel/workspace/` in the checkout, uses the checkout's `runs/`, enables workspace writes, and selects LDP chat. Use `--workspace PATH` to select another existing workspace. Live chat requires a session budget confirmation and may incur provider charges. The server binds to loopback. Use `kestrel serve --read-only` to browse checkout runs without a workspace or chat; `--runs-dir` selects another run directory in this mode. See `ui/README.md` for setup and local usage inspection.
+Use `kestrel inspect` and `kestrel review show` to inspect an evaluation and its verifier results, and `kestrel review approve` or `reject` to record a scientist's decision on a recipe-built artifact. [Expert review](docs/usage.md#expert-review-and-trace-annotation) covers post-run evidence, rubric scores, and comments. For HTTP clients, install `[api]`, run `kestrel serve --runs-dir /tmp/kruns`, and request `http://127.0.0.1:8765/api/runs`. The [local API guide](docs/usage.md#local-http-api) describes how to opt into workspace writes and chat.
 
 ## Evaluate an agent
 

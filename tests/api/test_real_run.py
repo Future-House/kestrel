@@ -1,8 +1,4 @@
-"""Contract test: the API validates what `run_bench` actually writes today.
-
-If this fails after a backend change, the run.json envelope in `kestrel.api.schemas` (and the
-UI's zod schemas in `ui/src/data`) need updating: that is the point of the test.
-"""
+"""Contract test: the local API validates what `run_bench` writes."""
 
 from __future__ import annotations
 

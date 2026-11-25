@@ -1,6 +1,6 @@
 """Chat transcript export and workspace archives.
 
-Archives are the same text as a UI export: a readable transcript, then a
+Archives contain a readable transcript followed by a
 ``kestrel.chat/v1`` JSONL block. They live under ``.kestrel/chat/`` so the assistant
 cannot read them (containment treats ``.kestrel/`` as internals). A stored file is a
 record, not a live session: opening it does not resume a model.

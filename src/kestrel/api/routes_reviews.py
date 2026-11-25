@@ -1,4 +1,4 @@
-"""Local browser and workbook reviews behind the existing JSON write guard."""
+"""Native JSON and workbook reviews behind the local API write guard."""
 
 from __future__ import annotations
 

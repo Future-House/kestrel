@@ -1,4 +1,4 @@
-"""The browser usage endpoints are read-only projections of local records."""
+"""Usage endpoints are read-only projections of local records."""
 
 from __future__ import annotations
 

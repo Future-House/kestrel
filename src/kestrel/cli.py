@@ -193,7 +193,10 @@ def serve(
     runs_dir: Path = Path(RUNS_DIR),
     host: str = "127.0.0.1",
     port: int = 8765,
-    ui_dir: Path | None = None,
+    dev_origin: Annotated[
+        list[str] | None,
+        typer.Option(help="Allow a loopback HTTP origin for an external client (repeatable)."),
+    ] = None,
     kosmos_logs_dir: Annotated[
         Path | None, typer.Option(help="Local Kosmos harvests and indexed batch results.")
     ] = None,
@@ -211,46 +214,25 @@ def serve(
     chat: Annotated[
         str | None,
         typer.Option(
-            help="Chat engine: 'ldp' (default), 'pi', or 'replay' (offline). Live sessions "
-            "require budget confirmation in the UI and may incur provider charges."
+            help="Chat engine: 'replay' (offline), 'ldp', or 'pi'. Disabled by default. "
+            "Live sessions require --allow-chat and explicit per-session budget confirmation."
         ),
     ] = None,
     allow_chat: Annotated[
         bool,
         typer.Option(help="Permit LIVE chat (spends model tokens)."),
     ] = False,
-    read_only: Annotated[
-        bool, typer.Option(help="Use the read-only runs browser without default workspace or chat.")
-    ] = False,
 ) -> None:
-    """Serve the local UI with a workspace and LDP chat (needs the api and ldp extras)."""
+    """Serve the loopback API (needs the api extra; read-only by default)."""
     from kestrel.api.__main__ import LOOPBACK_BIND, main
-    from kestrel.api.workspace import MANIFEST_NAME, WorkspaceError, init_workspace
 
     if host not in LOOPBACK_BIND:
         raise typer.BadParameter(f"--host must be a loopback address {LOOPBACK_BIND}")
     if not 0 < port < 65536:
         raise typer.BadParameter("--port out of range")
-    if read_only and allow_writes:
-        raise typer.BadParameter("cannot combine --read-only and --allow-writes")
-    if not read_only:
-        if workspace is None:
-            workspace = DEFAULT_WORKSPACE
-            if not (workspace / MANIFEST_NAME).exists():
-                try:
-                    init_workspace(workspace)
-                except WorkspaceError as exc:
-                    typer.echo(f"error: {exc}", err=True)
-                    raise typer.Exit(1) from None
-        allow_writes = True
-        if chat is None:
-            chat = "ldp"
-        if chat in ("ldp", "pi"):
-            allow_chat = True
-
     argv = ["--runs-dir", str(runs_dir), "--host", host, "--port", str(port)]
-    if ui_dir:
-        argv += ["--ui-dir", str(ui_dir)]
+    for origin in dev_origin or []:
+        argv += ["--dev-origin", origin]
     if kosmos_logs_dir is not None:
         argv += ["--kosmos-logs-dir", str(kosmos_logs_dir)]
     if workspace:

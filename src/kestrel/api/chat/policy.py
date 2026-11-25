@@ -12,9 +12,9 @@ inside the Pi process. Run Pi in a container before using it with real data.
 
 Modes
 -----
-``workspace`` (UI default): analyze recorded runs, read ``uploads/``, and write drafts under
+``workspace`` (default): analyze recorded runs, read ``uploads/``, and write drafts under
 ``proposals/`` with approval; no bash and no eval-designer skill or CLI.
-``design`` (API/tests only): may read suites, AgentSpec, requests, profiles and the dev-only
+``design``: may read suites, AgentSpec, requests, profiles and the dev-only
 variant projection under ``.kestrel/design_view/``; may not read ``runs/``, raw variant files or
 logs (they contain held-out variants), or other ``.kestrel/`` internals; may propose (write new
 files) inside ``suites/``, ``profiles/``, ``preregistrations/``, each write behind a permission

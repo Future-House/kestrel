@@ -118,8 +118,13 @@ or mutation testing of agents. These are evaluation-*design* concerns, which is 
 
 - **Inspect AI** (MIT): `Task(dataset, solver, scorer)`, many scorers, Docker sandboxes,
   log viewer; `hf_dataset(..., revision=..., trust=False)` supports pinned revisions.
-  Kestrel should not rebuild an execution engine, sandboxing, or a log viewer. Potential
-  future: export Kestrel artifacts as Inspect tasks (not implemented).
+  An optional Inspect-compatible export is planned only where task and grading semantics
+  can be preserved. The [local compatibility probe](integration-experiments.md#offline-probes)
+  exercised Inspect itself; Kestrel does not yet export to Inspect.
+- **OpenTelemetry, OpenInference, and Phoenix** are candidates for trace transport, semantic
+  conventions, and local visualization, respectively. Kestrel does not yet emit these traces.
+  An adapter would link back to Kestrel evidence and preserve unknown attribution rather than
+  inferring execution links from display order. See the [adapter boundaries](architecture.md#presentation-and-interoperability).
 - **ToolUniverse** (Apache-2.0): 2,700+ scientific tools behind an "AI-Tool Interaction
   Protocol"/MCP. A tool source for agents under test and for tool-use tasks; not a benchmark
   designer. Kestrel must not duplicate a tool registry.

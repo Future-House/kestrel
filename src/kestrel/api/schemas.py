@@ -1,9 +1,9 @@
 """Boundary validation for files served by the local API, and the API's own response shapes.
 
 ``run.json`` is validated with the backend's own model, ``kestrel.models.run.BenchRun``
-(``kestrel.bench_run/v3``); v2 files are migrated to v3 on read (``migrate_run``), so the UI
-only ever receives v3. Drift between a run file and the installed backend is reported as a
-validation error (422) instead of reaching the UI. The runs list uses a lighter, tolerant head
+(``kestrel.bench_run/v3``); v2 files are migrated to v3 on read (``migrate_run``). Drift between
+run files and the installed backend is reported as a validation error (422) to API clients.
+The runs list uses a lighter, tolerant head
 model so one broken field does not hide a run from the list.
 """
 

@@ -18,7 +18,7 @@ MODE_LABELS: dict[str, str] = {
         "Can read recorded runs, traces, grades, and resource use; draft notes under proposals/."
     ),
     "design": (
-        "Design mode (API/tests only): can read suites (dev variants only), AgentSpec, requests, "
+        "Design mode: can read suites (dev variants only), AgentSpec, requests, "
         "profiles; cannot read runs/ or held-out variants; can write proposals only."
     ),
     "analysis": (

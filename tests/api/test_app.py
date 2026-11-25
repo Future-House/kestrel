@@ -138,14 +138,19 @@ def test_rejects_non_loopback_host(runs_dir: Path) -> None:
     assert c.get("/api/runs").status_code == 400
 
 
-def test_cors_only_dev_origin(client: TestClient) -> None:
-    ok = client.get("/api/runs", headers={"Origin": "http://127.0.0.1:5173"})
-    assert ok.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
-    bad = client.get("/api/runs", headers={"Origin": "http://evil.example"})
+def test_cors_requires_explicit_origin(client: TestClient, runs_dir: Path) -> None:
+    origin = {"Origin": "http://127.0.0.1:5173"}
+    assert "access-control-allow-origin" not in client.get("/api/runs", headers=origin).headers
+
+    configured = TestClient(
+        create_app(Settings(runs_dir=runs_dir, dev_origins=(origin["Origin"],))), base_url=LOCAL
+    )
+    ok = configured.get("/api/runs", headers=origin)
+    assert ok.headers.get("access-control-allow-origin") == origin["Origin"]
+    bad = configured.get("/api/runs", headers={"Origin": "http://evil.example"})
     assert "access-control-allow-origin" not in bad.headers
-    pre = client.options(
-        "/api/runs",
-        headers={"Origin": "http://127.0.0.1:5173", "Access-Control-Request-Method": "POST"},
+    pre = configured.options(
+        "/api/runs", headers={**origin, "Access-Control-Request-Method": "POST"}
     )
     assert pre.status_code == 400
 
@@ -159,19 +164,7 @@ def test_security_headers_and_no_cdn_docs(client: TestClient) -> None:
     assert client.get("/api/openapi.json").status_code == 200
 
 
-def test_serves_built_ui(runs_dir: Path, tmp_path: Path) -> None:
-    ui = tmp_path / "dist"
-    (ui / "assets").mkdir(parents=True)
-    (ui / "index.html").write_text("<!doctype html><title>kestrel</title>")
-    (ui / "assets" / "app.js").write_text("console.log(1)")
-    c = TestClient(create_app(Settings(runs_dir=runs_dir, ui_dir=ui)), base_url=LOCAL)
-    assert "kestrel" in c.get("/").text
-    assert c.get("/assets/app.js").status_code == 200
-    assert c.get("/assets/../../secret.json").status_code == 404
-    assert c.get("/api/runs").status_code == 200  # API routes win over the static mount
-
-
-def test_no_ui_message(client: TestClient) -> None:
-    r = client.get("/")
-    assert r.status_code == 200
-    assert "No built UI" in r.text
+def test_only_api_routes_are_served(client: TestClient) -> None:
+    assert client.get("/").status_code == 404
+    assert client.get("/assets/app.js").status_code == 404
+    assert client.get("/api/runs").status_code == 200

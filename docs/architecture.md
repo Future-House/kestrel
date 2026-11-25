@@ -524,8 +524,8 @@ fabricated; no default single score.
 | `reports/`, `bench.py`, `cli.py` | rendering (caveats from `run.json`), orchestration (writes `run.json` via `BenchRun`, `inputs/`, agent-runs manifests), CLI |
 | `api/` | local API (`[api]` extra): runs (read), workspace files, write plumbing, SSE events, jobs, chat (`kestrel.chat/v1` replay + optional Pi RPC adapter). `paths.py`/`schemas.py`/`store.py` have no web deps. `app.py` + `__main__.py` (FastAPI/uvicorn, lazy). Empty `[chat]` extra documents Pi as npm, not pip |
 
-Planned additions: CLI adapters (Edison job AUT lives in `integrations/edison.py`). Top-level `ui/` is the React app (not part
-of the Python package source).
+`reviews/` collects and fingerprints recorded evidence, binds human and model reviews to
+rubric versions, and supports workbook exchange. Its Python service does not require FastAPI.
 
 ## 9. Ownership
 
@@ -533,21 +533,21 @@ of the Python package source).
 |---|---|
 | Environments, tools, rollouts, trajectories, agent definitions | Aviary / LDP (reuse) |
 | Scientific database/tool access | ToolUniverse, HF `HfApi`, user environments (reuse) |
-| Sandboxing, log viewers | Docker / OS sandboxes; Inspect/Phoenix for viewers. Kestrel keeps only a minimal runner (§3.2), not a platform |
+| Sandboxing, log viewers | Docker and OS sandboxes; optional Inspect and Phoenix adapters are planned. Kestrel owns its runner and records (§3.2). |
 | Skill/prompt evolution of agents | EvoSkill (reuse via adapter; Apache-2.0) |
 | HF revision pinning in Aviary datasets | Aviary (upstream PR candidate) |
 | Evaluation-design schemas, provenance, recipes, verifiers, variants, design metrics | **Kestrel** |
 
 ## 10. Dependency boundaries
 
-Base: `pydantic`, `pyyaml`, `typer`. Extras: `[aviary]`, `[ldp]` (`fhlmi>=1.10`),
-`[hf]` (`huggingface_hub>=2.4,<3` for the `httpx2` client-factory hook used by the host allowlist,
-`pyarrow` for parquet; **no `datasets`**, so no loading scripts or remote code),
-`[builder]` (Aviary + LDP + LMI/LiteLLM + `[hf]` deps), `[api]` (FastAPI, uvicorn; **[built]**,
-imported lazily by `kestrel serve` / `python -m kestrel.api`; the built UI bundle is not yet in
-the wheel, see `docs/ui_packaging_proposal.md`), `[chat]` (**[built]** as an empty extra: the Pi
-adapter is in `kestrel.api.chat`; Pi itself is `npm i -g @earendil-works/pi-coding-agent`, never
-run live here). The sandbox needs no Python extra (Docker CLI or macOS `sandbox-exec`).
+Base: `pydantic`, `pyyaml`, `typer`, `openpyxl`, and `defusedxml`; the last two support
+workbook review. Extras: `[aviary]`, `[ldp]` (`fhlmi>=1.10`), `[hf]`
+(`huggingface_hub>=2.4,<3` for the `httpx2` client-factory hook used by the host allowlist,
+`pyarrow` for Parquet input; **no `datasets`**, so no loading scripts or remote code),
+`[builder]` (Aviary + LDP + LMI/LiteLLM + `[hf]` deps), and `[api]` (FastAPI and Uvicorn,
+loaded by `kestrel serve` / `python -m kestrel.api`). The empty `[chat]` extra documents
+optional Pi RPC; Pi is an external tool and the adapter has been tested only with a fake.
+The sandbox needs no Python extra (Docker CLI or macOS `sandbox-exec`).
 `[edison]` extra (`edison-client>=0.18`) for a live `EdisonClient`; the usage mapper and the
 AUT adapter import that package only in `EdisonAgentUnderTest.from_env`. Tests never need it.
 Optional integrations import lazily. No private FutureHouse infrastructure is required.
@@ -579,22 +579,22 @@ Optional integrations import lazily. No private FutureHouse infrastructure is re
 - Real cases: a separate suite with `provenance: real_permissioned`, kept outside this repo
   unless publication is authorized.
 
-## 12. Local API and UI [partly built: workspace writes + chat replay + LDP chat; see roadmap M3.5]
+## 12. Local HTTP API and scientific review [built]
 
-Status: **[built]** local API `src/kestrel/api/` (`[api]` extra; `kestrel serve`; loopback only)
-and UI in `ui/` on a vendored Feathers subset; see `ui/README.md`. Runs remain readable without a
-workspace. `kestrel serve` creates or reuses the default workspace, enables writes, and selects LDP chat; `--read-only` starts the runs browser without those defaults. The default workspace is `.kestrel/workspace/` in the checkout and uses the checkout's `runs/`; other workspaces use their own `runs/`. Workspace data is gitignored on creation. Workspace features include request/AgentSpec review, variant approval, diffs, run launcher + jobs, SSE file/job events, and chat. The lower-level API requires `--allow-writes` (CSRF token, Origin check, JSON-only, sha256 409, atomic writes, audit log).
-Chat: `--chat replay` (offline fixtures), `--chat ldp` (in-process LDP/Aviary;
-scripted tests; **live model not run**), or `--chat pi` (optional; **tested only
-against `tests/api/fake_pi.py`, never against real Pi**). Protocols: `kestrel.api_events/v1`,
-`kestrel.chat/v1` (`kestrel schema chat-events|api-events|agent-spec`). The browser starts one live
-workspace conversation on the first send, without choosing a task mode. The agent can read workspace
-runs and scientist files under `uploads/`, and draft under `proposals/` after a write approval, but
-it cannot execute shell commands or modify registered rules. The live session is in server memory (one at a time). After each turn, and when the session
-closes, Kestrel writes the export format to `.kestrel/chat/<session_id>.txt`. That directory is
-not readable by the assistant. Archives are records, not resumable model sessions. The UI chat
-session is workspace analysis of recorded runs; it does not start eval-designer tools or prompts.
-The API still accepts explicit design and analysis modes for existing clients and offline tests.
+`kestrel serve` (`[api]` extra) runs a read-only loopback API by default. A workspace
+adds request and AgentSpec inspection, variant decisions, diffs, offline job control, and
+SSE events. Writes require `--allow-writes`, JSON and a per-process token, plus an allowlisted
+origin when supplied. Workspace mutations keep their actor, checksum, audit, and atomic-write
+checks. The CLI and Python library work directly with the same versioned JSON/YAML records.
+
+Chat is opt-in: `--chat replay` uses offline fixtures, `--chat ldp` has scripted LDP/Aviary tests,
+and `--chat pi` has fake Pi RPC tests only. Live engines require `--allow-chat` and per-session
+budget confirmation. `workspace` chat can read recorded runs and uploads and draft under
+`proposals/` after write permission; `design` mode uses dev projections and cannot read recorded
+runs; `analysis` mode is read-only. These tool policies are not OS isolation. Chat cannot make
+scientific approvals. The server holds one active conversation and writes a transcript to
+`.kestrel/chat/<session_id>.txt` after turns and close. Archives are not resumable model sessions.
+Use `kestrel schema chat-events` or `kestrel schema api-events` for the event contracts.
 
 | Endpoint | Returns |
 |---|---|
@@ -602,7 +602,7 @@ The API still accepts explicit design and analysis modes for existing clients an
 | `GET /api/runs` | run summaries (CLI: `kestrel runs list`); `?catalog=true` omits directories without a readable benchmark header and matching run ID |
 | `GET /api/runs/{run}/review` | `kestrel.run_review/v1`, the allowlisted manifest, measurements, and evidence links for the Runs workspace |
 | `POST /api/runs/{run}/expert-review/{export,preview,confirm}` | ZIP export, workbook validation preview, and explicit confirmation using the local JSON write guard. |
-| `POST /api/runs/{run}/expert-review/native/{open,preview,confirm}` | Browser evidence snapshot, response validation preview, and explicit confirmation using the same write guard. |
+| `POST /api/runs/{run}/expert-review/native/{open,preview,confirm}` | Native JSON evidence snapshot, response validation preview, and explicit confirmation using the same write guard. |
 | `GET /api/runs/{run}/expert-review/native/{rubrics,history}` | Registered approved rubric identifiers and saved human review revisions. Append a submission ID to `history` for its rows. |
 | `GET /api/runs/{run}/expert-review/native/{review_id}/evidence/{item}` | Complete recorded item JSON or a numbered artifact (`?artifact={id}`) as a download bound to the evidence snapshot. |
 | `GET /api/runs/{run}/expert-review/summary` | Separate human and model counts and distributions for a study and rubric version, with submission history. |
@@ -614,10 +614,9 @@ The API still accepts explicit design and analysis modes for existing clients an
 | `GET /api/usage/harvest?key={relative_directory}` | Requested session, tree remainder, and execution and model breakdowns from `--kosmos-logs-dir`. |
 | `GET /api/usage/bench/{run}` | Usage and status projections of the benchmark's agent result files. |
 
-The Usage screen reads these dedicated endpoints, which omit raw responses, conversation
-bodies, and source material. The harvest root is opt-in, and these endpoints do not collect
-new provider data. See [usage accounting](usage.md#inspect-local-usage-in-the-ui) for scope and
-attribution limits.
+Usage endpoints omit raw responses, conversation bodies, and source material and do not
+collect new provider data. See [local usage accounting](usage.md#inspect-local-runs-and-usage)
+for scope and attribution limits.
 
 Workspace (needs `--workspace`): session, file reads, variant propose/edit/approve/reject/review,
 docs, diffs, history, jobs, `GET /api/events`, chat sessions/events. Writes also need
@@ -628,41 +627,14 @@ docs, diffs, history, jobs, `GET /api/events`, chat sessions/events. Writes also
 variant set + approval log, metric profile, pre-registration, `suite.yaml` under
 `<run>/inputs/`), and `git_commit: null` unless it is a real SHA.
 
-**[planned]** metric-profile editor, pre-registration lock UI, chat-assisted rubric drafting and workbook upload, an endpoint
-serving `inputs/` snapshot *contents*, shipping the bundle in the wheel (proposal:
-`docs/ui_packaging_proposal.md`, awaiting approval), and live LDP chat against a real model
-(needs an approved budget). Request/AgentSpec *forms* are still secondary: review + file edits first.
+### 12.1 Run catalog and review projections [built, offline fixtures]
 
-```
-Kestrel core (Python)  ──►  local API (FastAPI, localhost only)  ──►  ui/ (React + Feathers)
-       ▲                              ▲
- CLI / Python API              chat engine (replay / LDP / optional Pi)
-```
-
-- **Shared state is the contract.** Requests, AgentSpecs, artifacts, recipes, variants,
-  approvals, and run results are versioned JSON/YAML files. The API is a thin layer over them;
-  the UI never holds state the CLI cannot see. Every UI action has a CLI/Python equivalent.
-- **UI stack:** React 19 + TypeScript + Tailwind 4 + Feathers (FutureHouse component library,
-  Radix/shadcn-based, dark mode, Storybook). Feathers has no chat transcript, streaming, tool-call
-  card, chart, or diff components: those are built in `ui/`. Follow Feathers' `CLAUDE.md`: call
-  its Storybook MCP server before UI work when that server is listed; otherwise read vendored
-  sources. Do not hand-edit `ui/src/vendor/feathers`.
-- **Screens [built]:** runs, artifact viewer, and local usage; workspace home; request/AgentSpec review; variant
-  approval; launch/jobs; chat (replay + LDP); and browser and workbook expert review. **[planned]:** metric profile and pre-registration lock.
-- **Boundaries:** API binds to localhost; no secrets in the browser; long runs are jobs with
-  status files; the UI ships as an optional built bundle (`[api]` extra), not in the base wheel.
-- Chat and panels use the same workspace files, but only the human can record a scientific approval.
-
-### 12.1 Runs workspace [built, offline fixtures]
-
-The right pane is only a folder-style catalog of Kestrel benchmarks and validated results named
-by batch indexes under `runs/` or the configured legacy harvest root. `runs/batches/demo-synthetic/` is a bundled synthetic batch result; other runs and chat proposals are gitignored. Batch and case identifiers form nested collapsible folders. The center shows a placeholder until a run is selected. **Verbose** opens on the trace table, where + and − collapse or expand a branch and selecting a row shows its messages, tool calls, and output beside the review form. **Lite** opens the output-evidence editor. **Export** downloads one workbook and its evidence in the selected mode; **Import** opens the file picker and shows a preview inline.
-Provenance and the selected record's measurements and evidence live in a
-panel opened from the info control beside the run title. Metric summaries, variant detection, and artifacts remain at their hash routes. Case and designer IDs come
-from `config` and represent declared benchmark work. Agent results, per-task grades, and
-provider trace nodes are observations. The workspace keeps agent chat mounted across run and
-view changes. **Metrics** is one metric × designer summary (quality, cost, and performance as
-dimension groups), a split filter, and CSV / `report.md` downloads.
+`GET /api/run-catalog` lists benchmarks and validated batch and Kosmos records under the
+configured roots. `runs/batches/demo-synthetic/` is a bundled synthetic batch result.
+The declared case and designer identifiers describe planned benchmark work. Agent results,
+per-task grades, and provider trace nodes describe observations. `kestrel.run_review/v1` is a
+bounded projection for inspection; use the canonical records and full review evidence to
+support scientific claims.
 
 A task can attach a Kosmos graph through its recorded `kosmos_complete_log_index`.
 The API accepts the recorded location only inside `runs/` or the configured harvest root, rejects symlink
@@ -688,38 +660,26 @@ deliverables and their inputs. Promoted handoff attachments and legacy attachmen
 through a sibling handoff manifest are excluded from automatic task attachment selection.
 
 The shared `kestrel.rubric/v1` schema stores criterion instructions and discrete nominal or
-ordinal score codes. Each study/version identifies immutable rubric content with explicit draft
-or approval status. Opening a browser review or exporting a workbook records a
-`kestrel.review_export/v1` manifest with aliases, source paths, and selected-evidence
-fingerprints in `.kestrel-reviews/reviews.sqlite3` under the runs directory. The Lite browser
-scoring area identifies the built-in draft and can select an approved rubric registered in that
-store. Both Lite surfaces use per-snapshot aliases and omit run provenance, model, harness, agent, and
-automated judge metadata from the evidence projection. Task context, outputs, and selected
-file bytes are included without identity scanning. The selected view also sets the workbook
-export mode. Verbose exposes identifying trace evidence and includes source references so the
-browser can match a trace row to its own evidence. Its modal navigates the visible trace rows
-and allows comments only on rows with a matching item.
+ordinal score codes. A study and version identify immutable rubric content with explicit draft
+or approved status. Native JSON review and workbook export record a `kestrel.review_export/v1`
+manifest with aliases, source paths, and evidence fingerprints in
+`.kestrel-reviews/reviews.sqlite3` under the runs directory. Lite evidence uses per-snapshot
+aliases and omits run provenance, model, harness, agent, and model-judge metadata. It does not
+scan included task context, outputs, or selected file bytes for identities. Verbose evidence
+includes source references and may expose sensitive and identifying trace content.
 
-The browser retrieves complete evidence by snapshot and item alias, and attachments by ordinal
-within that item. The service resolves those identifiers against the manifest and checks the
-current source before returning bytes. Artifact responses use attachment disposition and the
-browser renders full item JSON as text, because selected evidence can contain active content.
-The workbook importer validates the package, rubric, and evidence sheets without evaluating
-formulas or extracting ZIP entries. Workbook and Lite browser scores use the same criterion
-validation; blank, explicitly missing, omitted, inapplicable, and invalid responses remain
-distinct. Both submission paths recheck the source at preview and confirmation. Confirmation
-binds to the exact workbook bytes or validated browser responses and appends a
-`kestrel.review_submission/v1` record. The browser submits the current card, with optional
-`item_comments` bound to the evidence snapshot. Verbose browser submissions contain no score
-rows. The server records the configured actor or local account, and the browser supplies the
-local calendar date at preview; neither field appears in native forms, previews, or saved entries.
-Workbook metadata is still supplied by the reviewer.
+The service checks the current source before returning full item evidence by snapshot and
+alias or attachment bytes by ordinal. The workbook importer validates the package, rubric,
+and evidence sheets without evaluating formulas or extracting ZIP entries. Workbook scores
+and native Lite scores use the same validation; blank, explicitly missing, omitted,
+inapplicable, and invalid responses remain distinct. Both paths recheck evidence at preview
+and confirmation. Confirmation binds to the exact workbook bytes or validated native payload
+and appends a `kestrel.review_submission/v1` record. Native Verbose submissions accept only
+comments. The HTTP route uses the configured actor or local account for native reviews and
+takes the review date from the client; workbook metadata is supplied by the reviewer.
 
-For saved entries, the service resolves the card alias within the open manifest and matches
-`item_id` and `evidence_sha256` within the same run and mode. The collapsed **Comments** or
-**Reviews** section counts saved human submissions with a response for that card, including
-matching workbook imports. Verbose displays comments only, while Lite groups scores and any
-comment by submission. Model judgments do not enter either section.
+Item history joins saved human entries, including workbook imports, by `item_id` and
+`evidence_sha256` within the same run and mode. Model judgments remain separate.
 
 Summaries join by item, evidence revision, and criterion; newer submissions supersede earlier
 ones for the same reviewer at that scope. Exact pairwise human agreement is descriptive, so it
@@ -807,12 +767,12 @@ an authenticated origin) needs review before import is exposed.
 
 ### 12.4 Agent shell and job approvals [open]
 
-Use the configured workspace as the fixed working directory. UI chat stays workspace analysis of
-recorded runs; do not add eval-designer tools to it. The next launch tool should accept a structured suite, designer, split,
-and run specification, then delegate to the existing `JobManager` preflight and launch path.
-Present the resolved command, write scope, estimates or caps, and expected effects before a
-one-shot human confirmation; show the result via job events and use the returned ID for the job
-and Runs links. Do not turn a browser message into a shell endpoint. A future Bash tool needs
+Use the configured workspace as the fixed working directory. Workspace chat analyzes recorded
+runs; evaluation-design sessions have a separate access policy. A future launch tool would
+accept a structured suite, designer, split, and run specification, then delegate to the existing
+`JobManager` preflight and launch path. Present the resolved command, write scope, estimates or
+caps, and expected effects before a one-shot human confirmation. Record the result through job
+events and link it to the run ID. A future Bash tool needs
 OS-enforced file/process isolation, a scrubbed environment, no network by default, no inherited
 credentials, bounded output and runtime, and explicit writable roots for proposals. The existing
 Pi policy controls tool calls but is not an OS sandbox. Do not expand it on the strength of a
@@ -820,4 +780,28 @@ command classifier alone. Destructive operations need separate human action, and
 run or approval record remains prohibited. Changes to registered evaluation rules require human
 review and a new lock. Paid jobs need explicit USD and wall-time caps and an approval bound to
 those exact parameters before spawning.
+
+## Presentation and interoperability
+
+**Built.** Versioned JSON and YAML are the scientific records. Use `BenchRun`,
+`AgentRunResult`, `BatchRun`, review records, and metric results from Python or the CLI.
+`kestrel bench report` renders Markdown. `kestrel review export` writes a review XLSX and its
+selected evidence in a ZIP; it is a review instrument, not a general spreadsheet export.
+
+**Planned, optional adapters.** Build analysis on the existing Python models and functions so
+CLI exports, figures, and reports share the same scientific definitions:
+
+| Adapter | Intended use |
+|---|---|
+| CSV, JSON, and Parquet | Exchange derived analysis tables and evidence references; retain metric version, split, units, and explicit statuses. Canonical JSON records already exist. |
+| Excel | Produce optional summary workbooks separately from the existing review instrument. |
+| Matplotlib and Plotly | Reproduce publication figures with Fignimble-compatible Matplotlib code and vector SVG or PDF exports. Use Plotly or an existing viewer for optional interactive exploration. |
+| OpenTelemetry, OpenInference, and Phoenix | Map supported trace fields to telemetry conventions for local Phoenix visualization. Link back to evidence and keep unsubstantiated execution links unattributed. |
+| Inspect | Export only tasks or results whose grader, inputs, evidence, and status semantics can be mapped and checked for parity. |
+| HTML, Quarto, and notebooks | Render reproducible reports from pinned records with analysis versions and parameters recorded. |
+
+Each adapter must retain provenance, state uncertainty and denominators, and distinguish
+unmeasured or inapplicable values from recorded zero. Apply privacy and split restrictions
+before writing exports or emitting telemetry. Omit sensitive payloads by default, and reject
+or disclose any loss of scientific meaning rather than coercing it into a supported field.
 

@@ -1,4 +1,4 @@
-"""``python -m kestrel.api --runs-dir runs`` : serve the read-only local API (and UI).
+"""``python -m kestrel.api --runs-dir runs``: serve the local API read-only by default.
 
 Binds to loopback only; non-loopback hosts are refused (there is no override).
 """
@@ -16,7 +16,7 @@ DEFAULT_PORT = 8765
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        prog="python -m kestrel.api", description="Kestrel local read-only API and UI."
+        prog="python -m kestrel.api", description="Kestrel local API (read-only by default)."
     )
     p.add_argument("--runs-dir", type=Path, default=Path("runs"))
     p.add_argument(
@@ -25,16 +25,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--host", default="127.0.0.1", help="Loopback only: 127.0.0.1, ::1, localhost.")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument(
-        "--ui-dir",
-        type=Path,
-        default=None,
-        help="Built UI bundle (ui/dist). Default: ui/dist if it exists.",
-    )
-    p.add_argument(
         "--dev-origin",
         action="append",
-        default=None,
-        help="Allowed CORS origin (loopback URLs only; repeatable). Default: Vite dev server.",
+        default=[],
+        help="Allow a loopback HTTP origin for an external client (repeatable; none by default).",
     )
     p.add_argument(
         "--workspace", type=Path, default=None, help="Serve a workspace (kestrel workspace init)."
@@ -75,11 +69,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error(f"--host must be a loopback address {LOOPBACK_BIND}; got {args.host!r}")
     if not 0 < args.port < 65536:
         p.error("--port out of range")
-    for origin in args.dev_origin or []:
+    for origin in args.dev_origin:
         if not origin.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:")):
             p.error(f"--dev-origin must be a loopback http origin; got {origin!r}")
-    if args.ui_dir is None and Path("ui/dist/index.html").is_file():
-        args.ui_dir = Path("ui/dist")
     return args
 
 
@@ -87,7 +79,7 @@ def build_config(args: argparse.Namespace):  # -> uvicorn.Config (lazy import)
     try:
         import uvicorn
 
-        from kestrel.api.app import DEFAULT_DEV_ORIGINS, Settings, create_app
+        from kestrel.api.app import Settings, create_app
     except ImportError as exc:  # pragma: no cover - depends on installed extras
         raise SystemExit(
             f"The local API needs the 'api' extra: pip install 'fhkestrel[api]' ({exc})"
@@ -97,8 +89,7 @@ def build_config(args: argparse.Namespace):  # -> uvicorn.Config (lazy import)
     settings = Settings(
         runs_dir=args.runs_dir,
         kosmos_logs_dir=args.kosmos_logs_dir,
-        ui_dir=args.ui_dir,
-        dev_origins=tuple(args.dev_origin or DEFAULT_DEV_ORIGINS),
+        dev_origins=tuple(args.dev_origin),
         workspace=args.workspace,
         allow_writes=args.allow_writes,
         actor=read_actor() if args.workspace else None,  # read once, at startup
@@ -136,7 +127,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     where = f"workspace: {args.workspace}" if args.workspace else f"runs: {args.runs_dir}"
     print(
         f"Kestrel API ({mode}) on http://{args.host}:{args.port}  {where}"
-        + (f"  ui: {args.ui_dir}" if args.ui_dir else "  ui: none")
         + (f"  chat: {args.chat}" if args.chat else ""),
         file=sys.stderr,
     )

@@ -1,7 +1,7 @@
 """Replay engine: a fake chat engine that emits ``kestrel.chat/v1`` from recorded JSONL fixtures.
 
-No model, no network, no subprocess: it exists so the UI (and the session/route plumbing) can be
-built and tested offline, and so recorded Pi runs can be replayed through the same interface.
+Replay exercises clients and session handling offline, without a model, network, or subprocess.
+It also supports replaying recorded Pi runs through the same interface.
 
 Fixture format (one JSON object per line; blank lines and ``#`` comment lines are ignored):
 
@@ -9,9 +9,9 @@ Fixture format (one JSON object per line; blank lines and ``#`` comment lines ar
   ``turn_id`` is filled in by the engine (write ``"$turn"``); ``id`` and ``message_id`` values are
   prefixed with the turn id so multi-turn sessions never collide. The echo of the user's own
   ``user_message`` is emitted automatically at the start of each turn.
-- ``{"_control": "wait_permission", "id": "p1"}``: pause until the UI answers that
+- ``{"_control": "wait_permission", "id": "p1"}``: pause until the client answers that
   ``permission_request``; the answer selects the branch (``allow`` | ``deny``).
-- ``{"_control": "wait_cancel"}``: pause until the UI sends ``cancel`` (branch ``cancelled``).
+- ``{"_control": "wait_cancel"}``: pause until the client sends ``cancel`` (branch ``cancelled``).
 - ``"_when": "allow" | "deny" | "cancelled"`` on any line: emit only on that branch. Once a turn
   is cancelled, lines without ``_when: cancelled`` are skipped.
 - ``"_delay_ms": n``: pause before the line (default: the engine's ``delay_ms``).
@@ -169,7 +169,7 @@ class ReplayEngine(ChatEngine):
                     "type": "error",
                     "turn_id": turn,
                     "code": "replay_timeout",
-                    "message": "replay waited too long for a UI response",
+                    "message": "replay waited too long for a client response",
                     "recoverable": False,
                 }
             )

@@ -1,9 +1,9 @@
-"""Wire protocols as code (base-install; the UI mirrors these with zod, parity-tested).
+"""Wire protocols shared by Python and HTTP clients, available in the base install.
 
 1. **API events** (``GET /api/events``, SSE, workspace-scoped), ``kestrel.api_events/v1``:
    ``file_changed {path, sha256, by}``, ``job_status {run_id, state}``, ``heartbeat``.
-2. **Chat** (``kestrel.chat/v1``): events relayed from a chat engine to the UI
-   (``ChatEvent``) and messages the UI sends back (``ChatClientMessage``).
+2. **Chat** (``kestrel.chat/v1``): events relayed from a chat engine to the client
+   (``ChatEvent``) and messages the client sends back (``ChatClientMessage``).
 
 There is deliberately NO chat event or client message for scientific approvals (variant
 approval, review gates, pre-registration lock): those happen only through panel buttons by a
@@ -58,7 +58,7 @@ class ApiEventsSchema(StrictModel):
     event: ApiEvent
 
 
-# ---------------------------------------------------------------- chat: engine -> UI
+# ---------------------------------------------------------------- chat: engine -> client
 
 
 class _ChatBase(StrictModel):
@@ -163,7 +163,7 @@ chat_event_adapter: TypeAdapter[
     | TurnEnd
 ] = TypeAdapter(ChatEvent)
 
-# ---------------------------------------------------------------- chat: UI -> engine
+# ---------------------------------------------------------------- chat: client -> engine
 
 
 class UserMessage(StrictModel):
@@ -192,7 +192,7 @@ client_message_adapter: TypeAdapter[UserMessage | PermissionResponse | Cancel] =
 class ChatProtocolSchema(StrictModel):
     """Schema carrier for ``kestrel schema chat-events`` (not a payload).
 
-    ``server_event``: what the engine sends; ``client_message``: what the UI sends back.
+    ``server_event``: what the engine sends; ``client_message``: what the client sends back.
     """
 
     protocol: Literal["kestrel.chat/v1"] = CHAT_PROTOCOL

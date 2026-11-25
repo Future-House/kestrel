@@ -1,4 +1,4 @@
-"""Read-only usage projections for the local UI. Raw provider and run payloads stay on disk."""
+"""Read-only usage projections. Raw provider and run payloads stay on disk."""
 
 from __future__ import annotations
 

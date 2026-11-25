@@ -23,8 +23,14 @@ LOCAL = "http://127.0.0.1"
 TOKEN = "t" * 40
 
 
-def make_client(ws: Path, *, writes: bool = True, actor: str | None = ACTOR) -> TestClient:
-    app = create_app(Settings(workspace=ws, allow_writes=writes, actor=actor, csrf_token=TOKEN))
+def make_client(
+    ws: Path, *, writes: bool = True, actor: str | None = ACTOR, origins: tuple[str, ...] = ()
+) -> TestClient:
+    app = create_app(
+        Settings(
+            workspace=ws, allow_writes=writes, actor=actor, csrf_token=TOKEN, dev_origins=origins
+        )
+    )
     return TestClient(app, base_url=LOCAL, headers={"X-Kestrel-Token": TOKEN})
 
 
@@ -80,18 +86,18 @@ def test_token_required(client: TestClient, variants_rel: str) -> None:
     assert post(bare, "/api/workspace/variants/approve", body).status_code == 403
 
 
-def test_origin_checked(client: TestClient, variants_rel: str) -> None:
+def test_origin_checked(client: TestClient, workspace_dir: Path, variants_rel: str) -> None:
     body = {"path": variants_rel, "expected_sha256": "sha256:0", "ids": ["x"]}
-    r = post(
-        client, "/api/workspace/variants/approve", body, headers={"Origin": "http://evil.example"}
-    )
-    assert r.status_code == 403 and r.json()["error"] == "bad_origin"
-    same = post(client, "/api/workspace/variants/approve", body, headers={"Origin": LOCAL})
-    assert same.status_code != 403  # same-origin passes the guard (then 409 stale sha)
-    dev = post(
-        client, "/api/workspace/variants/approve", body, headers={"Origin": "http://localhost:5173"}
-    )
-    assert dev.status_code != 403
+    path = "/api/workspace/variants/approve"
+    origin = "http://localhost:5173"
+    for rejected in ("http://evil.example", origin):
+        r = post(client, path, body, headers={"Origin": rejected})
+        assert r.status_code == 403 and r.json()["error"] == "bad_origin"
+    same = post(client, path, body, headers={"Origin": LOCAL})
+    assert same.status_code == 409  # same-origin passes the guard, then stale sha fails
+    configured = make_client(workspace_dir, origins=(origin,))
+    allowed = post(configured, path, body, headers={"Origin": origin})
+    assert allowed.status_code == 409
 
 
 def test_json_only(client: TestClient, variants_rel: str) -> None:

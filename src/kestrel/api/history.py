@@ -5,7 +5,7 @@ records ``{ts, path, sha256, by, label}``). Labels:
 
 - ``seen``: the user opened this version in a panel (set via the API),
 - ``approved``: a scientific approval was recorded on this version (set by the approval service,
-  so CLI approvals count the same as UI approvals),
+  so CLI approvals count the same as API approvals),
 - ``null``: observed (API write, or external edit seen by the watcher).
 
 "Changed since last approved/seen" = diff against the newest entry of that label for the path.

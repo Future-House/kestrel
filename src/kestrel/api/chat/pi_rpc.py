@@ -168,7 +168,7 @@ class PiRpcEngine(ChatEngine):
         self._tasks: list[asyncio.Task[None]] = []
         self._turn: _Turn | None = None
         self._turn_n = 0
-        self._pending: dict[str, str] = {}  # permission id -> UI request id (same)
+        self._pending: dict[str, str] = {}  # permission id -> client request id (same)
         self._cmds: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._cmd_n = 0
         self._stderr: list[str] = []
@@ -556,7 +556,7 @@ class PiRpcEngine(ChatEngine):
             with contextlib.suppress(SessionClosed):
                 await self._send({"type": "abort"})
 
-    # ------------------------------------------------------------------ UI -> Pi
+    # ------------------------------------------------------------------ client -> Pi
     async def handle(self, msg: UserMessage | PermissionResponse | Cancel) -> None:
         ctx = self._ctx
         assert ctx is not None

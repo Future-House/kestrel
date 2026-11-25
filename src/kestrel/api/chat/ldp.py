@@ -8,9 +8,9 @@ per-session budget confirmation. Tests drive ``ScriptedChatAgent`` (no model).
 not fake ``assistant_delta`` streaming.
 
 Every tool call goes through ``policy.decide``. ``ask`` becomes a ``permission_request`` and waits
-for the UI. Subprocesses set ``KESTREL_AGENT_SESSION=1`` so scientific approvals are refused in
-the backend. Design mode (API/tests only) regenerates ``design_view.materialize`` before each
-turn; workspace chat does not.
+for the client. Subprocesses set ``KESTREL_AGENT_SESSION=1`` so scientific approvals are refused
+in the backend. Design mode regenerates ``design_view.materialize`` before each turn; workspace
+chat does not.
 """
 
 from __future__ import annotations

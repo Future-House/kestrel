@@ -37,7 +37,7 @@ hf = ["huggingface_hub>=2.4,<3", "pyarrow>=14"]
 # Builder agent (M3): Aviary environment + LDP agent + LMI/LiteLLM clients + HF access.
 # Live model calls still require --allow-paid-api and an approved budget.
 builder = ["fhaviary>=0.30", "ldp>=1.11", "fhlmi>=1.10", "huggingface_hub>=2.4,<3", "pyarrow>=14"]
-# Local API + built UI (`python -m kestrel.api` / `kestrel serve`); localhost only.
+# Optional local HTTP API (`python -m kestrel.api` / `kestrel serve`); loopback only.
 api = ["fastapi>=0.115", "uvicorn>=0.30"]
 # Optional Pi RPC chat engine (comparison arm only; never run against real Pi here). Pi itself
 # is an external npm tool (`npm i -g @earendil-works/pi-coding-agent`), not pip-installable;

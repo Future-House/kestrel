@@ -3,8 +3,8 @@
 Each job is ``kestrel bench run`` in a child process (own session, so cancel can stop the whole
 group) writing ``<workspace>/runs/<run_id>/status.json`` (``kestrel.job_status/v1``:
 queued/running/done/failed/cancelled, pid, log path) and ``job.log`` next to the run it produces.
-No remote jobs, no queue: one job at a time. Paid or networked designers are refused here: the
-UI never passes ``--allow-paid-api`` (use the CLI, with an approved budget, for that).
+No remote jobs, no queue: one job at a time. The API refuses paid or networked designers;
+use the CLI with ``--allow-paid-api`` and an approved budget for those runs.
 
 Safety: the child gets a scrubbed environment (no ``*_API_KEY``/``*_TOKEN`` variables, hub offline),
 only processes this server started can be cancelled (never a pid read from a file), and a
@@ -248,7 +248,7 @@ class JobManager:
             "designers": rows,
             "preregistrations": self._prereg_status(suite, names),
             "paid_note": "Offline runs only. Paid or networked designers are never started "
-            "from the UI; use the CLI with --allow-paid-api and an approved budget.",
+            "through the API; use the CLI with --allow-paid-api and an approved budget.",
         }
 
     def _prereg_status(self, suite: Any, names: list[str]) -> list[dict[str, Any]]:
@@ -303,7 +303,7 @@ class JobManager:
         bad = [r for r in chosen if not r["known"] or not r["launchable"]]
         if bad:
             raise JobError(
-                "not launchable offline from the UI: "
+                "not launchable offline through the API: "
                 + "; ".join(
                     f"{r['name']} ({'unknown' if not r['known'] else 'needs network/paid API'})"
                     for r in bad

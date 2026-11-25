@@ -1,4 +1,4 @@
-"""Chat for the local UI: engine interface, sessions, replay, LDP, and optional Pi.
+"""Local chat: engine interface, sessions, replay, LDP, and optional Pi.
 
 Protocol: ``kestrel.chat/v1`` (``kestrel.api.protocol``). Base-install except ``routes``
 (``api`` extra). The LDP engine needs the ``ldp`` extra and ``--chat ldp --allow-chat``. The Pi

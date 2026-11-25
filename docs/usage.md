@@ -379,59 +379,75 @@ Probe-only dumps can be deleted.
 | `spans.jsonl` | AUT-emitted `kestrel.child_span/v1` records (ids, roles, optional unit_id/outcome/times/scalar attrs). Not inferred from GETs. |
 | `manifest.json` | **redacted index only**: ids, status codes, counts, USD, tool-name histogram, file-name prefixes, byte sizes, relative paths, cancel attempt records, child-span coverage counts |
 
-### Inspect local usage in the UI
+### Local HTTP API
 
-Choose a run in the right-hand **Runs** pane to inspect its trace, task grades, and usage at
-its recorded agent-result or task scope. Designer-quality metrics are omitted from the default
-run view. Legacy benchmarks provide no general pipeline plan or aggregate across all agents.
-The trace table shows metrics at the scope where they were recorded. A total appears on the
-row that records it; rows without a reading show `not recorded`.
-
-A matching task reference under `runs/`, or under `--kosmos-logs-dir` when specified, can add persona, project, session,
-execution, and clipped message, tool-call, and trajectory text for diagnosis. Metric cells color
-available provider-reported LLM USD, input or output tokens, task grades, or elapsed seconds.
-Missing values stay uncolored; zero is a recorded value. Cost does not propagate to messages or
-tool calls. Elapsed time from harvest timestamps requires both endpoints with time zones.
-Citations, private source names, and original absolute paths stay out of the review payload.
-Conversation bodies in the popup are still sensitive.
-
-The Runs pane lists live and post-hoc Kosmos records from
-`runs/kosmos/<persona>/<project>/<session>/<run-id>/`. Each record has `run.json`, a `provider/`
-capture, and `evaluation.json` when an evaluation was recorded. The directory uses `unknown` for
-missing persona or project IDs and preserves separate captures of the same session. The usage view
-scans `runs/` by default; `--kosmos-logs-dir` selects a different harvest root.
-
-`kestrel kosmos migrate` inventories local legacy captures. Run `kestrel kosmos migrate --apply`
-from the checkout to move them into the catalog and update batch indexes. The migration preserves
-provider files, including trajectory histories, and does not contact Edison. Existing batch indexes
-still record batch-level comparisons. Select an execution with a saved trajectory history and
-choose **View saved history** to page through state entries. The local file retains each full
-state; the UI displays a bounded preview and reports when that preview is truncated.
-
-Build the UI with `(cd ui && npm run build)`, then start the read-only server:
+Install `.[api]` from the checkout to use HTTP in addition to Python and the CLI. Start the
+server in one terminal and inspect it from another:
 
 ```sh
-kestrel serve --read-only --ui-dir ui/dist
+kestrel serve --runs-dir runs
+curl -fsS http://127.0.0.1:8765/api/health
+curl -fsS http://127.0.0.1:8765/api/run-catalog
 ```
 
-Press Ctrl+C to stop the server. Open event streams close during shutdown; other active requests
-have up to five seconds to finish before Uvicorn cancels them. Background job subprocesses are
-managed separately from HTTP requests.
+The server binds to loopback and defaults to read-only, without a workspace or chat. Route and
+schema descriptions are available at `/api/openapi.json`. An external browser client can use an
+explicit `--dev-origin` loopback HTTP origin. Ctrl+C closes open event streams; other requests
+have up to five seconds to finish. Background job subprocesses are managed separately.
 
-Open <http://127.0.0.1:8765/#/usage> and select a harvest or benchmark run. The view reads
-only local records: `--kosmos-logs-dir` explicitly selects a harvest directory or tree,
-and `--runs-dir` (or the workspace's `runs/`) supplies benchmark runs. The Usage view does not
-list batch results. The usage endpoints return
-identifiers, statuses, counters, and timestamps, so keep even these summaries local if
-identifiers or relative harvest paths are sensitive.
+For workspace operations and offline chat, initialize a project workspace, configure the actor
+for scientific approvals, then explicitly enable writes and replay:
 
-The harvest list shows recorded project, provider job, run, and session IDs from
-`manifest.json`. These identifiers do not identify a fellow or a scientific stage. Open
-**Breakdown** on an execution for its `usage_session.json` per-model counters and timestamps
-from `session.json` or `trajectories/<id>.json` when recorded. `executions[]` means usage
-membership; `project_task_ids` means project membership. The view shows explicit task
-parent fields separately as recorded references, and does not use mentions or span roles
-to infer dispatch. See the offline execution graph below for other evidence types.
+```sh
+kestrel workspace init ./review-workspace
+kestrel config set actor expert:YOUR_HANDLE
+kestrel serve --workspace ./review-workspace --allow-writes --chat replay
+```
+
+A workspace supplies its own `runs/`, except that the default workspace in a Kestrel checkout
+uses the checkout's `runs/`. Send JSON writes with the `X-Kestrel-Token` header using `csrf_token`
+from `GET /api/session`; keep the token local. Inspect request and AgentSpec files and diffs
+before editing. For variant proposals, edits, and approval or rejection, use `kestrel variants`
+or the workspace API; approval records retain the named actor. Use `kestrel review show` to
+inspect recipe verification findings and `kestrel review approve` or `reject` for the recipe gate.
+
+For chat, `GET /api/chat` lists capabilities and replay scenarios. `POST /api/chat/sessions`
+selects `mode` (`workspace`, `design`, or `analysis`) and optionally a replay `scenario`. Send
+client events to `POST /api/chat/sessions/{session_id}/messages`; read the event stream at
+`GET /api/chat/sessions/{session_id}/events`. Use `kestrel schema chat-events` for message types.
+Chat can draft suggestions but cannot approve them. Live LDP or Pi chat requires `--allow-chat`
+and `budget_confirmed: true` when opening the session; replay requires no provider.
+
+### Inspect local runs and usage
+
+Use `kestrel runs list --runs-dir runs` for benchmarks and `kestrel bench report --run RUN_ID
+--runs-dir runs --no-write` for per-dimension comparisons and variant effects. From Python,
+`kestrel.models.run.load_bench_run` validates a decoded `run.json`, and `kestrel.api.store.RunStore`
+loads recorded runs and results without the HTTP extra. Use `BenchRun.metrics` and
+`BenchRun.detections` for case-level values, statuses, effects, and intervals; use `batch.json`
+for comparisons across standalone replicates. Plot variants only with their recorded effect,
+interval and threshold, and distinguish missing or ungraded cases from zero.
+
+`GET /api/run-catalog` also lists indexed batches and Kosmos runs. Each Kosmos record under
+`runs/kosmos/<persona>/<project>/<session>/<run-id>/` has `run.json`, a `provider/` capture,
+and `evaluation.json` when recorded. `kestrel kosmos migrate` inventories legacy captures;
+`--apply` moves them into the catalog and updates batch indexes without contacting Edison.
+
+Read `GET /api/runs/{run_id}/review` for an allowlisted projection of recorded measurements
+and trace evidence, or `GET /api/runs/{run_id}/trajectory-history/{trajectory_id}` for paged
+previews of saved state. The original local files retain the complete state. Conversation
+bodies may be sensitive. A task's measurements belong to its recorded scope: cost does not
+propagate to messages or tool calls, and elapsed time from harvest timestamps requires both
+endpoints with time zones.
+
+Read `GET /api/usage`, `/api/usage/harvest?key={relative_directory}`, and `/api/usage/bench/{run}`
+for usage summaries and per-execution or per-model breakdowns where available. `--kosmos-logs-dir`
+selects a separate local harvest root. The usage endpoints omit raw conversation and tool
+payloads; identifiers, counters, and relative paths can still be sensitive. Recorded project,
+provider job, run, and session IDs do not identify a fellow or a scientific stage. `executions[]`
+means usage membership; `project_task_ids` means project membership. Task parent fields are
+recorded references, not inferred dispatch. See the offline execution graph below for other
+evidence types.
 
 Harvest and project subtotals count each `execution_id` once, using unprefixed counters
 from the requested session and from `executions[]` for children in `project_task_ids`. The coverage count is IDs with usable
@@ -444,8 +460,8 @@ additive. The provider's `subagent_*` tree remainder can be shared by sibling se
 so it is displayed separately and never added to either subtotal. A recorded zero can
 reflect posting delay, and `harvested` means local records exist, not that the run completed.
 
-Benchmark details show reference, variant, and task snapshots from the result files in
-`<run>/agent_runs/<case>/<designer>/`. The view preserves recorded scope, source,
+Benchmark usage shows reference, variant, and task snapshots from the result files in
+`<run>/agent_runs/<case>/<designer>/`. The projection preserves recorded scope, source,
 completeness, child overlap, currency, and cost kind (including estimates). Edison snapshot
 model rows can cover several executions without execution IDs; use the harvest breakdown
 for per-execution attribution when available. Run and task snapshots are not added together
@@ -454,45 +470,26 @@ billed cost and does not measure scientific quality.
 
 ### Expert review and trace annotation
 
-Open a run in a write-enabled local UI (`kestrel serve --chat replay`). **Verbose** opens
-on the trace table. Select a row to open its trace card in a modal, then use the arrows to
-move through the rows visible in the table. The card shows recorded activity and trajectory
-history where available. Expand **Comments (n)** below the trace to see the saved thread.
-Use **New comment**, **Preview comment**, and **Save comment** to add an unscored annotation.
-A row without matching reviewable evidence has no comment box.
+Use `kestrel review` for workbook exchange and summaries, or `kestrel.reviews.service.Reviews`
+for Python review and annotation. **Lite** presents task outputs and context for rubric scoring.
+**Verbose** includes identifying trace evidence and supports unscored native annotations.
+Review access does not restrict access to other run data; share only the selected packet with
+reviewers who should not see the full run.
 
-Switch to **Lite** to review outputs and task context. Use the arrows to move between evidence
-cards. Expand **Reviews (n)** below the evidence to see each saved review's scores and optional
-comment together. Below that section, each question shows its criterion instructions and a
-score dropdown, and each card has one optional evidence comment. Leave the dropdown untouched
-or use **Clear score** to leave a criterion unanswered. When the rubric allows them, dropdown
-exceptions distinguish missing or insufficient evidence from a criterion that does not apply.
-**Preview review** shows the response states and validation messages; **Save review** confirms that preview.
-Partial and invalid responses can be saved but do not count as valid scores.
+For native JSON review, send the following requests to a [write-enabled local API](#local-http-api)
+under `/api/runs/{run_id}/expert-review/native`:
 
-The Lite scoring area identifies the **Built-in draft rubric**. Expand that control to select
-an approved study and version or enter the optional evidence selection JSON described below,
-then click **Open new review**. To register an approved rubric, export once with it using
-`kestrel review` on the same runs directory.
+1. `POST /open` with `mode` and optionally `rubric: [study_id, version]` and `selection`. To register
+   an approved rubric, first export it with `kestrel review` using the same runs directory.
+2. `GET /{review_id}/evidence/{item}` returns the complete recorded item. Use `?artifact=N` for
+   a numbered attachment, and `GET /{review_id}/entries/{item}` for matching saved human entries.
+3. `POST /preview` with `review_id`, `review_date` (ISO calendar date), and `rows` containing
+   `item`, `criterion`, and `score`. Use `item_comments`, a map from alias to comment, to annotate
+   items. For Verbose, omit the score rows. The server uses the configured actor or local account.
+4. `POST /confirm` with the unchanged payload and the preview's `confirmation` token. If source
+   evidence changes, open a fresh snapshot and review it again.
 
-Both modes count only human entries for the card's exact evidence revision, including matching
-workbook imports. Unsaved edits stay on their cards as you navigate. If source evidence changes,
-**Open new review** loads a fresh snapshot and clears drafts for that view. **Show complete
-recorded evidence** expands a clipped text preview, and artifacts are downloads. The mode
-switch does not restrict access to other run data.
-
-Kestrel records the configured actor or local server account and the browser's local calendar
-date automatically. Native review forms, previews, and saved entries do not display those fields.
-
-**Export** downloads a ZIP for the selected view, with one `review.xlsx`, a draft rubric on
-the **Rubric** sheet, and linked evidence. Select **Lite** before exporting for blinded
-reviewers, because **Verbose** includes identifying trace evidence. **Import** opens the file
-picker and validates the selected workbook inline before you confirm. Browser review and
-workbook transfer use the local write guard and need no API key.
-
-Use `kestrel review` on the same runs directory to export with a custom or approved study
-rubric or to view summaries. Create a study rubric as JSON. For example,
-the following draft uses two ordinal score codes:
+Create a study rubric as JSON. The following draft uses two ordinal score codes:
 
 ```json
 {
@@ -543,8 +540,8 @@ the ZIP does not contain the source mapping and an unrelated Kestrel store canno
   including tool calls, and available trajectory and history files. It preserves sensitive
   contents and identifying metadata, so inspect the package before sharing it.
 - **File deliverables** can be listed as `stage_outputs` or `final_outputs` in the optional
-  evidence selection JSON (browser **Rubric and evidence selection** or CLI `--evidence`).
-  Use the same selection on both surfaces when comparing browser and workbook responses.
+  evidence selection JSON (native API `selection` or CLI `--evidence`). Use the same selection
+  when comparing native and workbook responses.
   Each entry identifies a reviewable output with
   `path`, `label`, and `context`, and can declare `inputs` with `path` and `label`. Paths are
   relative to the runs directory; stage handoff manifests and context-only transport files are
@@ -568,7 +565,8 @@ the ZIP does not contain the source mapping and an unrelated Kestrel store canno
   establish that those bytes were present during execution.
 
 Lite omits stored model, harness, agent, and automated judge fields and uses randomized
-item aliases in the browser and workbook. It does not scan task context, output text, or artifact bytes for identities.
+item aliases in both native review and workbooks. It does not scan task context, output text,
+or artifact bytes for identities.
 Before sharing a ZIP, verify its contents are suitable for the reviewer. Binary artifacts with
 unrecognized extensions are packaged as `.bin`; CSV and TSV artifacts are packaged as `.txt`
 so they do not open as spreadsheets by default. Their bytes are unchanged.
@@ -673,7 +671,7 @@ The scientist-in-the-loop sequence is in `docs/roadmap.md` (Pipeline improvement
 A stage baseline is several independent sessions of the same artifact, not one run.
 `--repeats N` (register N before spending; 3 is the usual n) and repeatable `--artifact`
 run sequentially. Results and `batch.json` are always written under a new `runs/batches/`
-directory so default `kestrel serve` can list them. Kosmos complete logs go in that
+directory that `/api/run-catalog` can list. Kosmos complete logs go in that
 directory's `harvests/` unless `--complete-log-dir` is set. `--out-dir` writes a second
 copy of the per-replicate `AgentRunResult` JSON and `batch.json`
 (`kestrel.batch_run/v1`): mean, sample stdev, min, max, and range for `file.json_score`,
@@ -737,35 +735,3 @@ Replacing only the quote with an irrelevant sentence from the same passage score
 Changing only JSON whitespace and field order leaves the score at `1`. These checks measure
 fixture fault detection and formatting invariance; they do not measure real extraction
 quality, resource use, downstream behavior, or access isolation for an untrusted process.
-
-## Schema versioning
-
-No `kestrel.bench_run` version bump: usage hangs off `AgentRunResult` with defaults, and
-`aut.*` metrics appear in the existing metrics map. `kestrel.usage_snapshot/v1` is its own
-document schema (`kestrel schema usage`). Child spans are `kestrel schema child-span`.
-Handoffs are `kestrel schema handoff`; stage graphs are `kestrel schema stage-graph`.
-
-## Child spans [built, offline fakes]
-
-Spans are **AUT telemetry**, emitted at dispatch (`SpanLog.append` / `KosmosAgentUnderTest.emit_span`).
-Stage labels come from `AgentSpec.span_vocab` and AUT emit. `kosmos_logs` is a raw GET dump.
-Fellows: declare roles on `AgentSpec.span_vocab`; implement emit in the thing that launches
-children. Role is not recovered from Heron query text.
-
-Join rules: unique by `execution_id`; USD from usage rows only; unlabeled children stay
-`unknown` and are not dropped; parent session row is not a child unless explicitly emitted;
-`subagent_*` is ignored (sibling sessions overlap). Unknown role is valid. Missing span ≠ $0.
-Missing usage is `null`, never zero. Empty spans with known child USD → `coverage_usd = 0`.
-
-Paid Kosmos still defaults to **$5** until the suite sets `usd_cap`. There is **no**
-library path that means unlimited. A larger cap is suite `usd_cap` plus wall plus cancel;
-it is not a billing kill-switch.
-
-Python-only submitter **[built, fakes]**: attachments (`store_file_content` +
-`data_storage_ids`, paths stripped from the chat prompt), child `execution_id`s labeled
-`role=unknown` when they appear, optional `attrs.agent`, unique USD cap, `--max-children`.
-Named `extract`/`verify`/`deep_dive` still need a structured `send_message.role` **or** a
-`kestrel_spans.jsonl` ledger (first-prompt hint plus optional `--span-addendum` same-session
-line; harvest ingest **[built]**). Role is not recovered from Heron query text. The CLI probe
-artifact is `tests/fixtures/kosmos_probe/artifact.json` (`review=None`) with `probe.json`
-(`{"probe": true}`). The $5 paid default is a safety cap.

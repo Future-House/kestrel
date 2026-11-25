@@ -174,7 +174,7 @@ class Reviews:
     def _native_manifest(self, review_id, run_id):
         manifest = self.manifest(review_id, run_id)
         if "evidence_sheet_sha256" in manifest:
-            raise ReviewError("open a browser review before submitting browser responses")
+            raise ReviewError("open a native review before submitting responses")
         return manifest
 
     def evidence(self, run_id, review_id, alias, artifact_id):
@@ -186,7 +186,7 @@ class Reviews:
             raise NotFound(alias)
         items, changed, added = self.current_items(manifest)
         if changed or added:
-            raise ReviewError("Source evidence changed. Open a new browser review.")
+            raise ReviewError("Source evidence changed. Open a new native review.")
         item = items[alias]
         if artifact_id is None:
             return encoded(item.body()), f"{alias}.json"
@@ -249,7 +249,7 @@ class Reviews:
             reviewer, reviewed_at = reviewer_metadata(reviewer, reviewed_at)
             if manifest["mode"] == "verbose":
                 if responses:
-                    raise ValueError("Verbose browser reviews accept comments only")
+                    raise ValueError("Verbose native reviews accept comments only")
                 rows = []
             else:
                 rubric = Rubric.model_validate(manifest["rubric"])
@@ -257,6 +257,7 @@ class Reviews:
                 rows = review_rows(rubric, reviewed_items & manifest["items"].keys(), responses)
         except ValueError as exc:
             raise ReviewError(str(exc)) from exc
+        # Preserve the stored surface name for existing native review records.
         return self._check(
             manifest, reviewer, reviewed_at, rows, None, "browser", item_comments=item_comments,
         )
@@ -298,7 +299,7 @@ class Reviews:
                 action = (
                     "Export a new workbook."
                     if surface == "workbook"
-                    else "Open a new browser review."
+                    else "Open a new native review."
                 )
                 errors.append(f"Source evidence changed. {action}")
         except (NotFound, SchemaDrift, ReviewError, OSError, ValueError, RecursionError):

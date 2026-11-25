@@ -28,43 +28,34 @@ from tests.conftest import SUITE_DIR
 runner = CliRunner()
 
 
-def test_serve_default_workspace_and_ldp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_serve_defaults_to_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import kestrel.api.__main__ as api_main
-    import kestrel.cli as cli
 
-    workspace = tmp_path / "workspace"
-    monkeypatch.setattr(cli, "DEFAULT_WORKSPACE", workspace)
-    calls: list[list[str]] = []
-    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(argv) or 0)
-    for _ in range(2):
-        result = runner.invoke(app, ["serve"])
-        assert result.exit_code == 0, result.output
-    assert (workspace / "workspace.yaml").is_file()
-    assert calls[0] == calls[1]
-    assert calls[0][-6:] == [
-        "--workspace",
-        str(workspace),
-        "--allow-writes",
-        "--chat",
-        "ldp",
-        "--allow-chat",
-    ]
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(api_main.parse_args(argv)) or 0)
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 0, result.output
+    assert not (tmp_path / ".kestrel").exists()
+    assert calls[0].workspace is None and calls[0].chat is None
+    assert not calls[0].allow_writes and not calls[0].allow_chat
 
 
-def test_serve_read_only_does_not_create_workspace(
+def test_serve_requires_explicit_live_chat_permission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import kestrel.api.__main__ as api_main
-    import kestrel.cli as cli
 
-    workspace = tmp_path / "workspace"
-    monkeypatch.setattr(cli, "DEFAULT_WORKSPACE", workspace)
-    calls: list[list[str]] = []
-    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(argv) or 0)
-    result = runner.invoke(app, ["serve", "--read-only"])
-    assert result.exit_code == 0, result.output
-    assert not workspace.exists()
-    assert "--chat" not in calls[0] and "--allow-writes" not in calls[0]
+    calls = []
+    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(api_main.parse_args(argv)) or 0)
+    args = ["serve", "--workspace", str(tmp_path), "--allow-writes", "--chat", "ldp"]
+    rejected = runner.invoke(app, args)
+    assert rejected.exit_code == 2
+    assert "add --allow-chat" in rejected.output
+    allowed = runner.invoke(app, [*args, "--allow-chat"])
+    assert allowed.exit_code == 0, allowed.output
+    assert calls[0].workspace == tmp_path and calls[0].chat == "ldp"
+    assert calls[0].allow_writes and calls[0].allow_chat
 
 
 @pytest.fixture(scope="module")
@@ -288,3 +279,10 @@ def test_cli_schema_run(kind):
     r = runner.invoke(app, ["schema", kind])
     assert r.exit_code == 0
     assert json.loads(r.output)["type"] == "object"
+
+
+@pytest.mark.parametrize("kind", ["evidence", "secondary-decision-policy"])
+def test_cli_schema_rejects_unavailable_kinds(kind):
+    r = runner.invoke(app, ["schema", kind])
+    assert r.exit_code == 2, r.exception
+    assert f"unknown schema '{kind}'" in r.output

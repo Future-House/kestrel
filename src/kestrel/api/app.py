@@ -1,4 +1,4 @@
-"""FastAPI app: read-only endpoints over a Kestrel runs directory, plus the built UI bundle;
+"""FastAPI app: read-only endpoints over a Kestrel runs directory;
 with ``--workspace`` also workspace reads, SSE events, and (only with ``--allow-writes``) writes.
 
 Security posture (local tool, but browsers are a shared attack surface):
@@ -8,9 +8,9 @@ Security posture (local tool, but browsers are a shared attack surface):
 - CORS allows only the configured dev origin(s); no credentials.
 - Read-only by default. Non-GET requests need ``--allow-writes`` AND a JSON body AND a
   same-origin/dev ``Origin`` (when sent) AND the per-process token in ``X-Kestrel-Token``
-  (obtained from ``GET /api/session``, which cross-origin pages cannot read).
+  (obtained from ``GET /api/session``; unconfigured origins cannot read it).
 - No CDN assets: FastAPI's Swagger/ReDoc pages (which load from a CDN) are disabled.
-- Strict CSP on every response; the UI loads only same-origin scripts, styles, and fonts.
+- Content Security Policy and other security headers on every response.
 - Guards that matter scientifically (validation, logging, sha256 concurrency, actor, agent-session
   refusal) live in the backend functions behind the routes, not here.
 """
@@ -23,7 +23,7 @@ import json
 import secrets
 from collections import Counter
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 
 from kestrel import __version__
 from kestrel.api.events import EventBus, WorkspaceWatcher, next_event
@@ -51,7 +50,6 @@ from kestrel.models.run import AGENT_RUNS_MANIFEST_SCHEMA_VERSION
 from kestrel.reviews.service import Reviews
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
-DEFAULT_DEV_ORIGINS = ("http://127.0.0.1:5173", "http://localhost:5173")
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -67,8 +65,7 @@ TOKEN_HEADER = "x-kestrel-token"
 @dataclass(frozen=True)
 class Settings:
     runs_dir: Path | None = None
-    ui_dir: Path | None = None
-    dev_origins: tuple[str, ...] = field(default=DEFAULT_DEV_ORIGINS)
+    dev_origins: tuple[str, ...] = ()
     workspace: Path | None = None  # default checkout workspace uses the checkout's runs/
     allow_writes: bool = False
     actor: str | None = None  # read once at startup from ~/.kestrel/config.yaml
@@ -377,7 +374,7 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/api/session")
     def session() -> dict[str, Any]:
-        """Per-process CSRF token + capabilities. Cross-origin pages cannot read this response."""
+        """Per-process CSRF token and capabilities for local clients."""
         return {
             "api_version": API_VERSION,
             "csrf_token": token,
@@ -455,16 +452,5 @@ def create_app(settings: Settings) -> FastAPI:
     @app.get("/api/{rest:path}")
     def api_unknown(rest: str) -> JSONResponse:
         return JSONResponse({"error": "not_found", "detail": "unknown endpoint"}, status_code=404)
-
-    if settings.ui_dir is not None and (settings.ui_dir / "index.html").is_file():
-        app.mount("/", StaticFiles(directory=settings.ui_dir, html=True), name="ui")
-    else:
-
-        @app.get("/")
-        def no_ui() -> PlainTextResponse:
-            return PlainTextResponse(
-                "Kestrel API is running (read-only). No built UI found: run `npm run build` in "
-                "ui/ and pass --ui-dir ui/dist, or use the Vite dev server.\n"
-            )
 
     return app

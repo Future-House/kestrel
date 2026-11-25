@@ -1,9 +1,9 @@
 """Engine interface and session bookkeeping shared by replay, LDP, and optional Pi engines.
 
-An engine turns UI messages (``kestrel.chat/v1`` client messages) into ``kestrel.chat/v1`` events
+An engine turns client messages into ``kestrel.chat/v1`` events
 via the ``emit`` callback of its ``EngineContext``. The session stamps ``session_id`` / ``seq`` /
 ``ts``, validates every event against the protocol models (an engine cannot emit off-protocol
-events), keeps a bounded history so a reconnecting UI can resume, and enforces turn/time caps.
+events), keeps a bounded history so a reconnecting client can resume, and enforces turn/time caps.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ class ChatEngine(ABC):
 
     @abstractmethod
     async def handle(self, msg: UserMessage | PermissionResponse | Cancel) -> None:
-        """Process a UI message. Must return promptly; long work runs in a background task."""
+        """Process a client message. Must return promptly; long work runs in a background task."""
 
     @abstractmethod
     async def close(self) -> None: ...
