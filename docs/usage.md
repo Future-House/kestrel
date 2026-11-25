@@ -1,20 +1,37 @@
 # Kestrel usage
 
-Legend matches [the architecture](architecture.md): **[built]**, **[planned]**, **[open]**.
+Install Kestrel from the [README](../README.md#install), then choose a workflow:
 
-## Bring your own designer: Pi in Zed
+- [Design an evaluation](#design-an-evaluation): Turn a recipe into a verified artifact.
+- [Run an agent](#run-an-agent): Score an agent against an artifact and record resource use.
+- [Review results](#review-results): Inspect recorded runs or exchange expert reviews.
 
-Pi designs this evaluation by writing a recipe in Zed. Kestrel locks and replays the recipe,
-verifies it, and scores a separate deterministic agent under test (AUT) with its native runner.
-The example uses one synthetic table and tests the integration, not scientific validity.
+For import, creation, export, stage tasks, and manifest fields, see [Pipelines](pipelines.md).
+The [architecture](architecture.md#evaluation-flow) explains which records and permissions each step owns.
+
+## Design an evaluation
+
+Start with the capability you want to measure, the task inputs the agent may see, and a
+reference and grader you can defend. Use `kestrel schema recipe` to inspect the format and
+follow the offline example below to lock, replay, and check a recipe. Use `kestrel review show`
+to inspect verifier findings and `kestrel review approve` or `kestrel review reject` to record
+a scientist's decision when review is needed. Recipe approval determines whether an artifact
+can run; it is separate from [reviewing results](#review-results).
+
+### Bring your own designer: Pi in Zed
+
+Use the supplied draft to run this synthetic table example offline, or have Pi draft the
+recipe in Zed if you have an authorized model. Kestrel locks and replays the recipe, verifies
+it, and scores a separate deterministic agent under test (AUT). The [CLI reproduction](integration-experiments.md#byoh-cli-reproduction)
+tested recipe replay and grading, not Pi in Zed or scientific validity.
 
 1. Install `fhkestrel` from the checkout in a fresh environment (`python -m pip install .`,
-   no extras). Open a fresh scratch project in Zed and select your existing Pi agent in the
-   Agent Panel, or run `pi` from Zed's integrated terminal. Give Pi the brief below and
-   point it to `kestrel schema recipe`. Use a model you are authorized to run; the Kestrel
-   commands themselves require no credentials.
-2. Review Pi's `draft.yaml` against the brief. For a deterministic CLI-only reproduction,
-   save this example as `draft.yaml` instead:
+   no extras). If you want Pi to draft the recipe, open a scratch project in Zed and select
+   your existing Pi agent in the Agent Panel, or run `pi` from Zed's integrated terminal.
+   Give Pi the brief below and point it to `kestrel schema recipe`. Use an authorized model;
+   the offline Kestrel commands require no credentials.
+2. Review Pi's `draft.yaml` against the brief, or save this example as `draft.yaml` for the
+   CLI-only workflow:
 
    ```yaml
    schema_version: kestrel.recipe/v1
@@ -129,27 +146,41 @@ The example uses one synthetic table and tests the integration, not scientific v
    dependency versions. Compare task digests and grade rows, because run timing can differ
    between replays. The replay CLI writes a review record even when checks fail; use the
    record and the `run-agent` review gate rather than treating replay's exit code as approval.
-   For Design Bench, place an operator-produced artifact at
+   To use an operator-produced artifact with `kestrel bench`, place it at
    `<imports-dir>/recipe/<case-id>/artifact.json` (keep its recipe URI resolvable), then use
    `kestrel bench run --suite <suite> --designer recipe-import --imports-dir <imports-dir>
    --hf-cache <cache>`. The cache flag enables the offline replay metric, not a mandatory gate.
 
-## Agent-under-test usage measurement
+## Run an agent
+
+For a local run, supply a runnable artifact and a trusted Python object or factory as
+`--agent python:<module>:<attr>`. It implements `AgentUnderTest.run(TaskInput) -> AgentResponse`
+(sync or async). The [recipe walkthrough](#bring-your-own-designer-pi-in-zed) shows the exact
+`run-agent` command with a local adapter. To try the Python example from an installed checkout, run
+`python -m kestrel.examples.custom_agent_quickstart --suite tests/fixtures/evaluation_design`.
+For LDP, install `.[ldp]` and use `LDPAgentUnderTest`. See [extension points](architecture.md#11-extending-today)
+for the adapter contract.
+
+### Agent-under-test usage measurement
 
 The AUT usage layer is separate from the builder budget (`BuilderBudget` / `BudgetMeter` /
 `LMIMeter`), which meters the evaluation designer.
 
-## AUT cost cap for scientists [built]
+### AUT cost cap for scientists [built]
 
-Paid **Kosmos** / **Edison** runs have a watchdog threshold for observed provider USD and a
-wall-time limit. These limits apply to the AUT, separate from the builder's `BuilderBudget`.
+For live Edison or Kosmos runs, install `.[edison]` from the checkout, set
+`EDISON_PLATFORM_API_KEY`, and authorize the call with `--allow-paid-api`. Set an explicit
+observed-USD threshold (`--max-usd`) and a wall-time limit in seconds (`--max-wall-s`).
+This paid probe uses a fixture from the checkout and requests a stop when the first child appears:
 
-Set it (first match wins for the number; wall is separate):
+```bash
+kestrel run-agent --artifact tests/fixtures/kosmos_probe/artifact.json --agent kosmos \
+  --allow-paid-api --max-usd 5 --max-wall-s 240 --cancel-when-child
+```
 
-1. `kestrel run-agent --artifact tests/fixtures/kosmos_probe/artifact.json --agent kosmos --allow-paid-api --max-usd 5 --max-wall-s 240 --cancel-when-child`
-2. Suite `agent.kwargs.usd_cap` / `timeout_s` / `cancel_while_usage_unposted`
-3. `KESTREL_AUT_MAX_USD` / `KESTREL_AUT_MAX_WALL_S` in `.env` (tests do not load `.env`)
-4. Safety default **$5** on paid `resolve_agent("kosmos"|"edison")` if nothing else is set
+When limits are omitted, suite runs can set `agent.kwargs.usd_cap` and `timeout_s`, and the
+adapters read `KESTREL_AUT_MAX_USD` and `KESTREL_AUT_MAX_WALL_S` as fallbacks. The default USD
+threshold is $5. These limits apply to the AUT, separate from the builder's `BuilderBudget`.
 
 When the cap trips, Kestrel requests `cancel_task` for known trajectory IDs and skips
 remaining local tasks (`not_run`). For an Aries session, Kestrel uses chat interrupt because
@@ -164,12 +195,12 @@ Live child-trajectory cancel is **[observed 2026-11-17]** on a this-project traj
 (`status_after=cancelled`; session-id `get_task` 404). Do not start a couple-hundred-dollar
 trait until span coverage on usage-lagging children is also trusted.
 
-## What works now [built, offline tests]
+### Usage records [built, offline tests]
 
 - Schema `kestrel.child_span/v1`: AUT-emitted child `execution_id` labels (`role` may be
   `unknown`; optional `unit_id` / `outcome` / times / scalar `attrs`). Joined to usage
   unique-by-`execution_id` (`join_spans_to_usage` → `kestrel.span_coverage/v1`). Allowed
-  roles are on `AgentSpec.span_vocab`, not DTO pass names in Kestrel core. `SpanLog`
+  roles are on `AgentSpec.span_vocab`, not pipeline-specific stage names in Kestrel core. `SpanLog`
   appends JSONL (`spans.jsonl`); `complete_log` copies it and writes **counts** on the
   manifest (`n_spans`, role histogram, coverage USD). No query/claim text.
 - Schema `kestrel.usage_snapshot/v1`: identifiers, provider/model, optional token fields
@@ -204,7 +235,7 @@ trait until span coverage on usage-lagging children is also trusted.
 - Markdown reports include a Resource Use section. Designer `eff.*` metrics remain
   researcher-efficiency (how the evaluation was *built*).
 
-## Tested only with fakes
+#### Offline test coverage
 
 - `StaticUsageCollector` and in-process toy agents.
 - `kestrel.integrations.edison_usage.EdisonUsageCollector` against a fake object that
@@ -218,7 +249,7 @@ trait until span coverage on usage-lagging children is also trusted.
 
 Ordinary Kestrel tests do not import `edison-client` and do not need Edison credentials.
 
-## Edison as agent under test [built, offline fakes]
+### Edison as agent under test [built, offline fakes]
 
 `kestrel.integrations.edison.EdisonAgentUnderTest` implements `AgentUnderTest`. `resolve_agent("edison", ...)` and `kestrel run-agent --agent edison` are wired. Live construction uses `EdisonClient()` (`EDISON_PLATFORM_API_KEY`, from the process env or a local `.env` loaded by the CLI). Live still requires `--allow-paid-api`. Tests pass a fake client and do not load `.env`.
 
@@ -243,7 +274,7 @@ Live named-job (Crow / LITERATURE) notes, without platform ids:
 - `cost_usd` is provider-observed, not an invoice. Cached/reasoning fields are absent.
 - `cancel_task` on that **trajectory** id has been observed to return `cancelled`.
 
-### Optional SQL usage
+#### Optional SQL usage
 
 Install `fhkestrel[sql]` and supply the read-replica DSN in the `KESTREL_SQL_DSN`
 process environment. Use a read-only database account. Kestrel does not write or log the
@@ -276,7 +307,7 @@ added to API USD. SQL reads are synchronous, so a slow replica can delay the nex
 check; query errors leave the API watchdog running. SQL posting lag, SESSION coverage, and
 ledger/provider-cost reconciliation have not been verified on the replica.
 
-## Aries / heron usage shape [built]
+#### Aries / heron usage shape [built]
 
 Read-only GETs against Aries chat sessions with heron children (no ids in this document):
 
@@ -293,7 +324,7 @@ Unique cost is union-by-`execution_id`. The mapper does **not** add parent+`suba
 `AgentResponse.answer` ← `formatted_answer` / `answer` / `task_summary`. Optional `trace` is a
 thin index (ids, lengths, paths), not full `agent_state`.
 
-## Kosmos / Aries chat AUT [built, offline fakes]
+### Kosmos / Aries chat AUT [built, offline fakes]
 
 `kestrel.integrations.kosmos.KosmosAgentUnderTest` (`kind: kosmos` / `--agent kosmos`) is the
 **chat/persona** path: POST `/v0.1/personas` if needed, `create_project`, one
@@ -318,7 +349,8 @@ Reattach to the printed state path after the submitter exits, or use explicit ID
 destination. Kestrel does not select a session from the newest harvest. The monitor uses the
 saved caps unless overridden and writes back to the same state file. Its wall limit is measured
 from the first monitor invocation and persists across restarts; after that limit, it can still
-collect an observation on reattachment. Live access requires `--allow-paid-api`.
+collect an observation on reattachment. Live access requires `.[edison]`,
+`EDISON_PLATFORM_API_KEY`, and `--allow-paid-api`. With explicit IDs, supply both limits.
 
 ```bash
 kestrel kosmos monitor --state /exact/path/to/monitor.json --allow-paid-api
@@ -378,6 +410,149 @@ Probe-only dumps can be deleted.
 | `files/project_entries/<id>.json` | `get_data_storage_entry` bodies (gitignored, separate from the index) |
 | `spans.jsonl` | AUT-emitted `kestrel.child_span/v1` records (ids, roles, optional unit_id/outcome/times/scalar attrs). Not inferred from GETs. |
 | `manifest.json` | **redacted index only**: ids, status codes, counts, USD, tool-name histogram, file-name prefixes, byte sizes, relative paths, cancel attempt records, child-span coverage counts |
+
+Complete log is **those files**, not `AgentResponse.answer` and not a grader score. Metadata
+holds `kosmos_log_dir`, session/project/persona ids, child ids, `n_executions` — not full
+`agent_state`. Thin `AgentResponse.trace` repeats that index. A 403/404 on a child is an
+`errors[]` row in the manifest; no invented trace.
+
+The Kosmos watchdog checks the scoped USD total once because `child_cost` is already included in
+that total. A stop requests chat interrupt and child cancellation and skips remaining local tasks;
+provider work can continue after a stop request.
+
+### Planned or unsupported watchdog behavior
+
+| Behavior | Status |
+|---|---|
+| Read-only collect + client wall clock | [built] |
+| Soft threshold → `alert` / `stop_requested`; skip remaining local tasks | [built, local runner only] |
+| Hard cap that preempts an in-flight LLM call | **unsupported** (honest overshoot; cancel cannot abort a token stream) |
+| Edison/Kosmos job cancellation | **[built]**: Aries `POST /v0.1/chat/{session_id}/interrupt`; trajectory-id `cancel_task` for children; session-id `cancel_task` **404** unused |
+| Wait for scoped usage to post, then harvest | **[built]** (the wait is bounded; raw usage can still contain zeros) |
+| `get_tasks(project_id)` ∪ `executions[]`; last-state `get_task` | **[built]** (this project only) |
+| Project `search_data_storage` + entry bodies | **[built]** (index vs gitignored bodies) |
+| Sampled `history=True` (max N / p90 USD) | **[built]** (off by default; not every child) |
+| Confirmed Aries provider-side stop | **unsupported** (no reliable session terminal status) |
+| Automatic resubmit after an ambiguous API outcome | **unsupported** (would risk duplicate charges) |
+| Real-time subagent accounting | **lagging**: zeros until `success` on named jobs that have not spawned children |
+| Recover monitor after the local submitter exits | **[built]** (`kestrel kosmos monitor`; posted USD lower bound; no Aries terminal status) |
+| Hard USD ceiling / invoice stop | **unsupported** (needs incremental provider usage or per-request budgets) |
+| Kosmos chat submit + raw complete log on disk | **[built]** (`data/kosmos_logs/`; gitignored) |
+| `AgentResponse.trace` full `agent_state` / stuffing trajectories into `answer` | **[planned]** / **unsupported** (thin index **[built]** on Kosmos) |
+| Invoice equality / org-wide Kosmos listing | **unsupported** |
+| Other AUTs implementing `complete_log` | **[planned]** (generic hook exists) |
+| Child-span envelope + unique-id join + `spans.jsonl` | **[built]** (offline fakes; Kosmos `emit_span` / auto-`unknown` on this-project child ids) |
+| Live stage-level span instrumentation and scientific grading of file outputs | **[planned]** |
+| Live promote from `data/kosmos_logs/` into the next task attachments | **[planned]** (offline freeze/promote is **[built, toy]**) |
+| Run a pipeline package stage on Kosmos from the CLI | **[planned]** (`kestrel pipeline stage-task` compiles the `TaskInput`; upload and send tested with a fake client only; see [pipelines](pipelines.md#kosmos-stage-tasks)) |
+| Trace diagnostics (repeated searches, retry loops, duplicate ownership, growing context) | **[planned]** as `AgentResponse.trace`. Heron `get_task(history=True, verbose=True)` **does** return `agent_state` step lists on this account; Kestrel stores **length + ids only** on `AgentResponse` and the **full JSON** under `data/kosmos_logs/`. Application ZIP artifacts are not a trace source. |
+| Claim-text matching vs an expert-reviewed archive | **not implemented** (structural `FileJsonScore` / `extra.score_fn` is the current path; `citation_verified` is a pipeline flag) |
+| Resource use per independently validated claim | **[planned]** once a quality denominator exists |
+| Live Kosmos on a consuming suite | gated by `--allow-paid-api` and a named USD/wall cap |
+
+### Spliced stages [built, toy]
+
+Use this when a working pipeline is too expensive: freeze stage *k* files, attach them to
+the next task, and accept a candidate only if quality stays within ε of a **reference arm**
+and resource is strictly better. The reference is a working run, not scientific gold.
+See [Pipelines](pipelines.md#manifest) for package manifests and stage tasks, and the
+[pipeline improvement loop](roadmap.md#pipeline-improvement-loop-built-primitives-scientist-operated)
+for how to compare and freeze a stage variant.
+A stage baseline is several independent sessions of the same artifact, not one run.
+`--repeats N` (register N before spending; 3 is the usual n) and repeatable `--artifact`
+run sequentially. Results and `batch.json` are always written under a new `runs/batches/`
+directory that `/api/run-catalog` can list. Kosmos complete logs go in that
+directory's `harvests/` unless `--complete-log-dir` is set. `--out-dir` writes a second
+copy of the per-replicate `AgentRunResult` JSON and `batch.json`
+(`kestrel.batch_run/v1`): mean, sample stdev, min, max, and range for `file.json_score`,
+grader mean score, cost, token subtotal, and wall time, plus whether pass/fail agrees.
+Use those means as the splice figure. `--max-usd` / `--max-wall-s` cap each session.
+`--max-batch-usd` caps the sum of observed provider USD for the command; remaining
+replicates are skipped (`skipped_*` rows). Default `--stop-on-incomplete` skips the rest
+after a timeout or per-run cap trip. Unknown cost is not treated as under the batch cap.
+A spread on quality is a measurement of the prompt and attachments; a spread on cost or
+tokens ranks which stage is expensive. `{replicate}` is a complete-log id field (default
+`r01`). Variant detection (`detected` / `missed` / …) is a different question and is not
+overloaded here.
+
+```bash
+kestrel schema handoff
+kestrel schema stage-graph
+kestrel schema non-inferiority
+kestrel stages promote --log-dir DIR --graph stages.yaml --stage stage_a \
+  --artifact stage_b.json --out stage_b.promoted.json --freeze-dir data/handoff_freeze
+kestrel stages decide --reference ref.json --candidate cand.json --epsilon 0.05
+```
+
+`--epsilon` is required on `decide`. A stage graph with a non-empty `stages` list must set
+`epsilon` in YAML (no silent 0). `resource` defaults to `cost` and `elapsed_seconds`; both
+that are requested must be present and strictly lower, or the outcome is `no_data` /
+`rejected_resource`. Null `AgentRunResult.usage` is `no_data`, never cheaper. Parent
+`cost.amount` is used as recorded; parent and `subagent_*` stay unsummed.
+
+Suite YAML may set `stage_graph: stages.yaml` and optional `epsilon`. Omitting `stage_graph`
+means no stages, so existing benches stay valid. Frozen bodies belong under gitignored
+`data/` (`freeze_dir`, default `data/handoff_freeze`). Do not git-add them.
+
+**[built, offline]:** `prepare_log_for_promote` unwraps caller-supplied filenames from a
+complete log (including `files/project_entries`) and writes `handoff.json` only when
+`pending` is empty and checksums match. A suite supplies the names. **[planned]:** wiring
+that helper into `kestrel stages promote` against a live `data/kosmos_logs/` directory; a
+biology margin other than this structural ε; multi-trait split as a suite field; Alex ZIP
+claim grading; a Pareto front. Do not multiply quality by 1/`aut.cost` unless a scientist
+`AggregationPolicy` exists (none does for this slice).
+
+#### Synthetic evidence-extraction check
+
+A synthetic test freezes `evidence.json` as a stage handoff, verifies its SHA-256 digest,
+and applies `file.json_score` against a fixture reference. The [Python quickstart](#run-an-agent)
+shows a separate synthetic workflow: it constructs and validates an evaluation, runs a toy
+Python agent, and measures a planted defect and a no-op control.
+
+The fixture scorer requires an exact match of the parsed `source_id`, `trait`, and verbatim
+`evidence_quote` fields, with no missing or extra fields. The clean control scores `1`.
+Replacing only the quote with an irrelevant sentence from the same passage scores `0`.
+Changing only JSON whitespace and field order leaves the score at `1`. These checks measure
+fixture fault detection and formatting invariance; they do not measure real extraction
+quality, resource use, downstream behavior, or access isolation for an untrusted process.
+
+### Child spans [built, offline fakes]
+
+Spans are **AUT telemetry**, emitted at dispatch (`SpanLog.append` / `KosmosAgentUnderTest.emit_span`).
+Stage labels come from `AgentSpec.span_vocab` and AUT emit. `kosmos_logs` is a raw GET dump.
+Fellows: declare roles on `AgentSpec.span_vocab`; implement emit in the thing that launches
+children. Role is not recovered from Heron query text.
+
+Join rules: unique by `execution_id`; USD from usage rows only; unlabeled children stay
+`unknown` and are not dropped; parent session row is not a child unless explicitly emitted;
+`subagent_*` is ignored (sibling sessions overlap). Unknown role is valid. Missing span ≠ $0.
+Missing usage is `null`, never zero. Empty spans with known child USD → `coverage_usd = 0`.
+
+Paid Kosmos still defaults to **$5** until the suite sets `usd_cap`. There is **no**
+library path that means unlimited. A larger cap is suite `usd_cap` plus wall plus cancel;
+it is not a billing kill-switch.
+
+Python-only submitter **[built, fakes]**: attachments (`store_file_content` +
+`data_storage_ids`, paths stripped from the chat prompt), child `execution_id`s labeled
+`role=unknown` when they appear, optional `attrs.agent`, unique USD cap, `--max-children`.
+Named `extract`/`verify`/`deep_dive` still need a structured `send_message.role` **or** a
+`kestrel_spans.jsonl` ledger (first-prompt hint plus optional `--span-addendum` same-session
+line; harvest ingest **[built]**). Role is not recovered from Heron query text. The CLI probe
+artifact is `tests/fixtures/kosmos_probe/artifact.json` (`review=None`) with `probe.json`
+(`{"probe": true}`). The $5 paid default is a safety cap.
+
+### Schema versioning
+
+No `kestrel.bench_run` version bump: usage hangs off `AgentRunResult` with defaults, and
+`aut.*` metrics appear in the existing metrics map. `kestrel.usage_snapshot/v1` is its own
+document schema (`kestrel schema usage`). Child spans are `kestrel schema child-span`.
+Handoffs are `kestrel schema handoff`; stage graphs are `kestrel schema stage-graph`.
+
+## Review results
+
+Use the [CLI or Python](#inspect-local-runs-and-usage) to inspect grades and resource use.
+Use [expert review](#expert-review-and-trace-annotation) for rubric scores and trace comments,
+or the optional HTTP API to read the same local records from another client.
 
 ### Local HTTP API
 
@@ -518,7 +693,7 @@ responses collected with different rubrics. Use
 `not_applicable` are separate responses when the criterion allows them.
 
 ```sh
-kestrel review export RUN_ID --rubric rubric.json --mode lite --out review.zip
+kestrel review export RUN_ID --rubric rubric.json --allow-draft --mode lite --out review.zip
 kestrel review import review.xlsx
 kestrel review import review.xlsx --confirm PREVIEW_TOKEN
 kestrel review summary output-quality APPROVED_VERSION
@@ -622,116 +797,3 @@ without conversation, task-parent, or span-parent evidence as unlinked, even whe
 in project or usage lists; ambiguous counts identify trajectories with multiple distinct asserted
 parents. Missing harvests and absent references limit coverage, and the counts are not a
 validation of graph completeness or scientific quality.
-
-Complete log is **those files**, not `AgentResponse.answer` and not a grader score. Metadata
-holds `kosmos_log_dir`, session/project/persona ids, child ids, `n_executions` — not full
-`agent_state`. Thin `AgentResponse.trace` repeats that index. A 403/404 on a child is an
-`errors[]` row in the manifest; no invented trace.
-
-The Kosmos watchdog checks the scoped USD total once because `child_cost` is already included in
-that total. A stop requests chat interrupt and child cancellation and skips remaining local tasks;
-provider work can continue after a stop request.
-
-## Planned or unsupported watchdog behavior
-
-| Behavior | Status |
-|---|---|
-| Read-only collect + client wall clock | [built] |
-| Soft threshold → `alert` / `stop_requested`; skip remaining local tasks | [built, local runner only] |
-| Hard cap that preempts an in-flight LLM call | **unsupported** (honest overshoot; cancel cannot abort a token stream) |
-| Edison/Kosmos job cancellation | **[built]**: Aries `POST /v0.1/chat/{session_id}/interrupt`; trajectory-id `cancel_task` for children; session-id `cancel_task` **404** unused |
-| Wait for scoped usage to post, then harvest | **[built]** (the wait is bounded; raw usage can still contain zeros) |
-| `get_tasks(project_id)` ∪ `executions[]`; last-state `get_task` | **[built]** (this project only) |
-| Project `search_data_storage` + entry bodies | **[built]** (index vs gitignored bodies) |
-| Sampled `history=True` (max N / p90 USD) | **[built]** (off by default; not every child) |
-| Confirmed Aries provider-side stop | **unsupported** (no reliable session terminal status) |
-| Automatic resubmit after an ambiguous API outcome | **unsupported** (would risk duplicate charges) |
-| Real-time subagent accounting | **lagging**: zeros until `success` on named jobs that have not spawned children |
-| Recover monitor after the local submitter exits | **[built]** (`kestrel kosmos monitor`; posted USD lower bound; no Aries terminal status) |
-| Hard USD ceiling / invoice stop | **unsupported** (needs incremental provider usage or per-request budgets) |
-| Kosmos chat submit + raw complete log on disk | **[built]** (`data/kosmos_logs/`; gitignored) |
-| `AgentResponse.trace` full `agent_state` / stuffing trajectories into `answer` | **[planned]** / **unsupported** (thin index **[built]** on Kosmos) |
-| Invoice equality / org-wide Kosmos listing | **unsupported** |
-| Other AUTs implementing `complete_log` | **[planned]** (generic hook exists) |
-| Child-span envelope + unique-id join + `spans.jsonl` | **[built]** (offline fakes; Kosmos `emit_span` / auto-`unknown` on this-project child ids) |
-| Live instrumented Kosmos trait / DTO submitter span hook / Alex ZIP grader | **[planned]** (splices 1–8 are specified offline in `examples/dto_spliced_stages`; structural `FileJsonScore` only; claim text is not graded) |
-| Live promote from `data/kosmos_logs/` into the next task attachments | **[planned]** (offline freeze/promote is **[built, toy]**) |
-| Run a pipeline package stage on Kosmos from the CLI | **[planned]** (`kestrel pipeline stage-task` compiles the `TaskInput`; upload and send tested with a fake client only; see [pipelines](pipelines.md#kosmos-stage-tasks)) |
-| Trace diagnostics (repeated searches, retry loops, duplicate ownership, growing context) | **[planned]** as `AgentResponse.trace`. Heron `get_task(history=True, verbose=True)` **does** return `agent_state` step lists on this account; Kestrel stores **length + ids only** on `AgentResponse` and the **full JSON** under `data/kosmos_logs/`. Application ZIP artifacts are not a trace source. |
-| Claim-text matching vs an expert-reviewed archive | **not implemented** (structural `FileJsonScore` / `extra.score_fn` is the current path; `citation_verified` is a pipeline flag) |
-| Resource use per independently validated claim | **[planned]** once a quality denominator exists |
-| Live Kosmos on a consuming suite | gated by `--allow-paid-api` and a named USD/wall cap |
-
-## Spliced stages [built, toy]
-
-Use this when a working pipeline is too expensive: freeze stage *k* files, attach them to
-the next task, and accept a candidate only if quality stays within ε of a **reference arm**
-and resource is strictly better. The reference is a working run, not scientific gold.
-The scientist-in-the-loop sequence is in `docs/roadmap.md` (Pipeline improvement loop).
-A stage baseline is several independent sessions of the same artifact, not one run.
-`--repeats N` (register N before spending; 3 is the usual n) and repeatable `--artifact`
-run sequentially. Results and `batch.json` are always written under a new `runs/batches/`
-directory that `/api/run-catalog` can list. Kosmos complete logs go in that
-directory's `harvests/` unless `--complete-log-dir` is set. `--out-dir` writes a second
-copy of the per-replicate `AgentRunResult` JSON and `batch.json`
-(`kestrel.batch_run/v1`): mean, sample stdev, min, max, and range for `file.json_score`,
-grader mean score, cost, token subtotal, and wall time, plus whether pass/fail agrees.
-Use those means as the splice figure. `--max-usd` / `--max-wall-s` cap each session.
-`--max-batch-usd` caps the sum of observed provider USD for the command; remaining
-replicates are skipped (`skipped_*` rows). Default `--stop-on-incomplete` skips the rest
-after a timeout or per-run cap trip. Unknown cost is not treated as under the batch cap.
-A spread on quality is a measurement of the prompt and attachments; a spread on cost or
-tokens ranks which stage is expensive. `{replicate}` is a complete-log id field (default
-`r01`). Variant detection (`detected` / `missed` / …) is a different question and is not
-overloaded here.
-
-```bash
-kestrel schema handoff
-kestrel schema stage-graph
-kestrel schema non-inferiority
-kestrel stages promote --log-dir DIR --graph stages.yaml --stage stage_a \
-  --artifact stage_b.json --out stage_b.promoted.json --freeze-dir data/handoff_freeze
-kestrel stages decide --reference ref.json --candidate cand.json --epsilon 0.05
-```
-
-`--epsilon` is required on `decide`. A stage graph with a non-empty `stages` list must set
-`epsilon` in YAML (no silent 0). `resource` defaults to `cost` and `elapsed_seconds`; both
-that are requested must be present and strictly lower, or the outcome is `no_data` /
-`rejected_resource`. Null `AgentRunResult.usage` is `no_data`, never cheaper. Parent
-`cost.amount` is used as recorded; parent and `subagent_*` stay unsummed.
-
-Suite YAML may set `stage_graph: stages.yaml` and optional `epsilon`. Omitting `stage_graph`
-means no stages, so existing benches stay valid. Frozen bodies belong under gitignored
-`data/` (`freeze_dir`, default `data/handoff_freeze`). Do not git-add them.
-
-**[built, offline]:** `prepare_log_for_promote` unwraps caller-supplied filenames from a
-complete log (including `files/project_entries`) and writes `handoff.json` only when
-`pending` is empty and checksums match. A suite supplies the names. **[planned]:** wiring
-that helper into `kestrel stages promote` against a live `data/kosmos_logs/` directory; a
-biology margin other than this structural ε; multi-trait split as a suite field; Alex ZIP
-claim grading; a Pareto front. Do not multiply quality by 1/`aut.cost` unless a scientist
-`AggregationPolicy` exists (none does for this slice).
-
-### Offline DTO evidence extraction
-
-From a Kestrel checkout, run the single-stage fixture with a fresh local output directory:
-
-```bash
-for variant in clean wrong_quote reformatted; do
-  PYTHONUNBUFFERED=1 python -m examples.dto_offline_pilot \
-    --out-dir data/dto_offline_pilot --variant "$variant"
-done
-```
-
-`examples/dto_offline_pilot/stages.yaml` declares `evidence.json` as the handoff.
-`extraction.artifact.json` supplies the synthetic passage and points to `reference.json`.
-The example writes the original submission to `<out-dir>/<variant>/outputs/` and verifies
-its SHA-256 when freezing it under `<out-dir>/<variant>/data/handoff_freeze/extract_evidence/`.
-Each invocation prints the `file.json_score` metric result for the frozen file.
-
-The fixture scorer requires an exact match of the parsed `source_id`, `trait`, and verbatim
-`evidence_quote` fields, with no missing or extra fields. The clean control scores `1`.
-Replacing only the quote with an irrelevant sentence from the same passage scores `0`.
-Changing only JSON whitespace and field order leaves the score at `1`. These checks measure
-fixture fault detection and formatting invariance; they do not measure real extraction
-quality, resource use, downstream behavior, or access isolation for an untrusted process.

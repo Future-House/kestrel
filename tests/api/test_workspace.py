@@ -140,9 +140,9 @@ def test_workspace_cli(tmp_path: Path) -> None:
         app, ["workspace", "new-suite", "--from", str(FIXTURE_SUITE), "--workspace", str(w)]
     )
     assert r.exit_code == 0, r.output
-    assert (w / "suites" / "kestrel-design-bench-fixtures" / "suite.yaml").is_file()
+    assert (w / "suites" / "evaluation-design-regression" / "suite.yaml").is_file()
     r = runner.invoke(app, ["workspace", "list", str(w)])
-    assert r.exit_code == 0 and "kestrel-design-bench-fixtures" in r.output
+    assert r.exit_code == 0 and "evaluation-design-regression" in r.output
     assert "synthetic_fixture" in r.output
     r = runner.invoke(
         app, ["workspace", "new-suite", "--from", str(FIXTURE_SUITE), "--workspace", str(w)]

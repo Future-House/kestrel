@@ -5,7 +5,7 @@ pool_id: synthetic-science
 version: 0.1.0
 license: CC0-1.0
 provenance: synthetic_fixture
-description: Synthetic candidate tasks for Kestrel Design Bench fixtures.
+description: Synthetic candidate tasks for evaluation-design regression tests.
 items:
   # ---------------------------------------------------------------- factual recall (negative controls for construct validity)
   - item_id: fr-01

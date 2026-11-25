@@ -62,6 +62,7 @@ packages = ["src/kestrel"]
 [tool.hatch.build.targets.sdist]
 # Ship package code and public docs only.
 only-include = ["src/kestrel", "README.md", "LICENSE", "pyproject.toml", "docs", "examples"]
+exclude = ["/docs/kestrel-validation-study.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

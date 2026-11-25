@@ -24,5 +24,11 @@ build/
 # Live Kosmos/Edison complete logs and frozen handoff bodies. Never git-add.
 data/
 
-# The UI's data layer is source code.
-!/ui/src/data/
+# Include only the synthetic inputs required by the pipeline and recorded-HF regressions.
+!/examples/pipelines/table-profile/files/data/
+/examples/pipelines/table-profile/files/data/*
+!/examples/pipelines/table-profile/files/data/measurements.csv
+!/tests/fixtures/hf_recorded/*/*/files/data/
+/tests/fixtures/hf_recorded/*/*/files/data/*
+!/tests/fixtures/hf_recorded/kestrel-fixtures__tiny-nc-qa/7aef3b3bbb983540ca990341508c29b97c21a95e/files/data/train.jsonl
+!/tests/fixtures/hf_recorded/kestrel-fixtures__tiny-yesno-qa/415e090e1e6d924158a1c2c3e6e15cf38ee7eb13/files/data/train.jsonl

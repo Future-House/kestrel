@@ -24,6 +24,7 @@ from kestrel.models import (
 )
 from kestrel.models.results import GradeStatus
 from kestrel.models.run import AgentRunsManifest, BenchRun
+from tests.conftest import SUITE_DIR as FIXTURE_SUITE
 
 
 def make_artifact(case_id: str = "case-a", designer: str = "des-a") -> EvaluationArtifact:
@@ -175,7 +176,6 @@ def runs_dir(tmp_path: Path) -> Path:
 
 # ---------------------------------------------------------------- workspace fixtures
 ACTOR = "expert:tester"
-FIXTURE_SUITE = Path(__file__).resolve().parents[2] / "src/kestrel/examples/design_bench"
 
 
 @pytest.fixture

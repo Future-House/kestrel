@@ -1,4 +1,4 @@
-"""Evaluation-design requests: the inputs to Kestrel Design Bench.
+"""Evaluation-design requests: the inputs to an evaluation designer.
 
 A ``DesignRequest`` is what a scientist would hand to an evaluation-construction system:
 their intent, the agent they built (text description and, optionally, a static
@@ -135,7 +135,7 @@ def _migrate_request(data: Any) -> Any:
 
 
 class DesignRequest(StrictModel):
-    """One Kestrel Design Bench case."""
+    """One evaluation-design case."""
 
     schema_version: str = DESIGN_REQUEST_SCHEMA_VERSION
     case_id: str

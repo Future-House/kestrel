@@ -1,6 +1,7 @@
 """Quickstart: evaluate your own agent with a designed evaluation (offline, synthetic fixture).
 
-Run:  python src/kestrel/examples/custom_agent_quickstart.py
+From an installed checkout:
+    python -m kestrel.examples.custom_agent_quickstart --suite tests/fixtures/evaluation_design
 
 Steps: load a design request -> design an evaluation (here with the rule-based
 kestrel-composer-v0, which is NOT the Kestrel method) -> validate it -> run YOUR agent ->
@@ -10,6 +11,7 @@ does not flag a no-op control. Everything uses the synthetic fixture suite; no n
 
 from __future__ import annotations
 
+from argparse import ArgumentParser
 from pathlib import Path
 
 from kestrel.benchmarks import load_suite
@@ -27,8 +29,6 @@ from kestrel.variants import (
     VariantOperation,
     detect_variants,
 )
-
-SUITE = Path(__file__).parent / "design_bench"
 
 
 class MyAgent:
@@ -72,7 +72,9 @@ noop = Variant(
 
 
 def main() -> None:
-    suite = load_suite(SUITE)
+    parser = ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--suite", required=True, type=Path, help="Checkout fixture suite path.")
+    suite = load_suite(parser.parse_args().suite)
     request = suite.select(case_ids=["heldout-lit-mechanism"])[0]
     ctx = DesignContext(pools=suite.pools, work_dir=Path(".kestrel/work"))
 

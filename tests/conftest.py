@@ -8,8 +8,8 @@ from kestrel.benchmarks import Suite, load_suite
 from kestrel.designers import DesignContext
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE_DIR = ROOT / "src" / "kestrel" / "examples" / "design_bench"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+SUITE_DIR = FIXTURES / "evaluation_design"
 
 
 @pytest.fixture(scope="session")

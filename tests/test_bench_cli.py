@@ -87,7 +87,7 @@ def test_cli_workflow(tmp_path, monkeypatch):
     r = runner.invoke(
         app, ["bench", "report", "--run", "cli", "--runs-dir", str(tmp_path), "--print"]
     )
-    assert r.exit_code == 0 and "Kestrel Design Bench run" in r.output
+    assert r.exit_code == 0 and "Evaluation design run" in r.output
     art = tmp_path / "cli" / "artifacts" / "dev-lit-evidence" / "kestrel-composer-v0.json"
     r = runner.invoke(app, ["inspect", str(art)])
     assert r.exit_code == 0 and "schema: valid" in r.output
@@ -174,9 +174,11 @@ def test_cli_aggregation_is_opt_in(tmp_path):
 
 def test_quickstart_example_runs(capsys, monkeypatch, tmp_path):
     import runpy
+    import sys
 
     monkeypatch.chdir(tmp_path)
-    runpy.run_path(str(SUITE_DIR.parent / "custom_agent_quickstart.py"), run_name="__main__")
+    monkeypatch.setattr(sys, "argv", ["custom_agent_quickstart", "--suite", str(SUITE_DIR)])
+    runpy.run_module("kestrel.examples.custom_agent_quickstart", run_name="__main__")
     out = capsys.readouterr().out
     assert "Variant 'assume_consensus'" in out and "outcome=detected" in out
     assert "outcome=no_false_alarm" in out

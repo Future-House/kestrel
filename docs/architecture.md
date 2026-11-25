@@ -1,7 +1,30 @@
 # Architecture and ownership boundaries
 
-Legend: **[built]** exists and is tested in v0.1.0.dev0. **[planned]** is a decided design that
-does not exist yet. **[open]** is an undecided question. Do not describe planned items as working.
+This page describes Kestrel's records, integration contracts, and trust boundaries. For commands,
+see [Usage](usage.md). For implementation milestones and proposed work, see the [Roadmap](roadmap.md).
+
+## Evaluation flow
+
+1. **Request.** The scientist defines a capability and its constraints in a `DesignRequest`.
+   A designer receives the request's static view of the `AgentSpec`, without the live adapter handle.
+2. **Artifact.** The designer produces an `EvaluationArtifact` with tasks, references, and graders.
+   Recipe-based designs can be locked and replayed before execution, then verified and reviewed
+   if the recipe gate requires a scientist's decision.
+3. **Run.** An `AgentUnderTest` receives `TaskInput` and returns `AgentResponse`. Kestrel grades
+   the response against the artifact and records results and available resource use. The suite
+   runner (`kestrel bench`) can also measure whether an evaluation detects approved variants.
+4. **Review.** Inspect run records and reports or collect rubric scores and trace comments through
+   [expert review](usage.md#expert-review-and-trace-annotation). These post-run judgments are
+   separate from deterministic task grades and from pre-run recipe approval.
+
+Kestrel owns the evaluation schemas, runner, and review records. The consuming project owns its
+scientific inputs, domain graders, and agent implementation. The scientist owns evaluation and
+variant approval. See [extension points](#11-extending-today) for adapter interfaces, and
+[invariants](#7-invariants) for data and execution boundaries. In particular, the `TaskInput`
+projection omits references and grader specs but does not isolate the process or filesystem.
+
+In the sections below, **[built]** denotes implemented behavior, **[planned]** denotes future work,
+and **[open]** denotes an undecided design.
 
 ## 0. Terminology
 
@@ -20,21 +43,28 @@ does not exist yet. **[open]** is an undecided question. Do not describe planned
 ## Bring your own harness
 
 Kestrel owns the scientific evaluation: versioned requests and artifacts, recipe replay and
-provenance, deterministic grades, mutation testing, Design Bench, and review policy. The base
+provenance, deterministic grades, mutation testing, suite execution, and review policy. The base
 install requires neither an agent framework nor a model client. The `[builder]` extra provides
 LDP/Aviary as the optional default for researchers who need a designer.
 
-- An **external designer** can submit a declarative recipe for trusted replay, or implement
-  `EvalDesigner` for trusted in-process integration.
+- An **external designer** can submit a `kestrel.recipe/v1` file for operator-controlled locking,
+  replay, and review. `kestrel bench` can load the resulting artifact through `recipe-import`.
+  A trusted in-process designer can implement `EvalDesigner` and supply a registry to `run_bench`.
 - An **external AUT** keeps its existing harness and connects through `AgentUnderTest`; the
-  runner passes `TaskInput` and receives `AgentResponse`.
-- An **external executor** would schedule trials and return results with Kestrel's grading and
-  provenance semantics intact. The native runner is built; Inspect export is open, and Harbor
-  interoperability is conditional on a concrete executable-task requirement.
+  runner passes `TaskInput` and receives `AgentResponse`. The projection omits the reference
+  and grader fields but does not isolate the agent's process or workspace.
+- An **external executor** can keep control of a research loop. The native static runner is
+  built; grading imported episode evidence is proposed below. No external executor export is
+  implemented.
 
-The [BYOH plan](architecture-refactor.md) defines the interfaces and the conditions for adding
-an optional MCP transport. The [Pi-in-Zed walkthrough](usage.md#bring-your-own-designer-pi-in-zed)
-uses files and the CLI.
+The [Pi-in-Zed walkthrough](usage.md#bring-your-own-designer-pi-in-zed) uses files and the CLI.
+The [base-install reproduction](integration-experiments.md#byoh-cli-reproduction) tested recipe
+replay and grading without optional harnesses; it did not exercise Pi inside Zed.
+
+An optional MCP transport remains open. Consider it only when a client needs discovery or
+cannot use the CLI. Limit it to schema discovery and declarative replay against configured
+sources and operator-owned paths. A transport must reject arbitrary paths, Python steps,
+provider calls, approval writes, and access to held-out evidence; it provides no isolation by itself.
 
 ## 1. Where we are vs. the target
 
@@ -43,19 +73,31 @@ uses files and the CLI.
 | Designer | rule-based filter over hand-written pools; recipe import; LLM builder agent (Aviary env + LDP `SimpleAgent`; run live with `claude-sonnet-4-6`: PubMedQA 3/4 verified, GEO request 0/2; see `docs/m3_demo_results.md`) | live builder runs; Kestrel method (M6) |
 | Data | 39 synthetic fixture items; recipe replay from pinned HF commits (offline tests use recorded-HF fixtures; live demos contacted the Hub, see `docs/m3_demo_results.md`) | more sources via Aviary loaders, ToolUniverse |
 | Untrusted code | sandbox: Seatbelt backend (tested on macOS), Docker backend (command line tested; never executed: no Docker here), refusing `NullSandbox` otherwise | — |
-| Agent input | text description + static `AgentSpec` (component inventory, adapter handle hidden from designers) | + Edison / CLI adapters |
+| Agent input | text description + static `AgentSpec` (component inventory, adapter handle hidden from designers) | evaluate intermediate artifacts and ordered episode evidence |
 | Variants | 16 scientist-approved variants (mutated/ablated/improved/neutral) proposed deterministically from the toy AgentSpec; direction-aware detection | variants for real agents (Edison `environment_config`, CLI config, EvoSkill) |
 | Metrics | 36 built-in (26 core, 5 request, 5 user) + `accept.*` from acceptance criteria + `MetricProfile` additions/thresholds; AUT `aut.*` resource metrics are a separate dimension from designer `eff.*` | judge-based and expert-calibrated metrics |
-| Agents | Python object, LDP; Edison job AUT adapter (offline fakes); AUT usage snapshots + read-only Edison usage mapper | live Edison verification; sandboxed CLI coding agents |
+| Agents | Python object, LDP; Edison named-job and Kosmos chat AUTs (mostly offline coverage); AUT usage snapshots and read-only Edison usage mapper | controlled live adapter checks and sandboxed CLI coding agents |
 | Grading | Deterministic task grades and separate post-run expert and model rubric results. | Researcher-guided rubric drafting and expert calibration. |
 
 `kestrel-composer-v0` reads tags that humans put in the case file; it does not interpret the
 request, find data, or write tasks. Results where it beats the template are true by construction
 and are **not** evidence for the Kestrel method.
 
+### Closed-loop readiness
+
+| Capability | Evidence in the checkout | Gap and priority |
+|---|---|---|
+| Static design and execution | [`EvaluationArtifact`](../src/kestrel/models/artifact.py), [`arun_artifact`](../src/kestrel/execution/runner.py) and `EvalDesigner` support independent tasks. `tests/test_models.py` and `tests/test_designers.py` exercise local inputs and recorded responses. The [M3 demos](m3_demo_results.md) exercise a live recipe builder, not pipeline synthesis or validated source selection. | Keep the static contract. A final-response wrapper can grade a final deliverable but cannot establish which observations informed decisions. |
+| Sources and replay | `RecipeSource` supports pinned HF files and inline rows; `TaskPool` reads local structured pools. `test_recipes.py`, `test_hf_discovery.py` and `test_sandbox.py` cover recorded sources and local checks; Docker invocation is covered without executing Docker. | Use a reviewed local snapshot first. A reusable local-file recipe source is missing. Hashes establish identity, not data rights, measurement validity or isolation. |
+| Episodes | [`KestrelTaskEnv`](../src/kestrel/integrations/aviary_env.py) records tool arguments instead of executing scientific tools. `test_aviary_integration.py` uses a scripted agent. `LDPAgentUnderTest` returns step count and submission status, not the trajectory. `ArtifactTaskDataset` maps ungraded scores to zero reward; the static LDP wrapper can return an empty answer after a capped rollout. | First import one bounded episode, retain missingness and distinguish truncation from an agent decision. Defer a native scheduler. |
+| Adapters and telemetry | `EdisonAgentUnderTest` submits named jobs; `KosmosAgentUnderTest` uses Aries chat. `test_edison_aut.py`, `test_kosmos_logs.py` and `test_execution_graph.py` cover fake clients or recorded/synthetic data. The documented Edison ping establishes a narrow live path. | Neither provider path verifies live stage portability, guaranteed cancellation or complete action–observation capture. Provider usage polling cannot enforce experimental budgets. |
+| Pipelines and study state | `PipelineManifest`, `build_stage_task`, `StageGraph` and `HandoffManifest` support packaging and file-level splices. `test_pipelines.py` checks standalone export, handoffs and fake Kosmos upload; synthetic tests check public task projection and evidence extraction. | Generation of executables from objectives, conditional loops, resumable scientific state and approvals for external actions are missing. Start with one external loop and reuse handoffs. |
+| Grades, outcomes and improvement | `GraderSpec`, `MetricProfile`, `accept.*` and `kestrel.rubric/v1` cover task grades, acceptance checks and separate review. `test_graders.py`, `test_metrics.py`, `test_variants.py` and `test_stages.py` use fixtures. `stages decide` applies an ε rule to point estimates, not a statistical non-inferiority test. The [offline split probe](integration-experiments.md#offline-probes) exposed held-out variants during a dev run. | Fix and test split isolation before confirmation. Calibrate review independently and add trajectory grading for a concrete construct. EvoSkill is planned; a Kestrel trainer is unnecessary. |
+
 ## Agent-assisted studies [planned]
 
-The [offline DTO evidence fixture](usage.md#offline-dto-evidence-extraction) exercises the
+The [roadmap](roadmap.md#agent-assisted-stage-improvement-pilot-planned) sequences implementation.
+The [synthetic evidence-extraction check](usage.md#synthetic-evidence-extraction-check) exercises the
 execution and scoring boundary before study tooling is added. The runner sends a `TaskInput`
 containing the source passage to a deterministic extractor. The example freezes its JSON
 output using `kestrel.stage_graph/v1` and `kestrel.handoff/v1`, then scores the frozen file
@@ -119,9 +161,14 @@ comparison rules, and review. External systems implement the Kestrel runner cont
 not use LDP. Review the exact LAB-Bench 2 and BixBench 3 revisions for patterns in case
 packaging, tool constraints, grading, and trajectory capture before adopting their interfaces.
 The Aviary checkout has Hugging Face-backed loaders; that does not establish compatibility
-with those specific benchmark revisions. Keep the pinned, hash-checked recipe path for
-benchmark inputs. Use approved local documents first, and add PubMed or other connectors when
-an evaluation requires them.
+with those specific benchmark revisions. Keep the pinned, hash-checked recipe path for benchmark inputs. Start with approved local
+tables, supplements and source documents. Normalize units and row identifiers while retaining
+original bytes, measurement conditions and lineage. For a connector, snapshot query parameters,
+tool version, response bytes, timestamps, source permissions and digests; ingest through the
+same verifier and human review. Keep hidden observations and licensed corpora out of agent
+workspaces, tool caches and telemetry. Keep untrusted transformations sandboxed. Add a reusable
+local-file source or connector only when the first study cannot use pinned inputs safely
+through existing entry points.
 
 Save the allowed study context, artifact and recipe versions, proposed edits and rationale,
 approvals and rejections, resolved run configurations, results, and human corrections. Preserve
@@ -130,6 +177,32 @@ support future training of a pipeline or eval designer if source rights and trai
 permit it. Training permission is separate from study participation. Any training export must
 exclude confirmatory holdouts and preserve project or source-family grouping across splits.
 A stage-improvement study does not provide examples of designing whole pipelines from scratch.
+
+## Closed-loop evaluation [proposed]
+
+See the [roadmap](roadmap.md#closed-loop-study-track-proposed) for milestones and the
+[research plan](research_plan.md#closed-loop-evaluation-proposed-separate-from-e0e8) for comparisons.
+
+The same objective can yield three distinct instruments. **Atomic tasks** reuse `EvaluationArtifact`, `TaskInput` and the static runner for bounded evidence, constraints or prediction checks. **Sequential evaluations** measure actions conditional on prior observations; grade intermediate artifacts and the whole episode from an independently captured record. **Prospective validation** links a frozen recommendation to a later independently obtained measurement. Pending, failed and unavailable outcomes remain visible. Passing one level does not validate the next.
+
+For an imported episode, Aviary `Environment.reset`/`step` and `TaskDataset` can own initialization and interaction; LDP `RolloutManager` and callbacks can capture steps for compatible agents. Conventional policies and bring-your-own harnesses can emit the same evidence without LDP. Kestrel validates records and binds them to frozen grading, split and reporting rules. Keep `AgentUnderTest` unchanged: a final-response wrapper can evaluate final output but cannot establish observation order, resource debits or termination. Revisit an optional episode driver only if another harness needs common scheduling or approval behavior. Do not store the authoritative trajectory in `AgentResponse.metadata`.
+
+The exchange should identify the objective and case, environment and data digests, initial-state reference and seed, policy/tool versions and ordered actions, observations, decisions and artifact references. Record quantities and units, remaining budget, invalid or failed attempts, and termination reason (acceptance, voluntary stop, limit or failure). An evaluator-owned ledger may reference hidden state; the agent sees only what it was permitted to observe at each step. Persist partial records after interruption. Replay recorded actions against the pinned initialization where possible, and regrade saved evidence without rerunning the policy. Replay does not imply regenerating stochastic decisions or repeating a physical measurement. Document limits when a service or state cannot be reproduced.
+
+| Environment | What it can establish | Limit |
+|---|---|---|
+| Historical lookup | Adaptive choice within a documented panel of comparable recorded actions with outcomes revealed on demand. | No outcomes for unobserved actions. Audit units, conditions, replicates, selection and time of reveal. A fixed trajectory supports analysis of that trajectory, not counterfactual policy ranking. |
+| Validated surrogate | Performance inside a stated, independently checked simulation domain. | Separate fitting, surrogate validation and final policy confirmation data. Audit out-of-domain and optimizer-selected proposals; predictions are not measurements. |
+| Synthetic | Known transitions, reproducible controls and deterministic software tests. | Supports plumbing and bounded measurement checks, not utility on real scientific work. |
+| Prospective | Independently measured outcomes for approved proposals. | Requires expert governance and resources. Preserve pending outcomes and account for selective follow-up. Test rank transfer instead of assuming it. |
+
+### Study state and pipeline construction [proposed]
+
+Start with a pinned study manifest and linked records. The manifest identifies the objective, approved design-space revision, permissions, evaluation and pipeline versions, resource limits and split custody. Link hypotheses and revisions, proposals and observations (including nulls and failures), decisions with rationale, tools, artifacts, expert consultations, approvals, corrections and unresolved questions. A correction refers to the original rather than replacing it. Scientific state records what is known and approved; a trace records what happened; chat and short-term memory are neither authoritative nor sufficient to resume. If a harness supports resumption, validate the checkpoint, reconcile pending actions and prevent duplicate effects. Episode import does not require resumable execution.
+
+Separate four responsibilities: (1) draft a reviewable specification of typed inputs, outputs, tools, constraints, state and stop rules; (2) bind it to a reviewed implementation with pinned models and tools; (3) execute in an external runtime under explicit approvals; (4) evaluate and improve the frozen system independently. Package instructions and requirements with `kestrel.pipeline_package/v1`; keep loop conditions, checkpoints and tool implementations in the benchmark harness, using existing handoffs where stage splicing matters.
+
+Keep study data, permissions, environments, graders, constraints, and baselines in the consuming workspace. Separate reference policies and experimental adapters from graders. The consuming benchmark should retain its own entry point for execution and scoring; Kestrel owns the reusable evaluation contracts.
 
 ## 2. Target data flow
 
@@ -164,11 +237,15 @@ flowchart LR
 Built today: REQ with `AgentSpec`, the rule-based/import designers (generic-llm only with
 recorded replies), VAL, the deterministic variant proposer + approval file + log, RUN with a toy
 agent and Python/LDP adapters, core/request/user metrics with profiles, OUT, and the M3 builder
-path of §3 (offline tests plus the small live demos in `docs/m3_demo_results.md`). Planned: other
-non-LLM/retrieval designers, Edison/CLI adapters, an LDP-based chat engine (Pi RPC is an optional
-adapter, tested with a fake Pi only).
+path of §3 (offline tests and [small live demos](m3_demo_results.md)). Edison named-job and Kosmos chat adapters are built, with mainly offline controlled coverage.
+LDP chat is built with scripted tests; Pi RPC is tested against a fake. Other non-LLM/retrieval
+designers and sandboxed CLI AUT adapters remain planned.
 
 ## 3. Builder agent [built, M3; run live on small demos; see `docs/m3_demo_results.md`]
+
+The [M3 demo results](m3_demo_results.md) record verified PubMedQA artifacts and unsuccessful
+GEO requests. The [Hugging Face search notes](hf_search_notes.md) document the manual survey
+and prefilter changes that followed; they do not establish model-assisted discovery quality.
 
 ```mermaid
 flowchart LR
@@ -234,7 +311,10 @@ structure, verbatim answer leakage. `open_items` lead to `needs_review`: license
 allowlist, declared grading change, `generated` source, a build that dropped > 50% of rows,
 near-duplicates. With neither, the status is `verified`. The gate runs `verified`, and runs
 `approved` only when an `expert:<handle>` decision covers exactly the current open items and
-task digest. Replay itself raises on undeclared reference changes by any step, unknown
+task digest. The Python execution functions do not call `review_gate`; callers must apply it
+before execution. A submitted artifact's review fields do not establish who verified or
+approved it. For untrusted submissions, replay under operator control and record approval
+against the resulting digest. Replay itself raises on undeclared reference changes by any step, unknown
 perturbations, hash mismatches, or python steps without a sandbox. Its checks reuse
 `validity.py`, so recipe artifacts pass those integrity metrics by construction (regression
 checks, not evidence).
@@ -312,7 +392,7 @@ classDiagram
 
 | Object | Meaning |
 |---|---|
-| `DesignRequest` | One Design Bench case (`kestrel.design_request/v2`): intent, agent description + optional `AgentSpec`, datasets/tools, capabilities, constraints, acceptance criteria (with a `check` they compile to `accept.*` metrics; without one they report `missing_label`), split, provenance |
+| `DesignRequest` | One evaluation-design case (`kestrel.design_request/v2`): intent, agent description + optional `AgentSpec`, datasets/tools, capabilities, constraints, acceptance criteria (with a `check` they compile to `accept.*` metrics; without one they report `missing_label`), split, provenance |
 | `Capability` | One thing to measure; `construct_kind` (reasoning, recall, coding, tool_use...) and tags |
 | `EvaluationArtifact` | The designed evaluation: constructs, tasks, sources (URI, revision, license), selection record incl. excluded items with reasons, generation record, self-reported gaps |
 | `EvalTask` | One task with content-derived id, hidden reference, grader spec, source lineage, transformations |
@@ -348,9 +428,8 @@ agent spec (components) + request capabilities
   positive.
 - Ablation knobs for real agents:
   - **Edison jobs** (per-call `runtime_config.environment_config`): `tool_names`,
-    `prompting_config`, `llm_config`, `guidance_dag_overrides`, `data_storage_uris`; the
-    DPE notebook already passes guidance/data URIs this way. Docs mark layers 1–3 as
-    enterprise/admin-gated: verify per account.
+    `prompting_config`, `llm_config`, `guidance_dag_overrides`, `data_storage_uris`. Verify which overrides
+    the account is permitted to use.
   - **CLI coding agents**: config files (CLAUDE.md/AGENTS.md), skills folders, MCP tools,
     model flag.
   - **Improved variants**: EvoSkill programs (evolved prompt + skills).
@@ -418,7 +497,7 @@ adapter may suggest `extract`, `verify`, `deep_dive`, `paperqa`). Out-of-vocab r
 become `unknown` plus `attrs.role_original`. Unknown role is valid. A missing span is
 unlabeled, not $0; missing usage stays `null`. `subagent_*` is never added. Parent
 session rows are not children unless a span was emitted for them. `kosmos_logs` still
-does **not** invent DTO stages from Edison GETs. `SpanLog` writes `spans.jsonl` under
+does not infer scientific stages from Edison usage records. `SpanLog` writes `spans.jsonl` under
 the complete-log dir; the manifest holds counts and USD coverage only.
 
 Kosmos **[built, fakes]**: local file attachments (`store_file_content`, `data_storage_ids`;
@@ -431,8 +510,8 @@ or `kestrel_spans.jsonl` (prompt-addendum ingest).
 
 Live ≤$5 first-child cancel probe **[observed 2026-11-17]** (`cancel_task` on a this-project
 trajectory id, `status_after=cancelled`; Aries `session_id` `get_task` 404). Paid Kosmos on a
-consuming suite needs `--allow-paid-api` and a named cap. `examples/dto_spliced_stages` is
-one binding (`FileJsonScore` / `extra.score_fn`). No billing kill-switch: cancel cannot abort
+consuming suite needs `--allow-paid-api` and a named cap. File-based scoring uses
+`FileJsonScore` and `extra.score_fn`. No billing kill-switch: cancel cannot abort
 an in-flight token stream.
 
 ### 5.2 Spliced stages and non-inferiority [built, toy]
@@ -453,9 +532,8 @@ is a working run, not scientific gold. The scientist-in-the-loop sequence is in
 | Two-stage echo/python AUT (write JSON ledger → promote → read attachment) | **[built, toy]** (`src/kestrel/examples/stage_splice/`, `tests/fixtures/stage_splice/`) |
 | Repeated / multi-artifact `run-agent` (`--repeats`, repeatable `--artifact`, `kestrel.batch_run/v1`) | **[built]** sequential; `batch.json` means and spread; `--max-batch-usd` skips remaining |
 | Live Kosmos freeze from `data/kosmos_logs/` | **[planned]** |
-| DTO binding (prompts, gold extracts, biology ε vs structural score) | **[planned]** (other repo); Kestrel stores ids/paths/checksums only |
-| Multi-trait / in-loop vs held-out **case** split as a first-class suite field | **[planned]** (variant `dev`/`heldout` still exists) |
-| Alex ZIP / claim-matcher grader; Pareto front | **[planned]** |
+| Isolation of development and held-out cases and variants | **[planned]**; split labels alone do not enforce isolation |
+| Claim matching for file outputs and Pareto analysis | **[planned]** |
 
 Do not treat a second scientific pipeline as a finished Kestrel product until it can bind this
 graph without forking core.
@@ -480,23 +558,64 @@ suite fingerprint, variant set, threshold, held-out ids, arms, and profile hash 
 Metric status values: `computed`, `not_applicable`, `missing_label`, `error`. Nothing is
 fabricated; no default single score.
 
+For episodes, report scientific outcomes, constraints and investigation quality separately. Deterministic checks can verify units, allowed actions, resource accounting and evidence links; they cannot turn a prediction or an expert assessment into verified correctness. Grade intermediate decisions against evidence available at the time. Calibrate model judges against independently adjudicated cases before relying on them. Preserve unsupported, ambiguous, missing and ungraded observations and state assigned and graded denominators separately.
+
+Start with outcomes in native units, constraint violations, assigned coverage and experimental attempts or cost at fixed budgets. Report time or attempts to acceptance with nonattainment visible, calibration when independent probability targets exist, and adaptation and repeatability across paired episodes. Hypervolume needs predeclared directions, scales and a reference point; regret needs an attainable comparator under the same information and budget. Report experiment counts, material use and experimental spend separately from inference cost, tokens, grader and designer spend, human effort and wall time.
+
+### Evaluation evidence
+
+An evidence type describes what supports a claim; a grading mode describes who or what makes the assessment. The taxonomy below guides study design. It applies to literature synthesis, database construction, measurement extraction and normalization, metadata curation, computational analysis, hypothesis prioritization, and multistage workflows where comprehensive human answer keys may not exist. Modes are **D** (deterministic), **S** (statistical), **M** (model-assisted, calibrated), and **H** (human).
+
+| Evidence | What it supports and where it stops | Assumptions and likely bias | How to check it; possible modes |
+|---|---|---|---|
+| Direct ground truth | Agreement with verified answers or measurements for the covered cases; it does not establish coverage of other cases or the quality of the investigation. | The target, units, conditions, and uncertainty must match; measurement error, selection, or a narrow answer key can distort agreement. | Audit provenance, tolerances, and alternate valid answers; remeasure or adjudicate a subset. D, S, H. |
+| Partial ground truth | Correctness on audited cases, or an estimate for a defined population under a valid sampling design; it does not verify unreviewed items individually. | A usable sampling frame and known inclusion probabilities are needed for population estimates; easy-to-review cases and nonresponse can bias estimates. | Independently re-review a sample, report strata and missingness, and use design-weighted estimates and sensitivity bounds where warranted. D, S, M, H. |
+| Source-grounded verification | Whether a claim, value, or attribution is supported by a cited source; it does not establish the source's truth or completeness of the search. | Sources must be accessible and in scope; selective citations, ambiguity, and shared extraction errors can hide defects. | Check excerpts in context against originals and use plausible wrong-source controls. D, M, H; S for sampled audits. |
+| Scientific constraints | Consistency with declared biological, physical, mathematical, or statistical requirements; a consistent result can still be wrong. | The constraint must hold in scope; overly strict assumptions penalize valid exceptions and easy invariants can reward shortcuts. | Review derivation and test boundary cases, valid alternatives, and known violations. D, S, H. |
+| Perturbation testing | Sensitivity to planted faults or known improvements and stability on neutral controls; it does not establish the frequency of real failures or full construct coverage. | The change must activate the intended effect without altering unrelated dimensions; designer-authored or unrealistic probes can favor one arm. | Independently verify activation, direction, severity and neutrality; confirm on held-out mechanisms or real regressions. D, S, M, H. |
+| Independent replication | Whether an independent procedure reproduces a computational finding within a declared tolerance; it does not establish validity of shared assumptions or external generalization. | Inputs must be comparable and implementations sufficiently independent; shared code, data, or confounding can reproduce the same error. | Document lineage, blind to target values where possible, and compare methods and uncertainty as well as outputs. D, S, H. |
+| Expert judgment | Structured assessment of investigation quality, evidential warrant, or usefulness for a stated decision; agreement is not proof of truth. | The rubric and expertise must fit the context; anchoring, identity cues, and disciplinary preferences can bias ratings. | Calibrate on separate cases, randomize and blind review where feasible, and retain disagreements and adjudication. H, S; M as a calibrated aid. |
+| Prospective validation | Agreement with subsequently obtained independent outcomes or prediction of quality on genuinely new objectives; it does not establish causal benefit or usefulness outside the sampled setting. | Predictions, outcome rules, and follow-up must be fixed independently; selective follow-up and delayed or missing outcomes can bias results. | Timestamp and freeze the instrument, blind outcome assessment, compare to prespecified baselines, and account for incomplete follow-up. D, S, H; M as a calibrated aid. |
+
+Report scientific correctness, quality of investigation, evidence grounding (provenance and warrant), behavioral robustness, mechanistic grounding, reproducibility, and resource efficiency as separate dimensions. For example, a unit check supports correctness, an excerpt audit supports evidence grounding, and a blinded methods review supports assessment of the investigation. Completeness needs a scope and denominator; scientific usefulness needs a decision. For each claim, record the construct, observable, versioned source, assumptions, grading mode, acceptance rule, and reasons to abstain. Retain conflicts and shared dependencies rather than counting correlated signals as independent. A working reference is not necessarily scientific gold.
+
+**Mechanistic grounding** concerns whether internal computation supports a specified scientific capability in a tested setting. It is neither a universal quality measure nor evidence of correctness on its own. Distinguish these levels of evidence:
+
+| Level | What it can establish |
+|---|---|
+| Agent observability | Logs, tool calls, state transitions, and timing describe recorded execution. Generated reasoning traces are model outputs, not measurements of internal computation. |
+| Behavioral interpretability | Input or interface perturbations reveal conditional changes in outputs; they need not identify an internal mechanism. |
+| Attribution | A method assigns influence to observed inputs, features, or components under stated assumptions. Report separately whether the attribution comes from an intervention and what that intervention can identify. |
+| Correlational mechanistic evidence | An internal representation predicts or covaries with a construct-related signal, subject to probe quality, leakage and confounding; decodability does not establish use. |
+| Causal mechanistic evidence | A controlled internal intervention changes a specified outcome under tested conditions; activation checks, neutral and unrelated controls, and checks for nonspecific degradation bound the inference. |
+
+For instrument validation, externally implemented probes can test whether a frozen evaluation reacts to an independently justified change in its intended construct, remains stable on controls, and detects reliance on shortcuts. Establish target activation independently of the same grader, because otherwise a low score could indicate nonspecific degradation or a faulty grader. Treat this as complementary evidence alongside independent review, source audits, and outcome validation; see [E2](research_plan.md#optional-e2-extension-mechanistic-probes-of-instrument-validity).
+
+### Evaluation lifecycle [future]
+
+Define the scientific intent and constructs, construct the evaluation, independently validate its measurements, then deploy the validated version for the intended decision. Monitor discrimination, ceiling effects, grading reliability, and construct coverage. Diagnose saturation, exposure, source or grader drift, or a mismatch with the scientific objective before refreshing or retiring tasks. Independently validate replacements before redeployment.
+
+Versioned artifacts, pinned sources, replayable recipes, and recorded comparisons support manual versioning today. A future lifecycle could track why tasks changed and how coverage shifted, add tasks from new sources, and preserve secure stable anchors for longitudinal checks. Compare scores across versions only when independent evidence supports comparable interpretation (including anchor stability, comparable constructs and populations, and a prespecified linking rule). Otherwise report separate version series. Monitoring, score linking, and automated maintenance are future work; see [E9](research_plan.md#e9-evaluation-lifecycle-and-longitudinal-validity-future).
+
 ## 7. Invariants
 
 1. Designers may see the AUT's **static spec** (components, tools, I/O). They never see AUT
    **run results** or the variants used for validation, unless a declared study arm allows
    behavioural feedback and is checked on held-out variants (AutoSciBench-style feedback
    risks overfitting to the solver).
-2. The AUT never sees references or grader specs (`TaskInput` only).
-3. No agent-, benchmark-, recipe-, or builder-supplied code runs in-process. Code graders are
-   AST-only; untrusted code runs only in `kestrel.sandbox` (§3.2), which refuses when no
-   backend works. HF access never executes repository code (no `datasets`, no
+2. `TaskInput` excludes references and grader specs. Untrusted or confirmatory workflows also
+   need separate process, filesystem, credential and network permissions.
+3. Trusted Python adapters and file scorers can run in-process. Code graders are AST-only;
+   generated recipe code runs only in `kestrel.sandbox` (§3.2), which refuses when no backend
+   works. Keep untrusted benchmark and agent code outside the evaluator process. HF access never executes repository code (no `datasets`, no
    `trust_remote_code`).
 4. Never fabricate metric values or expert judgments.
 5. No default single score; aggregation needs an explicit policy.
 6. Synthetic fixtures stay labelled; real/generated data is never labelled synthetic.
 7. Data is pinned: local pools by content hash, HF by commit; unpinned HF loads refuse to run.
 8. Unsupported designers are recorded with reasons, never silently skipped or claimed.
-9. Held-out cases, variants, and thresholds are never tuned on.
+9. Held-out cases, variants and thresholds must not inform development. The current split
+   selector is not an access control; scope files, snapshots, reports and execution separately.
 10. Live paid API calls require explicit opt-in and an approved budget; tests never use the network.
 11. Generator, judge, and AUT models are recorded and should differ.
 
@@ -516,9 +635,10 @@ fabricated; no default single score.
 | `execution/` | `AgentUnderTest` protocol, runner (optional usage collector + local budget watch), deterministic graders |
 | `usage/` | AUT `UsageSnapshot` helpers, collectors, aggregation, soft budget watch (not the builder meter), child-span JSONL + unique-`execution_id` join |
 | `mutations/` | toy agent, code-level mutations |
-| `variants/` | variant model, deterministic proposer, approval file + intervention log, direction-aware detection |
+| `variants/` | variant model, deterministic proposer, approval file + intervention log, adapter-owned external operations, direction-aware detection |
 | `metrics/` | `Metric` base, built-in metrics, acceptance criteria, `profile.py` (`MetricProfile`), `AggregationPolicy` |
 | `prereg.py` | pre-registration lock and run check |
+| `models/evidence.py` | post-run evidence interchange and opt-in pairwise decision policy; no changes to grading or metric aggregation |
 | `pipelines/` | `kestrel.pipeline_package/v1`: inspect and import a local project without executing it, create, validate, pin, export, and compile a stage to a `TaskInput` ([pipelines](pipelines.md)) |
 | `integrations/` | Aviary env/dataset, LDP agent adapter, Edison named-job AUT, Kosmos chat AUT + raw log harvest (lazy `[edison]` extra; fake client in tests), read-only Edison usage mapper |
 | `reports/`, `bench.py`, `cli.py` | rendering (caveats from `run.json`), orchestration (writes `run.json` via `BenchRun`, `inputs/`, agent-runs manifests), CLI |
@@ -535,6 +655,7 @@ rubric versions, and supports workbook exchange. Its Python service does not req
 | Scientific database/tool access | ToolUniverse, HF `HfApi`, user environments (reuse) |
 | Sandboxing, log viewers | Docker and OS sandboxes; optional Inspect and Phoenix adapters are planned. Kestrel owns its runner and records (§3.2). |
 | Skill/prompt evolution of agents | EvoSkill (reuse via adapter; Apache-2.0) |
+| Internal model experiments and visualization | External tooling such as NNsight, TransformerLens, pyvene, SAELens, and Neuronpedia; Assess each tool against a registered question and an independent scientific outcome. |
 | HF revision pinning in Aviary datasets | Aviary (upstream PR candidate) |
 | Evaluation-design schemas, provenance, recipes, verifiers, variants, design metrics | **Kestrel** |
 
@@ -701,7 +822,7 @@ Kestrel metadata under `kestrel/`. It declares a linear sequence of fresh-contex
 inputs are bundled files or named outputs of earlier stages, verified against
 `kestrel.handoff/v1` checksums when a stage is compiled. It has no text ranges, no continued
 context, and no executor; offline tests cover Kosmos upload and send with a fake client.
-The general proposal below stays open.
+The general proposal below stays open and is deferred for the first closed-loop study.
 
 The proposed `kestrel.pipeline/v1` declares stable `unit_id`s in sequence. Each unit has an
 ordered list of `messages` (`role` plus `text_ref`), named `inputs` and `outputs`, and an explicit
@@ -797,8 +918,16 @@ CLI exports, figures, and reports share the same scientific definitions:
 | Excel | Produce optional summary workbooks separately from the existing review instrument. |
 | Matplotlib and Plotly | Reproduce publication figures with Fignimble-compatible Matplotlib code and vector SVG or PDF exports. Use Plotly or an existing viewer for optional interactive exploration. |
 | OpenTelemetry, OpenInference, and Phoenix | Map supported trace fields to telemetry conventions for local Phoenix visualization. Link back to evidence and keep unsubstantiated execution links unattributed. |
-| Inspect | Export only tasks or results whose grader, inputs, evidence, and status semantics can be mapped and checked for parity. |
+| Inspect and Harbor | Map Inspect task, sample, score, and log semantics or Harbor container, task, verifier, and result semantics only where input and output parity can be checked. |
 | HTML, Quarto, and notebooks | Render reproducible reports from pinned records with analysis versions and parameters recorded. |
+
+For an Inspect export, first compare task IDs, statuses, scores, pass flags, and details against
+the native runner for clean, defective, neutral, and error cases. Keep reference answers and
+graders outside solver-visible inputs, preserve missing values on re-import, and bind imported
+evidence to artifact and log digests. Consider Harbor only if a study requires containerized
+tasks or separate verifiers that the native path and Inspect cannot support. The
+[integration probes](integration-experiments.md#offline-probes) establish standalone Inspect
+scoring and log replay, not Kestrel adapter parity.
 
 Each adapter must retain provenance, state uncertainty and denominators, and distinguish
 unmeasured or inapplicable values from recorded zero. Apply privacy and split restrictions

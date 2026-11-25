@@ -1,4 +1,4 @@
-"""Kestrel Design Bench suites: a manifest, design-request cases, task pools, AUT, variants."""
+"""Evaluation-design suites: manifest, requests, task pools, agent under test, and variants."""
 
 from __future__ import annotations
 

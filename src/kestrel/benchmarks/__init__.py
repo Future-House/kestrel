@@ -1,4 +1,4 @@
-"""Kestrel Design Bench: benchmark suites of evaluation-design requests."""
+"""Load and inspect benchmark suites of evaluation-design requests."""
 
 from kestrel.benchmarks.suite import (
     Suite,

@@ -100,11 +100,6 @@ reports requirements the mapping declares and warns about modules, credentials, 
 variables a copied script uses but the mapping does not declare. Kestrel cannot detect private
 data by content; review the mapping before import.
 
-`examples/pipelines/dto-v21-discovery.mapping.yaml` maps the Directed Trait Ontology v21
-discovery stage from a neighboring checkout. Its comments explain which of the two differing
-copies of the prompt in that checkout it uses and why. It is an example; Kestrel core does not
-read the DTO checkout, and the DTO pipeline keeps working independently.
-
 ## Create a new pipeline
 
 ```bash
@@ -136,7 +131,10 @@ symlinks), an existing parent directory, and a destination that does not resolve
 package. It copies only `README.md`, `SKILL.md`, the two metadata files, and the pinned files,
 then validates the copy before publishing it. A redacted evaluation or run record is a
 separate, proposed exchange ([architecture §12.3](architecture.md#123-canonical-run-and-exchange-open));
-export is the runnable pipeline itself.
+export copies the instructions and supporting files, not an execution binding or a run receipt.
+For a [closed-loop study](architecture.md#closed-loop-evaluation-proposed), the external harness
+would own iteration, checkpointing and approvals; the package can still describe the stages
+and the handoffs needed to evaluate them.
 
 ## Kosmos stage tasks
 

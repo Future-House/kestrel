@@ -234,7 +234,7 @@ def test_cli_runs_list(run_dir, tmp_path):
     r = runner.invoke(app, ["runs", "list", "--runs-dir", str(runs)])
     assert r.exit_code == 0, r.output
     line = next(ln for ln in r.output.splitlines() if ln.startswith("m "))
-    assert "kestrel-design-bench-fixtures@0.1.0" in line and "[synthetic_fixture]" in line
+    assert "evaluation-design-regression@0.1.0" in line and "[synthetic_fixture]" in line
     assert "1 dev / 0 held-out" in line and "kestrel-composer-v0" in line
     assert "half-written  ERROR: no run.json" in r.output
     r = runner.invoke(app, ["runs", "list", "--runs-dir", str(tmp_path / "none")])
@@ -254,7 +254,7 @@ def test_cli_report_no_write_is_read_only(run_dir):
     assert r.exit_code == 1 and not report.exists()
     # Without --no-write the report is regenerated (previous behaviour).
     r = runner.invoke(app, ["bench", "report", "--run", str(run_dir)])
-    assert r.exit_code == 0 and report.read_text().startswith("# Kestrel Design Bench run")
+    assert r.exit_code == 0 and report.read_text().startswith("# Evaluation design run")
 
 
 def test_cli_run_agent_exposes_aut_spend_cap():

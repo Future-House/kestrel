@@ -29,7 +29,7 @@ def _cli_load_env() -> None:
     load_kestrel_env()
 
 
-bench_app = typer.Typer(help="Kestrel Design Bench: run and report.", no_args_is_help=True)
+bench_app = typer.Typer(help="Run and report on evaluation-design suites.", no_args_is_help=True)
 designers_app = typer.Typer(help="Evaluation designers.", no_args_is_help=True)
 variants_app = typer.Typer(
     help="Propose, approve, and inspect variants of the agent under test.", no_args_is_help=True

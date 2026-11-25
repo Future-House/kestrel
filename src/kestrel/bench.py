@@ -1,4 +1,4 @@
-"""End-to-end Design Bench runner.
+"""Runner for evaluation-design suites.
 
 Phases (the order enforces invariant 1 structurally):
 

@@ -1,0 +1,6 @@
+sample_id,temperature_c,ph,site
+s1,21.5,7.1,north
+s2,22.0,,north
+s3,19.8,6.9,south
+s4,,7.4,south
+s5,20.6,7.0,east

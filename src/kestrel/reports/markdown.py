@@ -42,7 +42,7 @@ def _arrow(m: dict[str, Any]) -> str:
 def render(run: dict[str, Any]) -> str:
     run = migrate_run(run)
     s = run["suite"]
-    out: list[str] = [f"# Kestrel Design Bench run `{run['run_id']}`", ""]
+    out: list[str] = [f"# Evaluation design run `{run['run_id']}`", ""]
     if s["provenance"] == "synthetic_fixture":
         out += [
             "> **Synthetic fixture suite.** Cases, task pools, the toy agent, and mutations were "

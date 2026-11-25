@@ -8,19 +8,18 @@ import pytest
 
 from kestrel.api.store import RunStore
 from kestrel.bench import run_bench
-
-SUITE = Path(__file__).resolve().parents[2] / "src" / "kestrel" / "examples" / "design_bench"
+from tests.conftest import SUITE_DIR
 
 
 @pytest.fixture(scope="module")
-def real_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def bench_runs_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     runs = tmp_path_factory.mktemp("runs")
-    run_bench(SUITE, case_ids=["dev-expdesign-controls"], runs_dir=runs, run_id="contract")
+    run_bench(SUITE_DIR, case_ids=["dev-expdesign-controls"], runs_dir=runs, run_id="contract")
     return runs
 
 
-def test_api_reads_real_run(real_run: Path) -> None:
-    store = RunStore(real_run)
+def test_api_reads_bench_run(bench_runs_dir: Path) -> None:
+    store = RunStore(bench_runs_dir)
     [summary] = store.list_runs()
     assert summary.error is None
     run = store.run("contract").data
@@ -32,7 +31,7 @@ def test_api_reads_real_run(real_run: Path) -> None:
     assert run["schema_version"] == "kestrel.bench_run/v3"
     assert run["caveats"] and run["inputs"]["cases"].keys() == {"dev-expdesign-controls"}
     for f in [run["inputs"]["suite_manifest"], *run["inputs"]["cases"].values()]:
-        assert (real_run / "contract" / f["path"]).is_file()
+        assert (bench_runs_dir / "contract" / f["path"]).is_file()
     n_manifests = 0
     for case_id, per_designer in run["detections"].items():
         for designer, dets in per_designer.items():

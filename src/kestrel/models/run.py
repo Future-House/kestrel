@@ -160,7 +160,7 @@ class RunInputs(StrictModel):
 
 
 class BenchRun(StrictModel):
-    """``run.json``: one Design Bench run."""
+    """``run.json``: one evaluation-design suite run."""
 
     schema_version: str = BENCH_RUN_SCHEMA_VERSION
     run_id: str

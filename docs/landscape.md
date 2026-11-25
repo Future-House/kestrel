@@ -1,6 +1,6 @@
 # Landscape audit: existing systems, overlap, and testable gaps
 
-Audit date: 2026-11-16. Every claim below is labelled with how it was verified:
+Implementation audit date: 2026-11-16. The implementation audit uses these evidence labels; [scientific assessment and reference candidates](#14-scientific-assessment-and-reference-candidates) cites public sources directly:
 
 - **[src]** read in source code at the stated commit/version
 - **[ran]** executed in this repository's tests
@@ -98,7 +98,7 @@ or mutation testing of agents. These are evaluation-*design* concerns, which is 
   imaging. Reports lower solver accuracy than human-curated benchmarks and higher quality ratings.
 - **Code:** no repository link in the v1 PDF (links inspected programmatically), GitHub
   search for "AutoSciBench" returned 0 results. *Re-check before experiments.*
-- Relevance: closest prior work on *scientific* agent benchmark generation. Its objective is
+- Relevance: prior work on *scientific* agent benchmark generation. Its objective is
   difficulty/anti-shortcut refinement against solver agents — which risks optimizing tasks to
   the specific solvers used (the over-fitting concern Kestrel's held-out mutations target).
 
@@ -134,30 +134,29 @@ or mutation testing of agents. These are evaluation-*design* concerns, which is 
 | Capability | Aviary/LDP | Benchmark-Agent | AutoSciBench | EvalBuilder | Inspect | Kestrel v0.1 |
 |---|---|---|---|---|---|---|
 | Execute agents on tasks | ✔ | – | ✔ (solvers) | ✔ (candidates) | ✔ | delegates to Aviary/LDP or plain callables |
-| NL intent → task set | – | ✔ | ✔ | partial | – | rule-based composer only |
+| NL intent → task set | – | ✔ | ✔ | partial | – | thin recipe builder; demonstrated on narrow requests |
 | Explicit constructs ↔ capabilities | – | subtasks | concepts | – | – | ✔ (schema + metrics) |
 | Per-task provenance / license / revision | – | partial (dataset id) | ? | – | revision in loader | ✔ |
 | Grading-semantics preservation | – | – (not exported) | recipes | verify.py | scorers | ✔ (tracked, checked) |
 | Dedup / leakage / split checks | – | LLM verification | judge loop | – | – | ✔ (objective heuristics) |
-| Known-defect (mutation) detection | – | – | – | held-out models | – | ✔ |
-| Expert labels kept separate from automation | – | human eval in paper | quality ratings | – | – | ✔ (`missing_label`) |
+| Known-defect (mutation) detection | – | – | – | held-out models | – | toy variants validated offline |
+| Expert labels kept separate from automation | – | human eval in paper | quality ratings | – | – | separate post-run review records |
 
 ## 9. Research gaps we can test experimentally
 
-1. **Construct validity vs. difficulty.** Generators optimize difficulty or rank fidelity;
-   none report whether tasks measure the *requested* capability rather than recall.
-   *Test:* recall-task rate and expert construct-validity labels across baselines.
-2. **Diagnostic sensitivity to known defects.** No system tests whether its benchmark
-   detects controlled agent defects. *Test:* held-out mutation detection rate with a
-   negative-control mutant (false alarms).
+1. **Construct validity vs. difficulty.** Difficulty and rank fidelity alone do not show that
+   tasks measure the requested capability rather than recall. *Test:* recall-task rate and
+   blinded expert construct ratings across baselines.
+2. **Diagnostic sensitivity to known defects.** Test whether designed evaluations detect
+   controlled defects in held-out agents without triggering on neutral changes.
 3. **Overfitting to the development agents.** AutoSciBench-style refinement uses solver
    feedback. *Test:* compare detection on dev vs held-out mutations and agents.
 4. **Lost grading semantics and provenance.** Benchmark-Agent's export drops grading and
    licensing. *Test:* grading-semantics-preserved and provenance-complete rates.
 5. **Executability against custom agents.** Generated tasks may require tools/IO the target
    agent lacks. *Test:* tool-compatibility and reference-run graded rates.
-6. **Scientist effort.** No system reports researcher time or interventions. *Test:* logged
-   minutes/interventions in a user study (expert-label metrics).
+6. **Scientist effort.** Test whether researchers spend less time building and repairing
+   evaluations of comparable independently assessed quality.
 
 ## 10. Upstream contribution candidates (not done; require maintainer discussion)
 
@@ -201,21 +200,65 @@ or mutation testing of agents. These are evaluation-*design* concerns, which is 
   `create_task` returns `trajectory_id`. `get_job_event_usage(execution_id, execution_type)`
   reads `GET /v0.1/job-events/usage`. `cancel_task` posts `/v0.1/trajectories/{id}/cancel`
   (live effect unverified). `create_task` is wrapped in tenacity retries on connection errors
-  (ambiguous POST can double-submit). Kestrel's adapter does not add its own create retry and
-  does not call cancel.
+  (ambiguous POST can double-submit). Kestrel's adapter does not add its own create retry.
+  It requests cancellation once on cap or timeout; the effect on live work remains unverified.
 - `JobNames` (0.18.0 [src]): `LITERATURE`, `LITERATURE_HIGH`, `ANALYSIS`, `PRECEDENT`,
   `MOLECULES`, plus aliases (`CROW`, `DUMMY`, …). **No Kosmos job name.** Platform docs
-  (read 2026-11-16) still say Kosmos is not available via this API; re-check before a DTO AUT.
-  Custom deployed jobs are called by name (the DPE notebook submits
-  `job-futurehouse-data-analysis-heron-dpev2`).
+  (read 2026-11-16) did not list Kosmos as a named job. Kestrel uses the Aries chat
+  adapter for Kosmos. Custom deployed jobs are called by name.
 - Modifying agents: (1) `Profile` on deploy, (2) per-call `RuntimeConfig` with `environment_config`
   keys `tool_names`, `prompting_config`, `llm_config`, `compaction_config`,
   `guidance_dag_overrides`, `data_storage_uris`, (3) directives bound without redeploy. The docs
   page marks these as enterprise/admin-gated; per-call overrides must be verified per account.
   These are natural ablation knobs for variants.
-- Practical costs: platform API key, minutes-to-hours per run (DPE notebook uses a 12 h
-  timeout), rate limits, non-deterministic output (repeat runs).
-- The DPE agent (`directed_protein_evolution/`): guidance markdown files (biophysicist,
-  engineer, evaluator roles), 44 `SKILL.md` skills under `files/.skills/`, a three-phase
-  iterative workflow; outputs are files (briefings, mutation-set JSON), not short answers, so
-  offline grading is limited to structural checks; scientific quality needs a judge/expert.
+- Named jobs require a platform API key. Runtime, rate limits, and nondeterministic output
+  affect how many matched runs a study can collect.
+
+## 14. Scientific assessment and reference candidates
+
+Sam Gerard's [National Academies article](https://www.nationalacademies.org/news/ai-is-advancing-faster-than-it-can-be-tested-how-can-science-keep-up) (November 23, 2026) reports on a meeting of experts. Participants discussed saturation, repeated exposure, real-world generalization, the difficulty of assessing agent decisions and reproducibility, and the trade-off between refreshing tests and preserving longitudinal comparability. The article describes BEACON, the Benchmarking, Evaluation and Assessment Consortium for Science, as an effort discussed at the meeting to share approaches to leakage, blind testing, uncertainty, and continuous benchmarking. It is a meeting summary, not a consensus study; the report does not establish a Kestrel partnership or independently confirm a consortium program.
+
+- [MLCommons Science Working Group](https://mlcommons.org/working-groups/research/science/) describes curation and distribution of scientific datasets and benchmarking against quantifiable targets. Shared provenance and reproducible benchmark packaging are complementary to Kestrel's proposed tests of how individual scientists define and validate task-specific measures.
+- [CASP](https://predictioncenter.org/) uses blind protein structure prediction; [CAGI](https://genomeinterpretation.org/) runs periodic assessment of genome interpretation; [DREAM Challenges](https://dreamchallenges.org/) organizes community assessment on biomedical research questions. These provide precedents for independent target custody, review, and recurring rounds. A blind prediction target can provide prospective outcome evidence, but a bounded challenge is not evidence that an agent performs well across an entire workflow.
+- [MT-Bench and Chatbot Arena](https://arxiv.org/abs/2306.05685) use human preference comparisons and study model-judge biases for open-ended chat outputs. They illustrate a way to collect and calibrate judgments without exhaustive answer keys; agreement with preferences does not validate scientific correctness. [BenchGuard](https://arxiv.org/abs/2604.24955v2) audits specifications, environments, and graders and reports checks on ScienceAgentBench and a BIXBench subset. Auditing an instrument and measuring performance with it are separate tasks. [EvalBuilder](https://arxiv.org/abs/2610.20099v1) evaluates proxy fidelity and held-out model generalization with a reference benchmark supplied to the builder; E7 instead varies what reference evidence the designer can see.
+- [Dynabench](https://aclanthology.org/2021.naacl-main.324/) uses humans and models in the loop to collect hard NLP examples. [Generalization in Adaptive Data Analysis and Holdout Reuse](https://arxiv.org/abs/1506.02629) explains why adaptive reuse can overfit the holdout itself. These motivate independently checking replacements and preserving comparable anchors, not treating freshness as proof of validity. See the [proposed lifecycle](architecture.md#evaluation-lifecycle-future).
+
+Public release metadata and license declarations support the following shortlist. No gated rows or benchmark runs were needed to screen it.
+
+| Reference | Version and access screen | Candidate use and limits |
+|---|---|---|
+| LABBench2 | [Harness `5eafca5`](https://github.com/EdisonScientific/labbench2/commit/5eafca562b9f162ff6074197396858a363083936) and [gated data `3678e7e`](https://huggingface.co/datasets/EdisonScientific/labbench2/tree/3678e7e38748477d0606407468db9cd7e2f2e667); published materials identify CC BY-SA 4.0. | Select a bounded evidence-interpretation family; audit attribution and uncertainty separately from short-answer agreement. Check source rights and grader dependencies. |
+| BixBench3 | [Harness `d0e0bbb`](https://github.com/EdisonScientific/BixBench3/commit/d0e0bbb41222335b1b8878f533a58466a3a782dc) and [gated data `3be006a`](https://huggingface.co/datasets/EdisonScientific/BixBench3/tree/3be006a68327e1fd04cd2c5fc87a703e53ca67cd); published materials identify CC BY-SA 4.0. | Candidate for computational workflow reproduction or a scoped artifact audit; account for tool, data, and compute requirements separately. Do not treat artifacts from one study as independent studies. |
+| Terminal-Bench-Science | [v0.1.0 repository](https://github.com/harbor-framework/terminal-bench-science/tree/v0.1.0) declares Apache-2.0 and has an [archived release](https://doi.org/10.5281/zenodo.22110253). | Consider a bounded non-biological analysis family; screen container and source assets separately, and audit whether graders accept valid alternative solutions. Oracle success validates one path only. |
+
+Before selecting tasks, pin the allowed snapshots, confirm rights and independent access, and register scope, reference limitations, and acceptable grader behavior. Keep retrospective convergence distinct from prospective outcomes. Potential collaborations include seeking permissioned briefs and grader audit cases from benchmark maintainers, or discussing blind assessment and versioning practices with challenge organizers and scientific benchmarking groups. These are opportunities, not partnerships or dependencies.
+
+## 15. Mechanistic evidence and external tools
+
+Goodfire's [BioReason-Pro 2 study](https://www.goodfire.com/research/building-stronger-biological-reasoning-models) separately reports cited-sequence accuracy, internal intervention effects, and selected laboratory outcomes. The comparisons motivate testing whether an evaluation distinguishes reliance on one modality from a text shortcut. Effects from replayed prefixes are conditional on the replay protocol; generated explanations are not internal measurements, and a laboratory result supports the tested prediction rather than every step in its explanation. [Accelerating Interpretability](https://www.goodfire.com/blog/accelerating-interpretability) proposes scalable external experimentation and structured causal claims. It motivates retaining protocols, evidence, and disagreement, but is a research agenda rather than evidence that automated interpretability has been validated.
+
+| Project and checked release metadata | Relevant interface, model scope, and dependencies |
+|---|---|
+| [NNsight 0.8.4](https://pypi.org/project/nnsight/0.8.4/), MIT | [`NNsight(module)` and `model.trace`](https://github.com/ndif-team/nnsight/blob/v0.8.4/src/nnsight/modeling/base.py) wrap a local PyTorch module and expose named activations. Its transformer wrappers and NDIF remote execution are separate options. Local use requires PyTorch and Transformers. |
+| [TransformerLens 4.4.0](https://pypi.org/project/transformer-lens/4.4.0/), MIT | [`TransformerBridge`](https://github.com/TransformerLensOrg/TransformerLens) exposes transformer activations and hooks, including for GPT-2. Release metadata requires PyTorch ≥2.6 and Transformers ≥5.9; memory and accelerator needs depend on the selected checkpoint and cached activations. |
+| [pyvene 0.1.8](https://pypi.org/project/pyvene/0.1.8/), Apache-2.0 | [`IntervenableModel`](https://github.com/stanfordnlp/pyvene) wraps PyTorch models with configured component interventions, including supported Hugging Face transformer architectures. It declares PyTorch ≥2.0 and Transformers ≥4.45.1. Check model component mappings and memory on the intended runtime. |
+| [SAELens 6.56.1](https://pypi.org/project/sae-lens/6.56.1/), MIT | [SAE training and inference](https://github.com/jbloomAus/SAELens) on PyTorch activations, with TransformerLens integration. A pretrained SAE must match the model, hook, and representation. SAE training requires activation data and separate compute; feature activation alone is correlational. |
+| [Neuronpedia client 1.2.1](https://pypi.org/project/neuronpedia/1.2.1/), Apache-2.0 | [External feature catalog, API, and visualization](https://github.com/hijohnnylin/neuronpedia) for published model and SAE sets such as GPT-2 and Gemma. Analysis depends on available indexed artifacts; self-hosted inference has separate model residency and accelerator requirements. Link to a versioned feature report instead of duplicating its viewer. |
+
+## 16. Closed-loop integration decisions
+
+GitHub metadata checked on 2026-11-25 showed the repositories below as unarchived and with pushes in 2026. That establishes recent repository activity, not support responsiveness or dependency compatibility. See the [pinned runtime audit and local probes](integration-experiments.md) for tested versus documented behavior. The local Aviary (`24c8c5f`), LDP (`585f223`) and PaperQA (`c692d0d`) snapshots target Python 3.11 or later. Before adoption, pin the release and verify its isolated install, transitive terms and observable behavior. Initial scoping requires no new packages.
+
+| Candidate | Scope, integration surface and decision |
+|---|---|
+| Aviary and LDP (Apache-2.0) | Use `Environment` and `TaskDataset` for functional tools and `RolloutManager`/callbacks for compatible agents. Kestrel already uses these for static tasks and builder sessions but does not retain portable graded episodes. Own the evaluation binding, not rollout execution. Contribute loader pinning or a trace fix upstream if the fixture exposes a reusable gap. Check remote-code settings before using a loader. |
+| Inspect AI (MIT) and Harbor (Apache-2.0) | Inspect supplies solver/scorer execution and logs; Harbor supplies containerized tasks and isolated verifiers. Both overlap runtime, not scientific specification. Try Inspect only for a concrete BYOH export requirement, and the existing Harbor-to-Inspect bridge before a separate Harbor adapter. Require parity for grades, missingness, permissions and evidence. |
+| LangGraph, OpenHands and Pi (MIT) | LangGraph checkpoints and interrupts address workflow persistence; OpenHands SDK conversations and Pi RPC address coding-agent interaction. None supplies scientific state or independent scoring. Defer LangGraph until resumption across real approvals is required. Compare one isolated coding harness only if implementing reviewed specs is a demonstrated bottleneck. Kestrel's Pi chat bridge has fake coverage and is not an isolated AUT worker. |
+| [PaperQA](https://github.com/Future-House/paper-qa) and Edison | PaperQA offers document indexing and query; use a frozen source packet first. Edison named jobs and Kosmos chat already have static adapters, not controlled experimental environments. Keep retrieval and execution upstream; Kestrel records sources, versions and visible answers. Check service permissions and live observability before any provider comparison. |
+| [ToolUniverse](https://github.com/mims-harvard/ToolUniverse) (Apache-2.0) | The tool API can expose external databases, APIs and computation without a second registry. Add one allowlisted connector only for a demonstrated gap. Pin tool schemas and captured responses, track rights per source and replay recorded responses. Fix reusable provenance gaps upstream when possible. |
+| [Ax](https://github.com/meta/Ax) and [BoTorch](https://github.com/meta-pytorch/botorch) (MIT) | Ax's `Client` manages trials and objectives; BoTorch supplies lower-level PyTorch optimization. Kestrel does not select quantitative trials and should not build a library for it. Choose at most one domain integration, favoring Ax if its constraint and trial APIs suffice. Verify finite-action selection and failed-trial handling against the benchmark before comparison. |
+| EvoSkill (Apache-2.0) | Reuse prompt/skill evolution only after a compatible frozen dev export and isolation audit. Its own validation data must also come from Kestrel's development split. Kestrel binds the independent comparison. CSV answers do not encode trajectory or file-grade semantics. |
+| [Ibis0](https://github.com/EdisonScientific/ibis0) and [Evo 2](https://github.com/ArcInstitute/evo2) (Apache-2.0 code) | Ibis0 is a reference for evidence-deliberation tasks and reward packaging, not a general experimental runtime or a validated grader for other tasks. Evo 2 is a sequence model with a different scope. Defer both as dependencies. Any later use needs a specific construct or prediction target, independent validation, and checks of data, checkpoint terms and compute. |
+| External interpretability tools | Consider the §15 interfaces for a registered question and a permissioned checkpoint, with controls and independently verified intervention activation. |
+
+For adjacent adapters, [Inspect's `EvalLog` and `EvalSample`](https://inspect.aisi.org.uk/reference/inspect_ai.log.html) and [Harbor's task format](https://harborframework.com/docs/tasks) provide execution exchange points. Map semantics explicitly, because a verifier reward or sample score does not capture evidence provenance or uncertainty on its own. Export observations through [OTLP](https://opentelemetry.io/docs/specs/otlp/) with [OpenInference conventions](https://openinf.dev/spec/semantic_conventions.html) for viewers such as [Phoenix](https://arize.com/docs/phoenix/tracing/llm-traces); keep that export distinct from mechanistic evidence. Reuse established numerical routines such as [SciPy bootstrap](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.bootstrap.html) only with the registered resampling units, and use [Matplotlib](https://matplotlib.org/stable/api/_as_gen/matplotlib.pyplot.savefig.html) for figures from pinned scientific results. These are adapter targets, with parity checks and upstream fixes preferred over parallel formats.

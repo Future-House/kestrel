@@ -1,9 +1,6 @@
-# Kestrel Design Bench — SYNTHETIC FIXTURE SUITE
-#
-# Every case, pool item, expert file, and mutation here was written by Kestrel maintainers
-# to test infrastructure. None of it is FutureHouse fellow data or real expert judgment.
-# Real, permissioned cases belong in a separate suite with provenance.kind=real_permissioned.
-suite_id: kestrel-design-bench-fixtures
+# Synthetic fixtures for evaluation-design regression tests.
+# The cases, pool, reviewer labels, and variants are maintainer-authored test inputs.
+suite_id: evaluation-design-regression
 version: 0.1.0
 provenance: synthetic_fixture
 description: >
