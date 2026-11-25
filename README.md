@@ -4,10 +4,6 @@ Scientist-guided construction, validation, and execution of custom agent evaluat
 
 Kestrel turns a description of a scientific agent into a **versioned evaluation artifact**, then runs that agent (and scientist-approved variants) with deterministic graders and per-dimension metrics. The first milestone is **Kestrel Design Bench**: a benchmark for systems that *design* evaluations, including whether a designed eval detects known changes to the agent.
 
-This is a **research prototype** (v0.1.0.dev0) in the FutureHouse ecosystem. It is not released on PyPI. The distribution name is `fhkestrel` (the PyPI name `kestrel` is unrelated); the import and CLI are `kestrel`.
-
-> The bundled Design Bench suite is a **synthetic fixture** for testing. It is not a research result, and it contains no real researcher requests. No scientific agent evaluation has been published with Kestrel yet. Live model and platform calls require `--allow-paid-api` and a spend cap.
-
 ## Features
 
 - Versioned schemas for design requests, evaluation artifacts, recipes, and bench runs
@@ -39,6 +35,8 @@ cp .env.example .env                # gitignored; CLI loads this file
 ```
 
 ## Quick start
+
+Run the bundled synthetic Design Bench suite:
 
 ```bash
 kestrel bench list --suite src/kestrel/examples/design_bench
