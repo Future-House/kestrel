@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 # Verify name, license, and authorship before any public release. Do not publish automatically.
 name = "fhkestrel"
 version = "0.1.0.dev0"
-description = "Scientist-guided construction, validation, and execution of custom agent evaluations (research prototype)."
+description = "Evaluation-driven improvement for scientific AI agents and research pipelines."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -47,6 +47,8 @@ chat = []
 # Edison job as agent under test. Live calls still need --allow-paid-api and an approved budget.
 edison = ["edison-client>=0.18"]
 sql = ["psycopg[binary]>=3.2,<4"]
+# Offline prompt search through scripted reflection requires no provider SDK.
+gepa = ["gepa==0.1.4"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",

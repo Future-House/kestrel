@@ -9,6 +9,7 @@ from kestrel.execution.runner import run_artifact
 from kestrel.metrics.file_json import score_files
 from kestrel.models import (
     AgentResponse,
+    AgentRunResult,
     EvaluationArtifact,
     GradeStatus,
     HandoffManifest,
@@ -40,10 +41,17 @@ class FixtureExtractor:
     def run(self, task: TaskInput) -> AgentResponse:
         source = task.context
         measurement, _, incidental = str(source["passage"]).partition(". ")
+        quote = incidental if self.variant == "wrong_quote" else measurement + "."
+        if self.variant == "instruction":
+            sentences = str(source["passage"]).rstrip(".").split(". ")
+            if task.prompt.strip() == "Quote the sentence reporting the measurement in mm.":
+                quote = next(sentence for sentence in sentences if sentence.endswith(" mm")) + "."
+            else:
+                quote = sentences[-1] + "."
         record = {
             "source_id": source["source_id"],
             "trait": source["trait"],
-            "evidence_quote": incidental if self.variant == "wrong_quote" else measurement + ".",
+            "evidence_quote": quote,
         }
         if self.variant == "reformatted":
             return AgentResponse(answer=json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -56,17 +64,37 @@ def score_evidence(handoff_path: str, reference_path: str, _meta: dict) -> dict:
     try:
         output = json.loads(Path(handoff_path).read_text(encoding="utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return {"score": 0, "passed": False, "detail": "invalid JSON"}
-    passed = output == reference
-    return {"score": int(passed), "passed": passed, "detail": "exact parsed record match"}
+        output = None
+    fields = output if isinstance(output, dict) else {}
+    failures = [key for key, value in reference.items() if fields.get(key) != value]
+    if fields.keys() != reference.keys():
+        failures.append("record_fields")
+    return {
+        "score": int(not failures),
+        "passed": not failures,
+        "failures": failures,
+        "detail": "exact parsed record match",
+    }
 
 
 def run_fixture(out_dir: Path, variant: str, *, fixture_dir: Path = FIXTURE_DIR) -> MetricResult:
+    return evaluate_fixture(out_dir, variant, fixture_dir=fixture_dir)[0]
+
+
+def evaluate_fixture(
+    out_dir: Path,
+    variant: str,
+    *,
+    fixture_dir: Path = FIXTURE_DIR,
+    prompt: str | None = None,
+) -> tuple[MetricResult, AgentRunResult, Path]:
     graph = load_stage_graph(fixture_dir / "stages.yaml")
     (stage,) = graph.stages
     artifact_path = resolve_stage_artifact(fixture_dir, stage)
     artifact = EvaluationArtifact.model_validate_json(artifact_path.read_bytes())
     (task,) = artifact.tasks
+    if prompt is not None:
+        task.prompt = prompt
     reference = (artifact_path.parent / task.reference["reference_path"]).resolve()
     task.reference = {"reference_path": str(reference)}
     agent = FixtureExtractor(variant)
@@ -94,5 +122,6 @@ def run_fixture(out_dir: Path, variant: str, *, fixture_dir: Path = FIXTURE_DIR)
     freeze_stage(log_dir, graph, stage.stage_id, freeze_dir)
 
     # Supply only trusted metadata to the file metric, which also accepts response metadata.
-    result.response.metadata = {"handoff_path": str(freeze_dir / stage.stage_id / name)}
-    return score_files(artifact, run)
+    handoff = freeze_dir / stage.stage_id / name
+    result.response.metadata = {"handoff_path": str(handoff)}
+    return score_files(artifact, run), run, handoff

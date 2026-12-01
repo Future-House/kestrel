@@ -245,6 +245,32 @@ Goodfire's [BioReason-Pro 2 study](https://www.goodfire.com/research/building-st
 | [SAELens 6.56.1](https://pypi.org/project/sae-lens/6.56.1/), MIT | [SAE training and inference](https://github.com/jbloomAus/SAELens) on PyTorch activations, with TransformerLens integration. A pretrained SAE must match the model, hook, and representation. SAE training requires activation data and separate compute; feature activation alone is correlational. |
 | [Neuronpedia client 1.2.1](https://pypi.org/project/neuronpedia/1.2.1/), Apache-2.0 | [External feature catalog, API, and visualization](https://github.com/hijohnnylin/neuronpedia) for published model and SAE sets such as GPT-2 and Gemma. Analysis depends on available indexed artifacts; self-hosted inference has separate model residency and accelerator requirements. Link to a versioned feature report instead of duplicating its viewer. |
 
+## Optimization, diagnosis, and evaluation construction
+
+The GEPA 0.1.4 wheel was installed and tested in a clean Python 3.12 environment. The other
+entries below are source or documentation observations, not compatibility results. Repository
+activity and licenses refer to public code checked on 2026-12-01, not service, model, or data terms.
+
+| System | Evidence and decision |
+|---|---|
+| [GEPA 0.1.4](https://pypi.org/project/gepa/0.1.4/) (MIT) | [`optimize_anything`](https://github.com/gepa-ai/gepa/blob/v0.1.4/src/gepa/optimize_anything.py) accepts a text seed, datasets, and an evaluator returning `(score, side_info)`. `side_info` accepts structured feedback and a reserved `scores` key for Pareto objectives. The offline fixture exercises scalar ranking, structured feedback, callable reflection, and candidate history, without provider clients. Kestrel omits native Pareto scoring for this slice because critical grade minima gate the per-case reward. GEPA's `valset` participates in search; neither input is an independent confirmation split. Reuse GEPA and keep acceptance, capture, and custody in the study. |
+| [DSPy](https://github.com/stanfordnlp/dspy) (MIT) and [EvoSkill](https://github.com/sentient-agi/EvoSkill) (Apache-2.0) | DSPy exposes a GEPA teleprompter for DSPy programs and signature/module-level optimization. EvoSkill discovers skills using harness evaluations and can compare distributed skill edits. Try the former for a DSPy-native pipeline and the latter only if skill discovery is needed; neither needs to sit between GEPA and one stage prompt. |
+| [Agent Harness Optimizer](https://github.com/airbnb/agent-harness-optimizer) (Apache-2.0), [Meta-Agent](https://github.com/canvas-org/meta-agent) (MIT) | Agent Harness Optimizer documents benchmark-driven system-prompt and tool-interface edits with checkpointed acceptance; Meta-Agent documents persisting trace-derived changes. These are alternative end-to-end optimizers. Neither was tested on a scientific grader or audited for confirmation custody. |
+| [ADAS](https://github.com/ShengranHu/ADAS) (Apache-2.0), [AFlow](https://github.com/FoundationAgents/AFlow) and [AutoAgent](https://github.com/HKUDS/AutoAgent) (MIT) | ADAS searches agent designs, AFlow searches code-represented workflows, and AutoAgent constructs workflows in its own framework. Their scope exceeds an instruction-only edit. `karpathy/autoresearch` documents a fixed-budget training loop that edits `train.py`; it is a protocol example, not a drop-in scientific evaluation API. Its redistribution terms were not verified. |
+| [AgentRx](https://github.com/microsoft/AgentRx) (MIT) | Its CLI takes a trajectory JSON; the documented stages normalize traces, generate static and dynamic invariants, check them, and report candidate failure locations. Reuse those outputs as hypotheses if one trace mapping is needed. Establish causation through a controlled intervention with fixed upstream inputs and downstream checks. No AgentRx execution or scientific calibration was performed. |
+| ProbeAgent | The name does not identify an unambiguous scientific diagnosis artifact. The [same-named public CLI](https://github.com/sumamovva/probeagent) documents red-team evaluation rather than scientific failure localization. It is not proposed for this workflow. |
+| [EvalAgent](https://github.com/QW1128/Evalagent) (MIT), Benchmark Factory | The EvalAgent bundle documents sample selection based on evaluation value and prior weakness, but requires a separately mounted data bundle. It is a possible selection baseline if data rights and interface can be verified. The [public synthetic benchmark factory](https://github.com/miasaka-mikoto/synthetic-benchmark-factory) (MIT) generates and validates synthetic tasks, initially for long-term memory. Its fitness for authentic scientific evaluation and its identity as the intended Benchmark Factory are unverified. |
+| AutoSciBench, Benchmark-Agent, and EvalBuilder | Sections 4–6 document distinct paper, source, and license evidence. Consider a pinned compatible builder as a BAESE comparison; use its artifacts as input only when source rights, grading, and exposure controls survive export. Integration is not needed for the first assisted pilot. |
+
+Keep scientific constructs, evidence provenance, validated diagnostics, and acceptance rules in
+Kestrel because they require domain review independent of the tools doing the search and
+execution. Keep the existing lightweight grader runner and review records; defer a scheduler,
+trace diagnosis engine, tool registry, fresh harness, or optimizer. Use external harnesses via
+files or the existing Python boundary. Prefer an upstream contribution if a reusable export
+meets the required semantics. The [research plan](research_plan.md#separate-studies-of-incremental-value-proposed)
+tests the incremental benefit of Kestrel guidance and validators; if those add value without a
+separate application, distribute them as a library and skills for existing agents.
+
 ## 16. Closed-loop integration decisions
 
 GitHub metadata checked on 2026-11-25 showed the repositories below as unarchived and with pushes in 2026. That establishes recent repository activity, not support responsiveness or dependency compatibility. See the [pinned runtime audit and local probes](integration-experiments.md) for tested versus documented behavior. The local Aviary (`24c8c5f`), LDP (`585f223`) and PaperQA (`c692d0d`) snapshots target Python 3.11 or later. Before adoption, pin the release and verify its isolated install, transitive terms and observable behavior. Initial scoping requires no new packages.

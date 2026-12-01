@@ -17,9 +17,11 @@ see [Usage](usage.md). For implementation milestones and proposed work, see the 
    [expert review](usage.md#expert-review-and-trace-annotation). These post-run judgments are
    separate from deterministic task grades and from pre-run recipe approval.
 
-Kestrel owns the evaluation schemas, runner, and review records. The consuming project owns its
-scientific inputs, domain graders, and agent implementation. The scientist owns evaluation and
-variant approval. See [extension points](#11-extending-today) for adapter interfaces, and
+Kestrel owns the link between scientific intent, evaluation evidence, and the decision to
+adopt a change. It maintains evaluation schemas, a lightweight runner for local grading and
+replay, and review records. Existing harnesses execute pipelines, and external optimizers
+propose changes. The consuming project owns scientific inputs, domain graders, and agent
+implementation. The scientist owns evaluation and variant approval. See [extension points](#11-extending-today) for adapter interfaces, and
 [invariants](#7-invariants) for data and execution boundaries. In particular, the `TaskInput`
 projection omits references and grader specs but does not isolate the process or filesystem.
 
@@ -83,6 +85,23 @@ provider calls, approval writes, and access to held-out evidence; it provides no
 request, find data, or write tasks. Results where it beats the template are true by construction
 and are **not** evidence for the Kestrel method.
 
+### Development search and confirmation
+
+The [GEPA adapter](../src/kestrel/integrations/gepa.py) evaluates one text artifact at a time
+through caller-owned development callbacks. Each callback returns `MetricResult` values; the
+adapter projects only declared checks and reviewed corrections. Every minimum must pass for a
+case to receive reward `1`. A missing or failed check earns zero reward without converting an
+unavailable grade to a scientific failure. GEPA can still rank candidates with failed cases;
+its ranking is separate from the scientist's acceptance rule.
+
+The [offline comparison](usage.md#offline-prompt-improvement-with-gepa) uses pinned
+`PipelineManifest` instructions, `build_stage_task`, `EvaluationArtifact`, and
+`HandoffManifest`. It retains original metrics, run records, and candidate history. There is no
+new pipeline format or optimizer worker. Real confirmation requires separately controlled
+inputs, graders, and execution. Restricting the adapter's case map is an interface boundary,
+not filesystem isolation. A historical split probe found exposure in `kestrel bench`; a dev
+split flag alone is insufficient to protect reserved assets.
+
 ### Closed-loop readiness
 
 | Capability | Evidence in the checkout | Gap and priority |
@@ -92,7 +111,7 @@ and are **not** evidence for the Kestrel method.
 | Episodes | [`KestrelTaskEnv`](../src/kestrel/integrations/aviary_env.py) records tool arguments instead of executing scientific tools. `test_aviary_integration.py` uses a scripted agent. `LDPAgentUnderTest` returns step count and submission status, not the trajectory. `ArtifactTaskDataset` maps ungraded scores to zero reward; the static LDP wrapper can return an empty answer after a capped rollout. | First import one bounded episode, retain missingness and distinguish truncation from an agent decision. Defer a native scheduler. |
 | Adapters and telemetry | `EdisonAgentUnderTest` submits named jobs; `KosmosAgentUnderTest` uses Aries chat. `test_edison_aut.py`, `test_kosmos_logs.py` and `test_execution_graph.py` cover fake clients or recorded/synthetic data. The documented Edison ping establishes a narrow live path. | Neither provider path verifies live stage portability, guaranteed cancellation or complete action–observation capture. Provider usage polling cannot enforce experimental budgets. |
 | Pipelines and study state | `PipelineManifest`, `build_stage_task`, `StageGraph` and `HandoffManifest` support packaging and file-level splices. `test_pipelines.py` checks standalone export, handoffs and fake Kosmos upload; synthetic tests check public task projection and evidence extraction. | Generation of executables from objectives, conditional loops, resumable scientific state and approvals for external actions are missing. Start with one external loop and reuse handoffs. |
-| Grades, outcomes and improvement | `GraderSpec`, `MetricProfile`, `accept.*` and `kestrel.rubric/v1` cover task grades, acceptance checks and separate review. `test_graders.py`, `test_metrics.py`, `test_variants.py` and `test_stages.py` use fixtures. `stages decide` applies an ε rule to point estimates, not a statistical non-inferiority test. The [offline split probe](integration-experiments.md#offline-probes) exposed held-out variants during a dev run. | Fix and test split isolation before confirmation. Calibrate review independently and add trajectory grading for a concrete construct. EvoSkill is planned; a Kestrel trainer is unnecessary. |
+| Grades, outcomes and improvement | `GraderSpec`, `MetricProfile`, `accept.*` and `kestrel.rubric/v1` cover task grades, acceptance checks and separate review. `test_graders.py`, `test_metrics.py`, `test_variants.py` and `test_stages.py` use fixtures. `stages decide` applies an ε rule to point estimates, not a statistical non-inferiority test. The [offline split probe](integration-experiments.md#offline-probes) exposed held-out variants during a dev run. | Fix and test split isolation before confirmation. Calibrate review independently and add trajectory grading for a concrete construct. GEPA text search is tested on a scripted fixture; broader skill optimization is deferred. |
 
 ## Agent-assisted studies [planned]
 
@@ -654,7 +673,7 @@ rubric versions, and supports workbook exchange. Its Python service does not req
 | Environments, tools, rollouts, trajectories, agent definitions | Aviary / LDP (reuse) |
 | Scientific database/tool access | ToolUniverse, HF `HfApi`, user environments (reuse) |
 | Sandboxing, log viewers | Docker and OS sandboxes; optional Inspect and Phoenix adapters are planned. Kestrel owns its runner and records (§3.2). |
-| Skill/prompt evolution of agents | EvoSkill (reuse via adapter; Apache-2.0) |
+| Prompt and skill optimization | GEPA for offline text search; evaluate EvoSkill only for a broader skill-discovery requirement. |
 | Internal model experiments and visualization | External tooling such as NNsight, TransformerLens, pyvene, SAELens, and Neuronpedia; Assess each tool against a registered question and an independent scientific outcome. |
 | HF revision pinning in Aviary datasets | Aviary (upstream PR candidate) |
 | Evaluation-design schemas, provenance, recipes, verifiers, variants, design metrics | **Kestrel** |

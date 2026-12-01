@@ -136,6 +136,16 @@ For a [closed-loop study](architecture.md#closed-loop-evaluation-proposed), the 
 would own iteration, checkpointing and approvals; the package can still describe the stages
 and the handoffs needed to evaluate them.
 
+## Compare instruction variants
+
+Use `kestrel pipeline export` to create a separate candidate copy. Change only the registered
+instruction file, run `kestrel pipeline pin` on the copy, and compile the same stage with the
+same parameters and upstream handoffs for both arms. Save both manifests with their run records
+and compare under the registered grading and resource rules. The
+[offline prompt improvement example](usage.md#offline-prompt-improvement-with-gepa) uses this
+package flow without changing the source pipeline. Keep reserved inputs and grades outside the
+candidate workspace.
+
 ## Kosmos stage tasks
 
 ```bash

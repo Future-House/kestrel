@@ -6,7 +6,7 @@ Kestrel is a CLI- and Python-first scientific evaluation library. Keep versioned
 
 Log layout uses `--run-id`, `--complete-log-dir`, or artifact `extra.complete_log_id` (fields from `case_id`, `family`, `utc`, `replicate`, and task `reference` scalars). Default is `{case_id}/{utc}`. File scoring uses `kestrel.metrics.file_json.FileJsonScore` and `extra.score_fn`. Stage freeze uses `prepare_log_for_promote(..., names=..., source_name=...)`. Repeatable `--artifact` and `--repeats` write `kestrel.batch_run/v1` (`batch.json`). `--max-batch-usd` caps the observed sum for the command; default `--stop-on-incomplete` skips remaining replicates.
 
-Pipeline improvement: Kestrel grades; the scientist edits one factor on the consuming suite; cheaper variants need a logged `VariantSet` and `kestrel stages decide`. Details: `docs/roadmap.md` (Pipeline improvement loop). EvoSkill (M7) is planned, not wired.
+Pipeline improvement: Kestrel grades; the scientist edits one factor on the consuming suite; cheaper variants need a logged `VariantSet` and `kestrel stages decide`. Details: `docs/roadmap.md` (Pipeline improvement loop). GEPA text search is wired for trusted development-only callbacks; run `pytest tests/test_gepa.py` with `.[gepa]` to exercise actual GEPA using scripted reflection. That test does not sandbox the callbacks or authorize live use.
 
 Optional dependent: Edison platform via `edison-client` and `EDISON_PLATFORM_API_KEY`. Live Kosmos or Edison needs `--allow-paid-api` and an explicit `--max-usd` / `--max-wall-s`. Do not `GET` org-wide task lists. `PYTHONUNBUFFERED=1` on Python commands.
 

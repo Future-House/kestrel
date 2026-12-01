@@ -1,12 +1,15 @@
 # Kestrel
 
-Kestrel is a Python library and CLI for designing, running, and reviewing scientific AI evaluations. It records tasks, sources, and graders in versioned evaluation artifacts and scores agents and scientist-approved variants. [BAESE](docs/research_plan.md#2-baese), the **Benchmark for Agentic Engineering of Scientific Evaluations**, is a planned study of how well AI systems build evaluations for scientific workflows. The `kestrel bench` runner is available today.
+**Engineering better AI scientists.**
+
+Kestrel is a Python library and CLI for evaluating and improving scientific AI agents and research pipelines. Define what a stage must do, grade its outputs on fixed inputs, and inspect the evidence before deciding whether to adopt a change. Run the pipeline in its existing harness and use Kestrel to version the evaluation, results, and review.
 
 **[Usage](docs/usage.md)** · [Pipelines](docs/pipelines.md) · [Architecture](docs/architecture.md)
 
 ## Install
 
-From a checkout with Python 3.11 or later:
+Use Python 3.11 or later. Install a locally built `fhkestrel` wheel in a virtual environment,
+or install from a checkout:
 
 ```bash
 python -m venv .venv
@@ -16,11 +19,12 @@ python -m pip install -e .
 
 ## Quick start
 
-Start with the [offline recipe walkthrough](docs/usage.md#bring-your-own-designer-pi-in-zed) to lock a recipe, replay it, and grade a deterministic agent. No API credentials are needed for the CLI steps.
-
-Use the [usage guide](docs/usage.md) to run your own agent or review results, and the [pipeline guide](docs/pipelines.md) to import, create, or export a pipeline package.
+For an existing pipeline, follow the [assisted stage comparison](docs/usage.md#compare-a-stage-with-an-existing-coding-agent) or run the [offline GEPA example](docs/usage.md#offline-prompt-improvement-with-gepa) from a checkout. For evaluation design, start with the [offline recipe walkthrough](docs/usage.md#bring-your-own-designer-pi-in-zed). The offline examples require no API credentials.
 
 ## Develop
+
+To distribute a wheel from a clean checkout, run `python -m pip wheel --no-deps --wheel-dir dist .`.
+Install the resulting wheel with `python -m pip install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl`.
 
 To check the Bench runner itself, use the synthetic regression suite from the checkout. This smoke run skips variant execution and does not measure evaluation quality.
 

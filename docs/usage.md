@@ -516,6 +516,56 @@ Changing only JSON whitespace and field order leaves the score at `1`. These che
 fixture fault detection and formatting invariance; they do not measure real extraction
 quality, resource use, downstream behavior, or access isolation for an untrusted process.
 
+#### Compare a stage with an existing coding agent
+
+Run the CLI directly from the consuming project or give an existing coding agent access to
+that project's development workspace and the `kestrel` CLI. This workflow does not require
+Kestrel's chat API. Refer the agent to the project's evaluation artifacts, stage instructions,
+and registered comparison rule. Start with saved handoffs to verify what the current grader
+measures. Use a separate package copy for one proposed edit, and ask the scientist to review
+the diff, scope, and budget before executing it in the existing harness.
+
+Grade both arms on the same inputs and keep the metric, usage, and failure records. Use the
+[package workflow](pipelines.md#compare-instruction-variants) to pin the edit and inputs.
+Keep confirmation cases in a separate reviewer-controlled workspace. A scientist reviews the
+paired confirmation and downstream outputs before promotion. For live Kosmos execution,
+install `.[edison]` from the checkout and follow the [usage cap instructions](#aut-cost-cap-for-scientists-built).
+
+#### Offline prompt improvement with GEPA
+
+From a Kestrel checkout, run the synthetic comparison with GEPA 0.1.4 and a scripted
+reflector. It makes no model calls. Choose a new output path:
+
+```bash
+python -m pip install -e '.[gepa]'
+out=$(mktemp -d)/comparison
+python -m examples.dto_offline_pilot.improvement --out-dir "$out"
+```
+
+Open `$out/report.md` for the arm-by-arm checks and `$out/report.json` for source, trait,
+quote, and field checks, usage records, input checksums, and links to frozen handoffs. GEPA's
+candidate history is in `$out/gepa.json`. The fixture records local elapsed time; provider cost
+and tokens are unavailable. The second case runs after selection against the pinned candidate;
+it is public, so it tests the confirmation path rather than blind scientific confirmation.
+
+For a real stage, copy the baseline package and pin the prompt edit in a separate directory.
+Keep the same stage inputs, grader, and resource limits across arms. Register minimums and
+reviewed failure messages before search. In Python, call `kestrel.integrations.gepa.optimize_text`
+with a mapping of **development-only** case IDs to trusted `(candidate_text, case_id) ->
+Iterable[MetricResult]` callbacks. Have each callback invoke the existing harness, persist its
+run and all metrics, and return explicit missing/error statuses when a check cannot be scored.
+The adapter releases only declared metric values and statuses and reviewed correction strings.
+The caller supplies the reflection callable and positive limits on evaluation and reflection
+calls. An evaluator exception stops search; use explicit metric statuses for expected missing
+or failed outcomes. A live callable additionally needs authorization, provider and executor
+budgets, and timeouts.
+
+Use a separate reviewer-controlled workspace for confirmation. Do not mount reserved cases,
+answer keys, or unrestricted credentials in the optimizer or candidate runner. Test both actors'
+access before confirmation, and audit logs and feedback for disclosures. Freeze and compare the
+candidate with the same baseline on reserved cases and check the downstream output. Treat a
+ranking as a proposal for review; approve promotion separately under the registered rule.
+
 ### Child spans [built, offline fakes]
 
 Spans are **AUT telemetry**, emitted at dispatch (`SpanLog.append` / `KosmosAgentUnderTest.emit_span`).
