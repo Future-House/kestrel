@@ -1,0 +1,24 @@
+schema_version: kestrel.recipe/v1
+recipe_id: starter-citation-v1
+case_id: starter-citation
+author: {kind: fixture, name: Kestrel}
+sources:
+  - source_id: synthetic-citations
+    kind: inline
+    provenance: synthetic_fixture
+    license: CC0-1.0
+    original_grading: {kind: exact_match}
+    rows:
+      - id: reflectance
+        claim: The coating increased the panel's reflectance.
+        passage: The coating reduced the panel's reflectance.
+        label: contradicted
+builds:
+  - source: synthetic-citations
+    map:
+      id_field: id
+      family: citation_verification
+      prompt: Decide whether the cited passage supports, contradicts, or does not address the claim.
+      context: {claim: '{claim}', cited_passage: '{passage}'}
+      reference_field: label
+    grader: {kind: exact_match, preserves_source_semantics: true}

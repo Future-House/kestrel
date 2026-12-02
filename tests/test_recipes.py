@@ -78,6 +78,40 @@ def _with_source(r, **src_updates):
 # ---------------------------------------------------------------- replay
 
 
+def test_starter_recipe_quickstart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+
+    def run(*args):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    run("recipe", "starter")
+    starter = Path("starter.yaml")
+    edited = starter.read_bytes() + b"\n# Local edit\n"
+    starter.write_bytes(edited)
+    result = runner.invoke(app, ["recipe", "starter"])
+    assert result.exit_code != 0
+    assert "already exists" in result.output
+    assert starter.read_bytes() == edited
+
+    run("recipe", "lock", "starter.yaml", "--offline", "--out", "locked.yaml")
+    run("recipe", "replay", "locked.yaml", "--offline", "--out", "artifact.json")
+    review = run("review", "show", "artifact.json")
+    assert "status: verified" in review
+    assert "runnable: yes" in review
+
+    run("run-agent", "--artifact", "artifact.json", "--agent", "toy", "--out", "result.json")
+    result_json = json.loads(Path("result.json").read_bytes())
+    assert result_json["status"] == "complete"
+    (grade,) = result_json["results"]
+    assert grade["response"]["answer"] == "contradicted"
+    assert grade["status"] == "graded"
+    assert grade["score"] == 1.0
+    assert grade["passed"] is True
+
+
 def test_replay_twice_is_byte_identical(cache, tmp_path):
     a = replay_recipe(load_recipe(RECIPE), cache_dir=cache, offline=True)
     b = replay_recipe(load_recipe(RECIPE), cache_dir=cache, offline=True)

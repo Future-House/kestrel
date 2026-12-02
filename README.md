@@ -8,23 +8,47 @@ Kestrel is a Python library and CLI for evaluating and improving scientific AI a
 
 ## Install
 
-Use Python 3.11 or later. Install a locally built `fhkestrel` wheel in a virtual environment,
-or install from a checkout:
+With Python 3.11 or later, install a locally built `fhkestrel` wheel in a fresh environment. Replace the wheel path below with the file you received or [built](#build-the-wheel).
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e .
+python -m pip install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl
 ```
 
 ## Quick start
 
-For an existing pipeline, follow the [assisted stage comparison](docs/usage.md#compare-a-stage-with-an-existing-coding-agent) or run the [offline GEPA example](docs/usage.md#offline-prompt-improvement-with-gepa) from a checkout. For evaluation design, start with the [offline recipe walkthrough](docs/usage.md#bring-your-own-designer-pi-in-zed). The offline examples require no API credentials.
+With the environment still active, open an empty project directory. The installed CLI copies a synthetic citation recipe from the wheel into `starter.yaml`. The example runs offline without API credentials.
+
+```bash
+export KESTREL_SKIP_DOTENV=1
+kestrel recipe starter
+kestrel recipe lock starter.yaml --offline --out locked.yaml
+kestrel recipe replay locked.yaml --offline --out artifact.json
+kestrel review show artifact.json
+```
+
+Proceed when the review reports `status: verified` and `runnable: yes`.
+
+```bash
+kestrel run-agent --artifact artifact.json --agent toy --out result.json
+```
+
+The CLI prints one `graded` task with `score=1.0` and `mean_score=1.0`. Open `result.json` in your project directory to see the answer (`contradicted`) and the task grade (`passed: true`).
+
+The [usage guide](docs/usage.md#adapt-the-starter-recipe) explains how to adapt the recipe and review results. For an existing pipeline, start with the [stage improvement example](docs/usage.md#offline-prompt-improvement-with-gepa), which runs GEPA with scripted reflection and produces a review report without model calls.
+
+## Build the wheel
+
+Maintainers can build the installable wheel from a checkout with Python 3.11 or later. The build writes the wheel to `dist/`.
+
+```bash
+python -m pip wheel --no-deps --wheel-dir dist .
+```
 
 ## Develop
 
-To distribute a wheel from a clean checkout, run `python -m pip wheel --no-deps --wheel-dir dist .`.
-Install the resulting wheel with `python -m pip install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl`.
+Install the checkout and its development tools with `python -m pip install -e ".[dev]"`.
 
 To check the Bench runner itself, use the synthetic regression suite from the checkout. This smoke run skips variant execution and does not measure evaluation quality.
 
@@ -38,16 +62,13 @@ kestrel bench report --run dev --runs-dir "$runs_dir" --no-write
 The smoke run writes `run.json` and `report.md` under `$runs_dir/dev/`. To run the local checks:
 
 ```bash
-python -m pip install -e ".[dev]"
 pytest
 ruff check src tests && ruff format --check src tests
 ```
 
 ## Project plans and evidence
 
-- The [Roadmap](docs/roadmap.md) tracks implementation milestones. The [Research plan](docs/research_plan.md) defines hypotheses and proposed comparisons.
-- The [M3 demo results](docs/m3_demo_results.md), [Hugging Face search notes](docs/hf_search_notes.md), and [integration experiments](docs/integration-experiments.md) record earlier tests, including failures and limits.
-- The [Landscape](docs/landscape.md) describes related work.
+The [roadmap](docs/roadmap.md) tracks implementation milestones. The [research plan](docs/research_plan.md) defines proposed comparisons. The [landscape](docs/landscape.md) describes related work, and the [integration experiments](docs/integration-experiments.md) record earlier checks and their limits.
 
 ## License
 

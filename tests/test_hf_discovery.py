@@ -1,34 +1,61 @@
-"""Deterministic Hub discovery, against a recorded snapshot of real Hub *metadata*.
-
-``tests/fixtures/hf_metadata_snapshot`` holds card-level metadata (no data files) fetched on
-2026-11-17 for public datasets: the rows a live ``list_datasets(filter=..., expand=...)`` returned
-for the GEO-metadata demo plan, plus a few cards. It is real Hub metadata, not synthetic.
-"""
+"""Deterministic Hub discovery using synthetic card metadata."""
 
 from __future__ import annotations
 
 import itertools
 import json
 import random
-from pathlib import Path
 
-import pytest
-
-from kestrel.benchmarks import load_suite
 from kestrel.designers.base import DesignContext
+from kestrel.models import DesignRequest
 from kestrel.recipes import hf_discovery as hd
 from kestrel.recipes.hf_client import RecordedHFClient
+from tests.test_builder import request
 
-ROOT = Path(__file__).parents[1]
-SNAP = ROOT / "tests" / "fixtures" / "hf_metadata_snapshot"
-GEO_SUITE = ROOT / "src" / "kestrel" / "examples" / "builder_demo_geo"
-ATLANTIS = "chumphati/Atlantis_Human_SRA_RNA-seq_Metadata_Atlas"
+MATCH = "fixtures/geo-series"
+OVERSIZE = "fixtures/metadata-atlas"
+SCRIPT_ONLY = "fixtures/entity-annotations"
+CARD = "A large language model generated the standardized metadata."
 ALLOW = ["Apache-2.0", "CC-BY-4.0", "CC0-1.0", "MIT"]
 
 
+def metadata_request() -> DesignRequest:
+    return request().model_copy(
+        update={
+            "domain": "genomics",
+            "area": "metadata extraction",
+            "intent": "Extract GEO tissue, organism, and assay metadata from sample descriptions.",
+        }
+    )
+
+
 def cands() -> list[hd.Candidate]:
+    def candidate(repo_id, description, **overrides):
+        return hd.Candidate.model_validate(
+            {
+                "repo_id": repo_id,
+                "description": description,
+                "tags": ["genomics", "task_categories:token-classification", "format:parquet"],
+                "downloads": 10,
+                "license": "mit",
+                **overrides,
+            }
+        )
+
     return [
-        hd.Candidate.model_validate(c) for c in json.loads((SNAP / "candidates.json").read_text())
+        candidate(MATCH, "GEO series tissue and expression metadata"),
+        candidate("fixtures/assay-notes", "Assay metadata"),
+        candidate(
+            OVERSIZE,
+            "Sample metadata",
+            tags=[
+                "genomics",
+                "task_categories:token-classification",
+                "size_categories:1M<n<10M",
+            ],
+        ),
+        candidate("fixtures/restricted", "Tissue annotations", license="restricted"),
+        candidate("fixtures/gated", "Tissue annotations", gated=True),
     ]
 
 
@@ -57,14 +84,11 @@ def test_prefilter_funnel_is_counted_monotone_and_explains_drops():
     assert not any(c.gated or c.disabled for c in kept)
 
 
-def test_atlantis_is_dropped_by_size_not_by_judgment():
-    """1M-row LLM-annotated atlas: a size bound removes it before any model sees it."""
-    ids = {c.repo_id for c in cands()}
-    assert ATLANTIS in ids
+def test_oversize_candidate_is_dropped_by_size():
     kept, stages = hd.prefilter(cands(), policy())
-    assert ATLANTIS not in {c.repo_id for c in kept}
+    assert OVERSIZE not in {c.repo_id for c in kept}
     size_stage = next(s for s in stages if s.name.startswith("size"))
-    assert size_stage.dropped >= 1
+    assert size_stage.examples == [OVERSIZE]
 
 
 def test_prefilter_and_rank_are_deterministic_and_order_independent():
@@ -78,15 +102,10 @@ def test_prefilter_and_rank_are_deterministic_and_order_independent():
 
 
 def test_geo_means_geo_the_omnibus_not_generative_engine_optimization():
-    """Quirk: the Hub tag/word 'geo' mostly means GEO = generative engine optimization (SEO)."""
-    spam = [
-        c
-        for c in cands()
-        if c.repo_id in {"epicchi2103/geo-ptbr", "313Automations/geo-checklist-ai-search"}
-    ]
-    assert spam, "snapshot should contain GEO-as-SEO rows"
-    for c in spam:
-        assert hd.score_candidate(c, ["geo"])[0] <= 0  # 'geo' needs a genomics companion word
+    search = hd.Candidate(
+        repo_id="fixtures/geo-checklist", description="GEO: generative engine optimization"
+    )
+    assert hd.score_candidate(search, ["geo"])[0] <= 0
     omni = hd.Candidate(
         repo_id="x/geo-series-metadata", tags=["biology"], description="GEO series sample metadata"
     )
@@ -105,7 +124,7 @@ def test_rank_uses_whole_words_and_demotes_generic_and_non_text():
 
 
 def test_plan_from_request_is_structured_and_small():
-    req = load_suite(GEO_SUITE).cases[0]
+    req = metadata_request()
     domains, tasks = hd.suggest_plan(req.domain, req.area, req.intent)
     assert domains[0] == "genomics" and "token-classification" in tasks
     plan = hd.plan_filters(domains, tasks)
@@ -117,9 +136,7 @@ def test_plan_from_request_is_structured_and_small():
 
 
 def test_card_flags_find_model_generated_labels_with_evidence():
-    card = SNAP / ATLANTIS.replace("/", "__")
-    text = next(card.glob("*/README.md")).read_text()
-    flags = {f["flag"]: f for f in hd.card_flags(text)}
+    flags = {f["flag"]: f for f in hd.card_flags(CARD)}
     assert (
         "model_generated_labels" in flags
         and "language model" in flags["model_generated_labels"]["evidence"].lower()
@@ -142,15 +159,46 @@ def test_file_flags_script_only_compressed_and_oversize():
 
 
 def _session(tmp_path):
-    pytest.importorskip("pydantic")
     from kestrel.builder.core import BuilderSession
     from kestrel.sandbox import NullSandbox
 
-    req = load_suite(GEO_SUITE).cases[0].designer_view()
+    root = tmp_path / "hf"
+    root.mkdir()
+    (root / "candidates.json").write_text(json.dumps([c.model_dump() for c in cands()]))
+    sha = "a" * 40
+    for repo_id, filename, card in (
+        (OVERSIZE, "archive.csv.gz", CARD),
+        (SCRIPT_ONLY, "loader.py", "Dataset loading script."),
+    ):
+        repo = root / repo_id.replace("/", "__")
+        revision = repo / sha
+        revision.mkdir(parents=True)
+        (repo / "refs.json").write_text(json.dumps({"main": sha}))
+        (revision / "info.json").write_text(
+            json.dumps(
+                {
+                    "repo_id": repo_id,
+                    "sha": sha,
+                    "license": "mit",
+                    "files": [{"path": filename, "size": 100}],
+                }
+            )
+        )
+        (revision / "README.md").write_text(card)
+        if repo_id == SCRIPT_ONLY:
+            (repo / "convert.json").write_text(
+                json.dumps(
+                    {
+                        "ref": "refs/convert/parquet",
+                        "sha": "b" * 40,
+                        "files": [{"path": "train.parquet", "size": 100}],
+                    }
+                )
+            )
     return BuilderSession(
-        req,
+        metadata_request().designer_view(),
         DesignContext(pools={}, work_dir=tmp_path),
-        client=RecordedHFClient(SNAP),
+        client=RecordedHFClient(root),
         sandbox=NullSandbox(),
         work_dir=tmp_path / "s",
     )
@@ -165,8 +213,7 @@ def test_hf_discover_returns_funnel_and_a_ranked_shortlist(tmp_path):
     assert len(raw) <= MAX_RESULT_CHARS
     assert out["plan"]["filters"] and out["funnel"][0]["name"] == "candidates"
     ids = [c["repo_id"] for c in out["shortlist"]]
-    assert ids and ATLANTIS not in ids
-    assert any(i.startswith("OTAR3088/") for i in ids)
+    assert ids[0] == MATCH and OVERSIZE not in ids
     assert all(c["license"] in {a.lower() for a in ALLOW} for c in out["shortlist"])
     assert s.call("hf_discover", {}) == s.call("hf_discover", {})  # deterministic
 
@@ -206,7 +253,7 @@ def test_tool_json_stays_valid_under_the_size_cap():
 
 def test_hf_read_card_flags_llm_labels_and_unreadable_layout(tmp_path):
     s = _session(tmp_path)
-    out = s.call("hf_read_card", {"repo_id": ATLANTIS})
+    out = s.call("hf_read_card", {"repo_id": OVERSIZE})
     head = json.loads(out.split("\n\n--- card ---")[0])
     assert any(f["flag"] == "model_generated_labels" for f in head["card_flags"])
     assert any(n.startswith("main_data_compressed") for n in head["file_notes"])
@@ -214,7 +261,7 @@ def test_hf_read_card_flags_llm_labels_and_unreadable_layout(tmp_path):
 
 def test_hf_read_card_script_only_repo_offers_pinned_parquet_conversion(tmp_path):
     s = _session(tmp_path)
-    head = json.loads(s.call("hf_read_card", {"repo_id": "bigbio/linnaeus"}).split("\n\n---")[0])
+    head = json.loads(s.call("hf_read_card", {"repo_id": SCRIPT_ONLY}).split("\n\n---")[0])
     assert any(n.startswith("script_only") for n in head["file_notes"])
     conv = head["parquet_conversion"]
     assert len(conv["resolved_sha"]) == 40 and conv["ref"] == "refs/convert/parquet"

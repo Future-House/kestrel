@@ -47,7 +47,7 @@ chat = []
 # Edison job as agent under test. Live calls still need --allow-paid-api and an approved budget.
 edison = ["edison-client>=0.18"]
 sql = ["psycopg[binary]>=3.2,<4"]
-# Offline prompt search through scripted reflection requires no provider SDK.
+# Optional development-only prompt search; offline reflection needs no provider SDK.
 gepa = ["gepa==0.1.4"]
 # Offline publication figures for saved-batch reports.
 reports = ["matplotlib>=3.8,<4"]
@@ -64,7 +64,7 @@ kestrel = "kestrel.cli:app"
 packages = ["src/kestrel"]
 
 [tool.hatch.build.targets.sdist]
-# Ship package code and public docs only.
+# Ship package code, public docs, and examples.
 only-include = ["src/kestrel", "README.md", "LICENSE", "pyproject.toml", "docs", "examples"]
 exclude = ["/docs/kestrel-validation-study.md"]
 

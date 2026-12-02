@@ -12,7 +12,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 from typer.testing import CliRunner
 
 from kestrel.cli import app
@@ -36,8 +35,6 @@ from kestrel.stages.promote import sha256_file
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "examples" / "pipelines" / "table-profile"
-DTO_MAPPING = ROOT / "examples" / "pipelines" / "dto-v21-discovery.mapping.yaml"
-DTO_SOURCE = ROOT.parent / "directed-trait-ontology" / "kosmos_v21_harmonized_core_bundle"
 
 SCRIPT = """import os
 import re
@@ -445,29 +442,3 @@ def test_stage_task_parameters(source: Path, tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["task"]["prompt"].startswith("Study x.")
-
-
-# ---------------------------------------------------------------- DTO (read-only, optional)
-
-
-@pytest.mark.skipif(not DTO_SOURCE.is_dir(), reason="neighboring DTO checkout not present")
-def test_dto_example_mapping_imports_without_touching_source(tmp_path: Path) -> None:
-    def stat_snapshot() -> list[tuple[str, int, int]]:
-        return sorted(
-            (p.relative_to(DTO_SOURCE).as_posix(), p.lstat().st_size, p.lstat().st_mtime_ns)
-            for p in DTO_SOURCE.rglob("*")
-        )
-
-    before = stat_snapshot()
-    mapping = PipelineManifest.model_validate(yaml.safe_load(DTO_MAPPING.read_text()))
-    proposal = inspect_source(DTO_SOURCE)
-    assert any("same name, different contents" in f for f in proposal.findings)
-    pkg = Path(import_pipeline(DTO_SOURCE, mapping, tmp_path / "o").pipeline_dir)
-    assert stat_snapshot() == before
-    assert validate_package(pkg).ok
-    prov = load_provenance(pkg)
-    for rel, digest in prov.source_files.items():
-        assert sha256_file(DTO_SOURCE / rel) == digest
-    st = build_stage_task(pkg, "discovery", params={"TRAIT_NAME": "LDL levels"})
-    assert "[TRAIT_NAME]" not in st.task.prompt
-    assert len(st.task.context["attachments"]) == 11

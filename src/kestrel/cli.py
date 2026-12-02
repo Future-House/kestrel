@@ -1645,6 +1645,22 @@ def _hf_client(hf_fixture: Path | None, offline: bool):
 _ALLOWLIST_HELP = "Licenses that need no review (repeatable; default: DesignContext allowlist)."
 
 
+@recipe_app.command("starter")
+def recipe_starter(
+    out: Annotated[Path, typer.Option(help="New recipe file to write.")] = Path("starter.yaml"),
+) -> None:
+    """Copy the bundled offline recipe for the toy agent."""
+    from importlib.resources import files
+
+    data = files("kestrel.examples").joinpath("starter.recipe.yaml").read_bytes()
+    try:
+        with out.open("xb") as target:
+            target.write(data)
+    except FileExistsError:
+        raise typer.BadParameter(f"{out} already exists", param_hint="--out") from None
+    typer.echo(f"starter recipe -> {out}")
+
+
 @recipe_app.command("lock")
 def recipe_lock(
     recipe: Annotated[Path, typer.Argument(help="Recipe YAML (kestrel.recipe/v1).")],
@@ -2222,9 +2238,7 @@ def pipeline_new(
     harness: Annotated[
         str | None, typer.Option(help="Harness the instructions are written for.")
     ] = None,
-    root: Annotated[Path, typer.Option(help="Pipeline output root.")] = Path(
-        ".kestrel/pipelines"
-    ),
+    root: Annotated[Path, typer.Option(help="Pipeline output root.")] = Path(".kestrel/pipelines"),
 ) -> None:
     """Create a new package with one placeholder instruction file per stage."""
     from kestrel.pipelines import PipelineError, new_pipeline

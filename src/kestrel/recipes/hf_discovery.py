@@ -1,10 +1,7 @@
 """Deterministic Hub discovery: structured queries, local prefilter, ranking, card risk flags.
 
-Why (see ``docs/hf_search_notes.md``): the Hub's free-text ``search`` matches substrings of
-repository names only (phrases return nothing, ``geo`` matches ``geospatial``), results mix in
-test fixtures and spam, and licenses are only visible with extra expansion. The Hub's *tag
-filters*, by contrast, are structured and AND-combinable, and ``expand=`` returns the card
-metadata for every hit in one call. So discovery is:
+The Hub's structured tag filters combine domain and task tags, and ``expand=`` supplies
+metadata such as license and file format for local filtering. Discovery has four steps:
 
 1. ``plan_filters``: a small set of (domain tag x task category) filter lists (a few Hub calls);
 2. ``prefilter``: pure, ordered, counted stages that drop what Kestrel cannot use (gated,

@@ -1,6 +1,6 @@
 # Kestrel usage
 
-Install Kestrel from the [README](../README.md#install), then choose a workflow:
+Install Kestrel from a [local wheel](../README.md#install) and try the [CLI quick start](../README.md#quick-start), then choose a workflow:
 
 - [Design an evaluation](#design-an-evaluation): Start from a measurement question or replay a recipe.
 - [Run an agent](#run-an-agent): Score an agent against an artifact and record resource use.
@@ -314,16 +314,30 @@ kestrel design repropose design-record/discovery.json --out second-proposal \
   --max-usd "$MAX_USD" --max-wall-s "$MAX_WALL_S"
 ```
 
+### Adapt the starter recipe
+
+`kestrel recipe starter` copies the bundled recipe to `starter.yaml` in the current directory.
+Use `--out` for a different filename; the command refuses to replace an existing file.
+Edit `sources[0].rows` in the draft to change the synthetic claim, cited passage, or expected
+label. `builds[0].map` controls what the agent sees: it maps the claim and passage into task
+context and keeps the expected label as the grader's reference. Keep `family: citation_verification`
+when using the toy agent's citation skill. The built-in `exact_match` grader checks the agent's
+answer against the label.
+
+After editing `starter.yaml`, lock it and replay the new `locked.yaml` to rebuild `artifact.json`.
+Check the review record before scoring again: replay can write an artifact that the review gate
+refuses to run. `verified` means the recipe passed the verifier's checks; it does not establish
+that the reference label is scientifically correct.
 
 ### Bring your own designer: Pi in Zed
 
-Use the supplied draft to run this synthetic table example offline, or have Pi draft the
+This integration example uses a trusted Python agent adapter. Use the supplied draft to run this synthetic table example offline, or have Pi draft the
 recipe in Zed if you have an authorized model. Kestrel locks and replays the recipe, verifies
-it, and scores a separate deterministic agent under test (AUT). The [CLI reproduction](integration-experiments.md#byoh-cli-reproduction)
-tested recipe replay and grading, not Pi in Zed or scientific validity.
+it, and scores a separate deterministic agent under test (AUT). The offline steps exercise
+recipe replay and grading without a model client.
 
-1. Install `fhkestrel` from the checkout in a fresh environment (`python -m pip install .`,
-   no extras). If you want Pi to draft the recipe, open a scratch project in Zed and select
+1. Use the [base wheel installation](../README.md#install). If you want Pi to draft the
+   recipe, open a scratch project in Zed and select
    your existing Pi agent in the Agent Panel, or run `pi` from Zed's integrated terminal.
    Give Pi the brief below and point it to `kestrel schema recipe`. Use an authorized model;
    the offline Kestrel commands require no credentials.
@@ -954,18 +968,17 @@ quality, resource use, downstream behavior, or access isolation for an untrusted
 
 #### Compare a stage with an existing coding agent
 
-Run the CLI directly from the consuming project or give an existing coding agent access to
-that project's development workspace and the `kestrel` CLI. This workflow does not require
-Kestrel's chat API. Refer the agent to the project's evaluation artifacts, stage instructions,
-and registered comparison rule. Start with saved handoffs to verify what the current grader
-measures. Use a separate package copy for one proposed edit, and ask the scientist to review
-the diff, scope, and budget before executing it in the existing harness.
+Run the CLI from the consuming project's development workspace or give an existing coding agent
+access to that workspace and the `kestrel` CLI. Point the agent to the evaluation artifacts,
+stage instructions, and registered comparison rule. Start with saved handoffs to verify what the
+grader measures. Pin one proposed edit in a separate package copy and have the scientist review
+the diff, scope, and budget before execution.
 
-Grade both arms on the same inputs and keep the metric, usage, and failure records. Use the
-[package workflow](pipelines.md#compare-instruction-variants) to pin the edit and inputs.
-Keep confirmation cases in a separate reviewer-controlled workspace. A scientist reviews the
-paired confirmation and downstream outputs before promotion. For live Kosmos execution,
-install `.[edison]` from the checkout and follow the [usage cap instructions](#aut-cost-cap-for-scientists-built).
+Use the [package workflow](pipelines.md#compare-instruction-variants) to pin the edit and inputs.
+Grade both arms on the same inputs and retain metrics, usage, and failures. Keep confirmation
+cases in a separate reviewer-controlled workspace. The scientist reviews the paired results and
+checks downstream outputs before promotion. For live Kosmos runs, install `.[edison]` and follow
+the [usage cap instructions](#aut-cost-cap-for-scientists-built).
 
 #### Offline prompt improvement with GEPA
 

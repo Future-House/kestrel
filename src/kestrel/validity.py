@@ -3,8 +3,7 @@
 CAUTION (research design): the Kestrel composer filters candidates with these same
 checks, so it passes the corresponding integrity metrics *by construction*. Those
 metrics are useful as regression checks and for scoring other designers, but they are
-not independent evidence for the Kestrel method. Independent evidence must come from
-held-out mutation detection and expert judgments (see docs/research_plan.md).
+not independent evidence of evaluation quality.
 """
 
 from __future__ import annotations
