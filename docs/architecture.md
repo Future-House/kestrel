@@ -991,6 +991,19 @@ The catalog reads that hierarchy alongside legacy batches. A one-task stage can 
 validated handoff before it counts toward an acquisition target. Opt-in replacements
 preserve attempt order and stop on uncertain dispatch or budget outcomes.
 
+The optional [offline repeatability report](usage.md#offline-handoff-repeatability-built)
+reads a `BatchRun` and validates named handoffs through the read-only freeze selector.
+The consuming project supplies the structured comparison. One set of derived tables feeds
+summary counts, Markdown, and SVG and PNG figures rendered with the shared Fignimble-compatible
+Matplotlib style. The analysis manifest pins the inputs and verifies data and figure hashes
+on replay.
+
+The Python [multi-view study writer](usage.md#write-a-multi-view-study-report) indexes named
+presentations in one `report.md`. Analytical revisions record sources, settings, view selection
+rules, and derived table hashes. Presentation revisions reference verified analytical files and
+pin the renderer, captions, and paired SVG and PNG outputs. Shared tables stay in their original
+revision so a new renderer or metric can publish independently. The writer does not define
+scientific eligibility or weighting, and the standalone report commands retain their file formats.
 
 **Planned, optional adapters.** Build analysis on the existing Python models and functions so
 CLI exports, figures, and reports share the same scientific definitions:

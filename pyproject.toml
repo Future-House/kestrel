@@ -49,6 +49,8 @@ edison = ["edison-client>=0.18"]
 sql = ["psycopg[binary]>=3.2,<4"]
 # Offline prompt search through scripted reflection requires no provider SDK.
 gepa = ["gepa==0.1.4"]
+# Offline publication figures for saved-batch reports.
+reports = ["matplotlib>=3.8,<4"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",

@@ -1,0 +1,19 @@
+# Shared Matplotlib publication defaults; can also be loaded with plt.style.use.
+font.family: sans-serif
+font.sans-serif: DejaVu Sans
+font.size: 10
+axes.titlesize: 11
+axes.titleweight: bold
+axes.labelsize: 9
+axes.spines.top: False
+axes.spines.right: False
+axes.linewidth: 0.7
+xtick.labelsize: 9
+ytick.labelsize: 9
+figure.titlesize: 14
+figure.titleweight: bold
+figure.facecolor: white
+savefig.facecolor: white
+svg.fonttype: none
+svg.hashsalt: kestrel-publication-v1
+pdf.fonttype: 42

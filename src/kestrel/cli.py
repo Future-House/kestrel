@@ -622,6 +622,45 @@ def bench_run(
     typer.echo(f"report:  {run_dir / 'report.md'}")
 
 
+@app.command("cost-report")
+def cost_report(assignments: Path, usage_dir: Path, out: Path) -> None:
+    """Plot observed USD by case and step from saved execution usage."""
+    from kestrel.reports.cost import report
+
+    try:
+        output = report(assignments, usage_dir, out)
+    except ImportError as exc:
+        typer.echo(f"Error: Install fhkestrel[reports] to render report figures ({exc}).", err=True)
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(output)
+
+
+@app.command("repeatability-report")
+def repeatability_report(
+    batch: Path,
+    registration: Path,
+    analysis_id: str,
+    records_root: Annotated[
+        Path | None, typer.Option(help="Base for relative batch paths.")
+    ] = None,
+    replay: Annotated[
+        Path | None, typer.Option(help="Verify against this analysis manifest.")
+    ] = None,
+) -> None:
+    """Report within-case handoff agreement from a saved batch, without running agents."""
+    from kestrel.reports.repeatability import report
+
+    try:
+        output = report(batch, registration, analysis_id, records_root=records_root, replay=replay)
+    except (ValueError, OSError, ImportError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(output)
+
+
 @bench_app.command("report")
 def bench_report(
     run: Annotated[str, typer.Option(help="Run id or run directory.")],

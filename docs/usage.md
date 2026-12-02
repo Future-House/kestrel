@@ -893,6 +893,51 @@ separately. The `--approve` command recomputes the plan and removes only the nam
 acquisition when the digest matches and no dependent or unreadable records block cleanup.
 Kestrel never prunes a published acquisition or one without a finalized diagnostic state.
 
+#### Offline handoff repeatability [built]
+
+Repeatability compares fresh sessions under the same registered configuration. Reproducibility
+checks that replaying the analysis from pinned inputs regenerates the same data and figures.
+Install `.[reports]` to render the figures. From the batch's original working directory, run:
+
+```bash
+RUN=results/projects/PROJECT/experiments/EXPERIMENT/runs/RUN_ID
+kestrel repeatability-report "$RUN/batch.json" analysis.json first
+kestrel repeatability-report "$RUN/batch.json" analysis.json replay \
+  --replay "$RUN/analysis/repeatability/first/manifest.json"
+```
+
+`analysis.json` registers `title`, `method`, `limits`, `source_name`, `names` (the source
+plus required companion filenames), and `cases` keyed by `case_id` (or `artifact_id` if
+`case_id` is unset). Each case has `label`, `stage_id`, and optionally `attachments`, a list
+of named attachment bodies whose hashes are compared separately. Register the `metrics`
+map from stable metric keys to display labels and a trusted `comparator` in the form
+`python:<module>:<factory>`. The factory accepts `settings` and returns a comparator with
+`observe(source, case) -> Observation | None` and `compare(left, right) -> dict`.
+`Observation` contains named string sets and optional JSON-ready `details`. `None` from
+`observe` means the handoff was not usable by the comparator. Each registered metric returns
+`true` for agreement, `false` for difference, or `null` for an unscored pair. Record
+`comparator_version`, `alias_map_version` when applicable, and `pins` for any additional
+comparator code or data dependencies, relative to the registration file.
+
+Each analysis reserves a new `analysis/repeatability/<analysis-id>/` under the batch directory.
+It reads handoff candidates through the freeze validator without modifying logs or promoting
+files. `runs.json` retains execution and handoff status separately. `pairs.json` lists all
+within-case pairs; `summary.json` gives scoring denominators and `frequencies.json` gives the
+bar data. `report.md` links to the same tables and SVG figures. Each SVG has a same-named
+150 DPI PNG for sharing. All-pairs counts are descriptive because pairs share attempts. For
+metrics backed by identically named observation sets, set `overlap_figures` to `true` to show
+distinct set sizes, shared and run-only counts,
+Jaccard (shared divided by union), and recurrence. The report links a complete term-by-attempt
+HTML table. A case can register `display_pairs` as attempt-number pairs to select the main
+comparisons, while `set-overlap.json` keeps all pairs. Set `expected_upload_sha256` on a case to
+flag observed input hashes that differ from registered hashes. Unavailable sets are unscored.
+Review term and detail exports for disclosure before sharing. The manifest pins source paths and
+hashes, settings, and rendering versions. Use
+`--records-root` to resolve relative paths in `batch.json` if invoking from a different
+directory. Replay requires the pinned paths and rendering environment and verifies artifact
+hashes in a new directory. The study owner registers materiality rules and any inferential
+design separately; the report does not infer downstream equivalence.
+
 #### Synthetic evidence-extraction check
 
 A synthetic test freezes `evidence.json` as a stage handoff, verifies its SHA-256 digest,
@@ -956,6 +1001,95 @@ answer keys, or unrestricted credentials in the optimizer or candidate runner. T
 access before confirmation, and audit logs and feedback for disclosures. Freeze and compare the
 candidate with the same baseline on reserved cases and check the downstream output. Treat a
 ranking as a proposal for review; approve promotion separately under the registered rule.
+
+### Plot historical execution costs
+
+Install the `reports` extra and prepare a UTF-8 `assignments.csv` with the columns
+`case,step,execution_id`. List one execution ID per row when the study records link it to
+that step. Include a row with a blank ID for any step with no links. Rows establish the
+figure order. Pass a directory of saved usage JSON responses, each with an `executions`
+array containing `execution_id` and `cost_usd` fields.
+
+```bash
+kestrel cost-report assignments.csv saved-usage/ cost-report/
+```
+
+The command runs offline and writes `costs.csv`, `costs.svg`, `costs.png` (150 DPI),
+`report.md` with the figure caption, and `manifest.json` to a new directory. The manifest
+records input and output checksums. The figure
+shows the sum of provider-observed USD for priced IDs and the priced-to-linked count. That count describes
+coverage of the supplied IDs, not coverage of the entire run. A step with no priced IDs has
+no cost value. A recorded zero is shown separately. Repeated IDs in one step count once;
+IDs linked to multiple case–step pairs are excluded from every subtotal and counted as
+shared. Missing and conflicting amounts are also excluded and counted separately.
+The report does not infer step attribution, sum parent rollups, or measure billed spend.
+
+### Write a multi-view study report
+
+Use `kestrel.reports.study.Study` when related views share analytical tables. Choose an empty
+study directory and a fixed title. Give each analytical revision a new ID and declare stable
+view names, observation units, and eligibility or selection rules. Supply the hashes of the
+sources the analysis actually reads, including relevant code and registration files. The
+builder writes only analysis outputs; `analysis.json` records settings, rules, and the SHA-256
+of every source and derived file.
+
+```python
+from collections import Counter
+from csv import writer
+from pathlib import Path
+
+from kestrel.reports.study import Study, digest
+
+study = Study(Path("results/synthetic-study"), "Synthetic measurements")
+source = Path("observed-item-ids.txt")  # One item ID per observation.
+
+
+def derive(out):
+    ids = source.read_text(encoding="utf-8").splitlines()
+    counts = Counter(item for item in ids if item)
+    with (out / "items.csv").open("w", encoding="utf-8", newline="") as stream:
+        table = writer(stream)
+        table.writerow(["item", "count"])
+        table.writerows(sorted(counts.items()))
+
+
+study.write_analysis(
+    "counts-v1",
+    sources={source: digest(source)},
+    settings={"weighting": "count each recorded observation once"},
+    views={"counts": ("Item.", "Include items with at least one recorded observation.")},
+    build=derive,
+)
+```
+
+In a separate presentation step, pass `(analysis_revision, relative_filename)` references to
+`write_view`. The renderer receives those verified paths and an output directory. For example,
+if `draw_counts(table_path, output_directory)` writes `counts.svg` and `counts.png`:
+
+```python
+ref = ("counts-v1", "items.csv")
+study.write_view(
+    "counts", "v1", analysis="counts-v1", tables=[ref],
+    renderer={"id": "count-bars/v1"},
+    figures={"counts": "Each bar shows a recorded item count."},
+    render=lambda tables, out: draw_counts(tables[ref], out),
+)
+```
+
+The root `report.md` indexes all published views and revisions. Each revision links its analysis,
+source tables, captions, and both formats of each figure. `presentation.json` records the renderer
+identity, hashes of the tables and analytical manifests it references, and hashes of its captions
+and figures. Use renderer versions or code and style hashes to identify your rendering environment.
+Keep explanations in captions, with axis labels, legends, and necessary panel identifiers in figures.
+A measurement-only view can use an empty `figures` mapping and explain the coverage in `notes`.
+
+For a presentation-only change, use a new view revision with the same analytical references. The
+source records do not need to be available. For a new metric, write a new analytical revision that
+can reuse an existing verified table via `study.table(analysis_revision, relative_filename)`. A
+change to input bytes, eligibility, or weighting requires a new analytical revision. Existing
+revisions are never replaced, and multiple views can link the same table without making copies.
+Use one writer at a time and trusted builder and renderer callbacks. This API does not require
+Matplotlib, execute a replay, or change the `cost-report` and `repeatability-report` CLI formats.
 
 ### Child spans [built, offline fakes]
 
