@@ -89,9 +89,9 @@ export function readDecision(policy, rel, what) {
     return deny(`${what}: Kestrel internals (.kestrel/) are not readable by the assistant`);
   }
   if (policy.mode === "design") {
-    if (rel === "runs" || rel.startsWith("runs/")) {
+    if (["results", "runs"].includes(rel.split("/")[0])) {
       return deny(
-        `${what}: runs/ is not readable while designing an evaluation ` +
+        `${what}: ${rel.split("/")[0]}/ is not readable while designing an evaluation ` +
           "(the assistant must not see results). Analysis mode is a separate session.",
       );
     }
@@ -104,7 +104,7 @@ export function readDecision(policy, rel, what) {
   }
   if (policy.mode === "workspace") {
     const parts = rel.split("/");
-    if (!["suites", "profiles", "preregistrations", "runs", "proposals", "uploads"].includes(parts[0]) || parts.some(part => part.startsWith("."))) {
+    if (!["suites", "profiles", "preregistrations", "results", "runs", "proposals", "uploads"].includes(parts[0]) || parts.some(part => part.startsWith("."))) {
       return deny(`${what}: path is outside the workspace chat read scope`);
     }
   }
@@ -246,7 +246,7 @@ export function decide(policy, tool, input) {
   return deny(`tool ${JSON.stringify(tool)} is not available to the assistant`);
 }
 
-const REDACT_DESIGN = /(^|[\s'"(:/])(\.kestrel\/(?!design_view)|runs\/|variants\/)/;
+const REDACT_DESIGN = /(^|[\s'"(:/])(\.kestrel\/(?!design_view)|(?:results|runs)\/|variants\/)/;
 
 export function redact(policy, tool, text) {
   if (policy.mode !== "design" || !["grep", "find", "ls"].includes(tool)) return text;

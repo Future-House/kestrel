@@ -9,8 +9,10 @@ fields into ``handoff.json``. It does not parse Heron queries.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,29 @@ _SKIP_EXTRA = frozenset(
         "output_contract",
     }
 )
+
+
+@dataclass(frozen=True)
+class HandoffSpec:
+    """Required output files for an unattended stage run."""
+
+    source_name: str
+    names: tuple[str, ...]
+    stage_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_name not in self.names or len(set(self.names)) != len(self.names):
+            raise ValueError("Require unique freeze_files including handoff_file")
+        if any(not name or name in {".", ".."} or Path(name).name != name for name in self.names):
+            raise ValueError("Handoff names must be plain filenames")
+
+    def kwargs(self, session_id: str | None) -> dict[str, Any]:
+        return dict(
+            names=self.names,
+            source_name=self.source_name,
+            expected_stage_id=self.stage_id,
+            expected_session_id=session_id,
+        )
 
 
 def _entry_name(payload: Any) -> str:
@@ -55,28 +80,32 @@ def _entry_text(payload: Any) -> str:
     return ""
 
 
+def named_record_paths(log_dir: Path, names: Sequence[str]) -> list[Path]:
+    """Direct paths (including absent ones) and the project entry index candidates."""
+    direct = [p for name in names for p in (log_dir / name, log_dir / "files" / name)]
+    return direct + sorted((log_dir / "files" / "project_entries").glob("*.json"))
+
+
+def named_bytes(log_dir: Path, name: str) -> Iterator[bytes]:
+    direct, mirror, *entries = named_record_paths(log_dir, [name])
+    for path in (direct, mirror):
+        if path.is_file():
+            yield path.read_bytes()
+    for path in entries:
+        try:
+            payload = json.loads(path.read_bytes())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if _entry_name(payload) == name and (text := _entry_text(payload)):
+            yield text.encode("utf-8")
+
+
 def _write_named(log_dir: Path, name: str) -> Path | None:
     direct = log_dir / name
     if direct.is_file():
         return direct
-    nested = log_dir / "files" / name
-    if nested.is_file():
-        direct.write_bytes(nested.read_bytes())
-        return direct
-    entries = log_dir / "files" / "project_entries"
-    if not entries.is_dir():
-        return None
-    for path in sorted(entries.glob("*.json")):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if _entry_name(payload) != name:
-            continue
-        text = _entry_text(payload)
-        if not text:
-            continue
-        direct.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    for body in named_bytes(log_dir, name):
+        direct.write_bytes(body)
         return direct
     return None
 
@@ -107,6 +136,8 @@ def kestrel_handoff_from_manifest(
     names: Sequence[str],
     *,
     source_name: str,
+    source_bytes: bytes | None = None,
+    companion_bytes: Mapping[str, bytes] | None = None,
 ) -> HandoffManifest | None:
     """Build ``kestrel.handoff/v1`` from a JSON object and on-disk bytes.
 
@@ -121,12 +152,19 @@ def kestrel_handoff_from_manifest(
     outputs: list[HandoffOutput] = []
     for name in names:
         path = log_dir / name
-        if not path.is_file():
+        if name == source_name and source_bytes is not None:
+            digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
+        elif companion_bytes is not None:
+            if name not in companion_bytes:
+                return None
+            digest = "sha256:" + hashlib.sha256(companion_bytes[name]).hexdigest()
+        elif path.is_file():
+            digest = sha256_file(path)
+        else:
             return None
-        digest = sha256_file(path)
         outputs.append(HandoffOutput(name=name, sha256=digest, path=name))
     declared = {}
-    for item in source.get("outputs") or []:
+    for item in _refs(source.get("outputs")):
         if (
             isinstance(item, dict)
             and isinstance(item.get("name"), str)
@@ -140,7 +178,7 @@ def kestrel_handoff_from_manifest(
         if item.name not in declared or declared[item.name] != bare:
             return None
     inputs = {}
-    for item in source.get("inputs") or []:
+    for item in _refs(source.get("inputs")):
         if (
             isinstance(item, dict)
             and isinstance(item.get("name"), str)
@@ -169,36 +207,85 @@ def kestrel_handoff_from_manifest(
     )
 
 
+def _refs(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def select_splice_handoff(
+    log_dir: Path,
+    *,
+    names: Sequence[str],
+    source_name: str,
+    expected_stage_id: str | None = None,
+    expected_session_id: str | None = None,
+) -> tuple[str, list[str], tuple[bytes, HandoffManifest] | None]:
+    """Select a unique complete source without materializing or changing any files."""
+    companions = {
+        name: next(named_bytes(log_dir, name), None) for name in names if name != source_name
+    }
+    missing = [name for name, body in companions.items() if body is None]
+    companion_bytes = {name: body for name, body in companions.items() if body is not None}
+    selected: tuple[bytes, HandoffManifest] | None = None
+    seen = set()
+    for body in named_bytes(log_dir, source_name):
+        if body in seen:
+            continue
+        seen.add(body)
+        if missing:
+            break
+        try:
+            source = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(source, dict) or source.get("pending") != []:
+            continue
+        stage_id = source.get("stage_id") or source.get("splice_id")
+        if expected_stage_id is not None and stage_id != expected_stage_id:
+            continue
+        session_id = source.get("session_id")
+        if expected_session_id is not None and session_id not in (None, expected_session_id):
+            continue
+        manifest = kestrel_handoff_from_manifest(
+            log_dir,
+            source,
+            names,
+            source_name=source_name,
+            source_bytes=body,
+            companion_bytes=companion_bytes,
+        )
+        if manifest is not None:
+            if selected is not None:
+                return "ambiguous", [], None
+            selected = body, manifest
+    if not seen:
+        missing.append(source_name)
+    status = "available" if selected else "missing" if not seen else "incomplete"
+    return status, missing, selected
+
+
 def prepare_log_for_promote(
     log_dir: Path,
     *,
     names: Sequence[str],
     source_name: str,
+    expected_stage_id: str | None = None,
+    expected_session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Materialize ``names`` and write ``handoff.json`` when the source JSON is complete.
-
-    ``complete`` is false when any file is missing, ``pending`` is non-empty, or a
-    declared sha256 does not match the bytes. In that case ``handoff.json`` is not
-    written, so ``freeze_stage`` cannot start the next stage from this log.
-    """
+    """Write ``handoff.json`` only for a unique, complete source with matching output hashes."""
     log_dir = Path(log_dir)
-    materialized = materialize_named_files(log_dir, names)
-    source_path = log_dir / source_name
-    if not source_path.is_file():
-        return {"complete": False, "missing": materialized["missing"], "handoff": None}
-    try:
-        source = json.loads(source_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {"complete": False, "missing": materialized["missing"], "handoff": None}
-    if not isinstance(source, dict):
-        return {"complete": False, "missing": materialized["missing"], "handoff": None}
-    manifest = kestrel_handoff_from_manifest(log_dir, source, names, source_name=source_name)
-    if manifest is None:
-        return {"complete": False, "missing": materialized["missing"], "handoff": None}
+    materialize_named_files(log_dir, [name for name in names if name != source_name])
     dest = log_dir / HANDOFF_FILENAME
+    dest.unlink(missing_ok=True)
+    status, missing, selected = select_splice_handoff(
+        log_dir,
+        names=names,
+        source_name=source_name,
+        expected_stage_id=expected_stage_id,
+        expected_session_id=expected_session_id,
+    )
+    if selected is None:
+        return {"complete": False, "missing": missing, "handoff": None, "status": status}
+    body, manifest = selected
+    (log_dir / source_name).write_bytes(body)
     dest.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    return {
-        "complete": not materialized["missing"],
-        "missing": materialized["missing"],
-        "handoff": str(dest),
-    }
+    return {"complete": True, "missing": [], "handoff": str(dest), "status": status}

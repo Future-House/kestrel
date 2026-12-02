@@ -1,0 +1,123 @@
+{
+  "agent_name": "synthetic-fixture",
+  "agent_version": "0",
+  "artifact_id": "a-demo-synthetic",
+  "results": [
+    {
+      "task_id": "t-demo-scope",
+      "status": "graded",
+      "score": 1.0,
+      "passed": true,
+      "detail": "Synthetic grade for the offline demo.",
+      "response": {
+        "answer": "demo-session",
+        "tool_calls": [
+          {
+            "name": "data_storage.upload",
+            "arguments": {
+              "name": "coverage_initialized.json"
+            }
+          }
+        ],
+        "code": null,
+        "citations": [],
+        "metadata": {},
+        "trace": {
+          "kind": "kosmos_complete_log_index",
+          "kosmos_log_dir": "batches/demo-synthetic/log",
+          "session_id": "demo-session",
+          "project_id": "demo-project"
+        }
+      },
+      "usage": {
+        "schema_version": "kestrel.usage_snapshot/v1",
+        "snapshot_id": null,
+        "scope": "task",
+        "query": {
+          "run_id": null,
+          "task_id": null,
+          "stage_id": null,
+          "execution_id": null,
+          "execution_type": null,
+          "provider": null,
+          "model": null
+        },
+        "provider": null,
+        "model": null,
+        "source": "synthetic_fixture",
+        "completeness": "partial",
+        "includes_children": false,
+        "child_overlap": "disjoint",
+        "collected_at": null,
+        "started_at": null,
+        "ended_at": null,
+        "elapsed_seconds": 12.0,
+        "tokens": {
+          "input": 300,
+          "output": 80,
+          "total": 380,
+          "cached": null,
+          "reasoning": null
+        },
+        "child_tokens": null,
+        "cost": {
+          "amount": 0.4,
+          "currency": "USD",
+          "kind": "estimate",
+          "attribution_scope": "synthetic_fixture_task"
+        },
+        "child_cost": null,
+        "by_model": [],
+        "missing_fields": [],
+        "notes": "Synthetic fixture counts for the offline demo. Not a provider report.",
+        "extra": {}
+      }
+    }
+  ],
+  "status": "complete",
+  "incomplete_reason": null,
+  "usage": {
+    "schema_version": "kestrel.usage_snapshot/v1",
+    "snapshot_id": null,
+    "scope": "run",
+    "query": {
+      "run_id": null,
+      "task_id": null,
+      "stage_id": null,
+      "execution_id": null,
+      "execution_type": null,
+      "provider": null,
+      "model": null
+    },
+    "provider": null,
+    "model": null,
+    "source": "synthetic_fixture",
+    "completeness": "partial",
+    "includes_children": false,
+    "child_overlap": "disjoint",
+    "collected_at": null,
+    "started_at": null,
+    "ended_at": null,
+    "elapsed_seconds": 60.0,
+    "tokens": {
+      "input": 1000,
+      "output": 200,
+      "total": 1200,
+      "cached": null,
+      "reasoning": null
+    },
+    "child_tokens": null,
+    "cost": {
+      "amount": 1.25,
+      "currency": "USD",
+      "kind": "estimate",
+      "attribution_scope": "synthetic_fixture_task"
+    },
+    "child_cost": null,
+    "by_model": [],
+    "missing_fields": [],
+    "notes": "Synthetic fixture counts for the offline demo. Not a provider report.",
+    "extra": {}
+  },
+  "usage_events": []
+}

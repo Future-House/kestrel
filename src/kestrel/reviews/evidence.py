@@ -9,7 +9,7 @@ from typing import Any
 
 from kestrel.api.files import sha256_bytes
 from kestrel.api.paths import check_id
-from kestrel.api.run_review import batch_results, kosmos_records
+from kestrel.api.run_review import batch_result_location, batch_results, kosmos_records
 from kestrel.api.store import NotFound, RunStore, SchemaDrift
 from kestrel.execution.attachments import QUERY_CONTEXT_SKIP
 from kestrel.models import AgentRunResult, EvaluationArtifact
@@ -337,7 +337,8 @@ def collect(
 
     def batch_context(root, path, item):
         result_path = root / path
-        snapshot = result_path.parent / "inputs" / result_path.name
+        _, directory = batch_result_location(path)
+        snapshot = root / directory / "inputs" / result_path.name
         artifact = _record(root, snapshot, EvaluationArtifact)
         original = root / item.artifact
         if artifact:
@@ -371,10 +372,9 @@ def collect(
             task_info = (None, path, None)
             linked = record.get("batch_result")
             if isinstance(linked, str):
-                parts = linked.split("/")
-                if len(parts) == 3 and parts[0] == "batches" and parts[2].endswith(".json"):
-                    key = f"batch:{parts[1]}:{parts[2][:-5]}"
-                    for _, ref, item, batch in batch_results(store.root, key):
+                location = batch_result_location(linked)
+                if location is not None:
+                    for _, ref, item, batch in batch_results(store.root, location[0]):
                         if batch == result:
                             task_info = batch_context(store.root, ref, item)
             result_rows(

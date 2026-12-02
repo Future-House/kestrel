@@ -543,6 +543,12 @@ def _page_project_search(
     return last_code or 200, rows, errors
 
 
+def project_entry_names(client: Any, project_id: str) -> set[str] | None:
+    """Return visible names for one project, or None if discovery failed."""
+    _, rows, errors = _page_project_search(client, project_id)
+    return None if errors else set(file_name_prefixes(rows, n=256))
+
+
 def _search_entry_id(row: Any) -> str | None:
     dumped = dump_jsonable(row)
     if not isinstance(dumped, dict):

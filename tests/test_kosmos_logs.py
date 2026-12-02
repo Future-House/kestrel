@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from hashlib import sha256
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from uuid import UUID
 import pytest
 
 from kestrel.execution.runner import run_artifact
+from kestrel.execution.splice_freeze import HandoffSpec
 from kestrel.integrations.kosmos import (
     KOSMOS_CONTINUE_ADDENDUM,
     KosmosAgentUnderTest,
@@ -316,8 +318,12 @@ def test_harvest_follows_conversation_cursors_and_deduplicates(tmp_path):
         return {"message_id": mid, "role": "assistant", "content": text}
 
     def page(messages, cursor=None):
-        return {"session_id": SESSION, "messages": messages, "has_more": bool(cursor),
-                "continuation_cursor": cursor}
+        return {
+            "session_id": SESSION,
+            "messages": messages,
+            "has_more": bool(cursor),
+            "continuation_cursor": cursor,
+        }
 
     cursor1 = {"message_id": "overlap", "block_index": 2}
     cursor2 = {"message_id": "older", "block_index": 0}
@@ -328,7 +334,7 @@ def test_harvest_follows_conversation_cursors_and_deduplicates(tmp_path):
     class Paged(FakeKosmos):
         def get_conversation(self, session_id, limit=50):
             assert str(session_id) == SESSION
-            return page([block_b, overlap, msg(None, "new" )], cursor1)
+            return page([block_b, overlap, msg(None, "new")], cursor1)
 
         def get_client(self):
             return self
@@ -358,7 +364,11 @@ def test_harvest_follows_conversation_cursors_and_deduplicates(tmp_path):
     assert payload["has_more"] is False
     assert payload["continuation_cursor"] is None
     assert [m["content"] for m in payload["messages"]] == [
-        "oldest", "older", [{"text": "a"}, {"text": "b"}], "boundary", "new",
+        "oldest",
+        "older",
+        [{"text": "a"}, {"text": "b"}],
+        "boundary",
+        "new",
     ]
 
 
@@ -567,6 +577,117 @@ def test_app_channel_wait_sends_one_continue(tmp_path):
     assert str(fake.last_session_kw) == SESSION
     assert run.status == AgentRunStatus.INCOMPLETE
     assert fake.cancels == []
+
+
+@pytest.mark.parametrize(
+    "flow", ["already_uploaded", "continue", "blocked", "bad_hash", "stale_gate"]
+)
+def test_required_handoff_gates_aut_completion(tmp_path, flow):
+    wall = [0.0]
+
+    class Stage(FakeKosmos):
+        def get_tasks(self, **kwargs):
+            return []
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            gate = "gate-2" if self.sends > 1 and flow != "stale_gate" else "gate-1"
+            return DumpNS(
+                messages=[
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": gate,
+                                "name": "send_message",
+                                "arguments": {"channel": "app", "wait": True},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": gate, "content": "Message sent."},
+                ]
+            )
+
+        def search_data_storage(self, **kwargs):
+            ready = flow in {"already_uploaded", "bad_hash"} or (
+                flow == "continue" and self.sends == 2
+            )
+            if not ready:
+                return []
+            return [
+                {"data_storage": {"id": FILE_ID, "name": "stage.json"}},
+                {"data_storage": {"id": EXTRA, "name": "payload.json"}},
+            ]
+
+        def get_data_storage_entry(self, data_storage_id):
+            wall[0] += 200  # Slow log collection must not consume the session wall budget.
+            if str(data_storage_id) == EXTRA:
+                return {"data_storage": {"name": "payload.json"}, "content": "{}"}
+            digest = "0" * 64 if flow == "bad_hash" else sha256(b"{}").hexdigest()
+            return {
+                "data_storage": {"name": "stage.json"},
+                "content": json.dumps(
+                    {
+                        "stage_id": "stage",
+                        "pending": [],
+                        "session_id": SESSION,
+                        "outputs": [{"name": "payload.json", "sha256": digest}],
+                    }
+                ),
+            }
+
+    fake = Stage()
+    agent = _agent(
+        fake,
+        tmp_path,
+        required_handoff=HandoffSpec("stage.json", ("stage.json", "payload.json"), "stage"),
+    )
+    result = run_artifact(
+        kosmos_test_artifact(),
+        agent,
+        complete_log_root=tmp_path,
+        run_id="gated",
+        budget=BudgetThresholds(max_wall_s=180),
+        clock=lambda: wall[0],
+    )
+    assert fake.sends == (1 if flow == "already_uploaded" else 2)
+    assert fake.interrupts == ([SESSION] if flow == "stale_gate" else [])
+    if flow in {"blocked", "bad_hash", "stale_gate"}:
+        assert result.status == AgentRunStatus.INCOMPLETE
+        assert ("wall limit" if flow == "stale_gate" else "handoff_blocked") in (
+            result.incomplete_reason
+        )
+    else:
+        assert result.status == AgentRunStatus.COMPLETE
+        assert result.results[0].response.metadata["handoff_validated"] is True
+        assert result.usage.elapsed_seconds > 180
+
+
+@pytest.mark.parametrize("operation", ["create_project", "send_chat_message"])
+def test_launch_timeout_records_disposition(tmp_path, operation):
+    fake = FakeKosmos()
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(operation)
+        raise TimeoutError("test read timeout")
+
+    setattr(fake, operation, timeout)
+    agent = _agent(fake, tmp_path)
+    result = run_artifact(
+        kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="failed"
+    )
+    assert result.status == AgentRunStatus.ERROR
+    assert calls == [operation]
+    assert agent.last_session_id is None
+    assert agent.setup_timed_out_before_dispatch == (operation == "create_project")
+    launch = json.loads((tmp_path / "failed/launch.json").read_bytes())
+    assert launch["steps"][-1] == {
+        "operation": operation, "status": "error", "error_type": "TimeoutError"
+    }
+    assert launch["dispatch_attempted"] == (operation == "send_chat_message")
 
 
 def test_stable_assistant_text_without_children_is_incomplete(tmp_path):
@@ -798,9 +919,7 @@ def test_cancel_on_cap_once_then_harvest(tmp_path):
     assert payload["cancel"]["n_attempts"] >= 2
     assert payload["cancel"]["attempts"][0]["op"] == "chat_interrupt"
     assert payload["cancel"]["attempts"][0]["id"] == SESSION
-    child_cancels = [
-        a for a in payload["cancel"]["attempts"] if a.get("id") == CHILD
-    ]
+    child_cancels = [a for a in payload["cancel"]["attempts"] if a.get("id") == CHILD]
     assert child_cancels and child_cancels[0].get("op") == "cancel_task"
 
 

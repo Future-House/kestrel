@@ -1,0 +1,80 @@
+{
+  "schema_version": "kestrel.batch_run/v1",
+  "repeats": 1,
+  "max_batch_usd": null,
+  "spent_usd": null,
+  "stopped_reason": null,
+  "items": [
+    {
+      "artifact": "synthetic fixture",
+      "artifact_id": "a-demo-synthetic",
+      "case_id": null,
+      "replicate": 1,
+      "status": "complete",
+      "mean_score": 1.0,
+      "file_json_score": null,
+      "file_json_passed": null,
+      "cost_amount": 1.25,
+      "input_tokens": 1000.0,
+      "output_tokens": 200.0,
+      "token_subtotal": 1200.0,
+      "elapsed_seconds": 60.0,
+      "complete_log": null,
+      "result_path": "demo-synthetic.json",
+      "incomplete_reason": null
+    }
+  ],
+  "groups": [
+    {
+      "key": "demo-synthetic",
+      "n": 1,
+      "score": {
+        "n": 1,
+        "n_missing": 0,
+        "mean": 1.0,
+        "stdev": null,
+        "min": 1.0,
+        "max": 1.0,
+        "range": 0.0
+      },
+      "file_json_score": {
+        "n": 0,
+        "n_missing": 1,
+        "mean": null,
+        "stdev": null,
+        "min": null,
+        "max": null,
+        "range": null
+      },
+      "cost_amount": {
+        "n": 1,
+        "n_missing": 0,
+        "mean": 1.25,
+        "stdev": null,
+        "min": 1.25,
+        "max": 1.25,
+        "range": 0.0
+      },
+      "token_subtotal": {
+        "n": 1,
+        "n_missing": 0,
+        "mean": 1200.0,
+        "stdev": null,
+        "min": 1200.0,
+        "max": 1200.0,
+        "range": 0.0
+      },
+      "elapsed_seconds": {
+        "n": 1,
+        "n_missing": 0,
+        "mean": 60.0,
+        "stdev": null,
+        "min": 60.0,
+        "max": 60.0,
+        "range": 0.0
+      },
+      "n_distinct_file_json_scores": null,
+      "file_json_outcomes_agree": null
+    }
+  ]
+}

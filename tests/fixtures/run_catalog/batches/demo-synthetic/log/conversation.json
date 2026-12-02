@@ -1,0 +1,25 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Run the synthetic fixture task. This is not a live provider transcript."
+    },
+    {
+      "role": "assistant",
+      "content": "Uploaded the synthetic coverage file.",
+      "tool_calls": [
+        {
+          "name": "data_storage.upload",
+          "arguments": {
+            "name": "coverage_initialized.json"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "name": "data_storage.upload",
+      "content": "Stored coverage_initialized.json."
+    }
+  ]
+}

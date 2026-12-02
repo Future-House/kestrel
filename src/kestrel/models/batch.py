@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 
 from kestrel.models.common import StrictModel
@@ -55,8 +57,11 @@ class GroupStats(StrictModel):
 class BatchRun(StrictModel):
     schema_version: str = BATCH_RUN_SCHEMA_VERSION
     repeats: int = Field(ge=1)
+    require_handoff: bool = False
+    max_replacement_attempts: int = Field(default=0, ge=0)
     max_batch_usd: float | None = None
     spent_usd: float | None = None
     stopped_reason: str | None = None
+    acquisition_state: Literal["running", "published", "diagnostic"] | None = None
     items: list[BatchItem] = Field(default_factory=list)
     groups: list[GroupStats] = Field(default_factory=list)

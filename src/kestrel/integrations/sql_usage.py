@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -58,35 +59,80 @@ class SqlUsageError(RuntimeError):
     """Safe to display; never includes connection details or driver error text."""
 
 
+class SqlUsageStartupError(SqlUsageError):
+    """The driver could not establish a session and did not identify the cause."""
+
+
 class PostgresUsageReader:
     def __init__(self, *, statement_timeout_s: int = 45):
         if statement_timeout_s <= 0:
             raise ValueError("statement_timeout_s must be positive")
         self.statement_timeout_s = statement_timeout_s
 
-    def read_events(
-        self, execution_id: str, execution_type: str, *, limit: int
-    ) -> list[SqlUsageEvent]:
-        if not os.environ.get(DSN_ENV):
+    @contextmanager
+    def _read_only_transaction(self):
+        dsn = os.environ.get(DSN_ENV, "")
+        if not dsn.strip():
             raise SqlUsageError(f"Set {DSN_ENV} to use SQL usage.")
         try:
             import psycopg
-            from psycopg import sql
+            from psycopg import conninfo, sql
         except ImportError:
             raise SqlUsageError("Install 'fhkestrel[sql]' to use SQL usage.") from None
         try:
-            with psycopg.connect(os.environ[DSN_ENV], autocommit=True, connect_timeout=5) as conn:
+            conninfo.conninfo_to_dict(dsn)
+        except (psycopg.Error, ValueError):
+            raise SqlUsageError(f"Malformed {DSN_ENV}; use a PostgreSQL URI or conninfo.") from None
+        try:
+            connection = psycopg.connect(dsn, autocommit=True, connect_timeout=5)
+        except (psycopg.Error, ValueError) as exc:
+            # libpq can report a startup failure without a SQLSTATE. Only recognize
+            # explicit diagnostics; never display the driver message itself.
+            sqlstate = getattr(exc, "sqlstate", None) or ""
+            message = str(exc).lower()
+            if (
+                sqlstate.startswith("28")
+                or "fatal:  password authentication failed for user " in message
+            ):
+                raise SqlUsageError(
+                    "PostgreSQL login was rejected. Check the database account and access rules."
+                ) from None
+            if any(line.rstrip().endswith(": connection refused") for line in message.splitlines()):
+                raise SqlUsageError(
+                    "PostgreSQL connection refused. Check the configured host, port, and listener."
+                ) from None
+            raise SqlUsageStartupError(
+                "Could not establish a PostgreSQL session. Check the endpoint and TLS settings."
+            ) from None
+        try:
+            with connection as conn:
                 conn.execute("BEGIN TRANSACTION READ ONLY")
                 conn.execute(
                     sql.SQL("SET LOCAL statement_timeout = {}").format(
                         sql.Literal(f"{self.statement_timeout_s}s")
                     )
                 )
-                conn.execute("SET LOCAL TIME ZONE 'UTC'")
-                rows = conn.execute(_EVENT_SQL, (execution_id, execution_type, limit)).fetchall()
+                yield conn
                 conn.execute("ROLLBACK")
         except (psycopg.Error, ValueError, KeyError):
-            raise SqlUsageError("SQL usage query failed.") from None
+            raise SqlUsageError("SQL usage query failed after connecting to PostgreSQL.") from None
+
+    def check_replica(self) -> None:
+        with self._read_only_transaction() as conn:
+            status = conn.execute(
+                "SELECT pg_is_in_recovery(), current_setting('transaction_read_only') = 'on'"
+            ).fetchone()
+        if status != (True, True):
+            raise SqlUsageError(
+                "SQL usage preflight requires recovery mode and a read-only transaction."
+            )
+
+    def read_events(
+        self, execution_id: str, execution_type: str, *, limit: int
+    ) -> list[SqlUsageEvent]:
+        with self._read_only_transaction() as conn:
+            conn.execute("SET LOCAL TIME ZONE 'UTC'")
+            rows = conn.execute(_EVENT_SQL, (execution_id, execution_type, limit)).fetchall()
         return [SqlUsageEvent(*row) for row in rows]
 
 

@@ -2,13 +2,75 @@
 
 from __future__ import annotations
 
+import json
+import re
 import statistics
 from collections import defaultdict
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
 
 from kestrel.models.batch import BatchItem, BatchRun, GroupStats, ScalarStats
 from kestrel.models.results import AgentRunResult
 from kestrel.usage.aggregate import token_subtotal
+
+GROUPED_RUN_GLOB = "projects/*/experiments/*/runs/*"
+
+
+def new_experiment_run(
+    root: Path, project: str, experiment: str, run: str | None, *, registration: Path | None = None
+) -> Path:
+    """Reserve a never-reused acquisition directory, using UTC when no ID is supplied."""
+    ids = (project, experiment) if run is None else (project, experiment, run)
+    if not all(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", x) for x in ids):
+        raise ValueError("Project, experiment and run IDs must be plain slug identifiers")
+    runs_dir = root.resolve() / "projects" / project / "experiments" / experiment / "runs"
+    name = run if run is not None else datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    dest = runs_dir / name
+    if dest.resolve() != dest:
+        raise ValueError("Experiment run path must not traverse symlinks")
+    if run is not None and dest.exists():
+        raise FileExistsError(dest)
+    if registration is not None:
+        payload = registration.read_bytes()
+        if not isinstance(json.loads(payload), dict):
+            raise ValueError("Experiment registration must be a JSON object")
+        pinned = runs_dir.parent / "registration.json"
+        if pinned.resolve() != pinned:
+            raise ValueError("Experiment registration must not be a symlink")
+        pinned.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with pinned.open("xb") as stream:
+                stream.write(payload)
+        except FileExistsError:
+            if pinned.read_bytes() != payload:
+                raise ValueError("Registration differs; use a new experiment ID") from None
+    index = 1
+    while True:
+        dest = runs_dir / (name if index == 1 else f"{name}-{index:02d}")
+        if dest.resolve() != dest:
+            raise ValueError("Experiment run path must not traverse symlinks")
+        try:
+            dest.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            if run is not None:
+                raise
+            index += 1
+        else:
+            return dest
+
+
+def grouped_harvest_attempts(root: Path, harvest: Path) -> Path | None:
+    """Find the attempts directory for a managed in-progress harvest."""
+    root, harvest = root.resolve(), harvest.resolve()
+    if not harvest.is_relative_to(root):
+        return None
+    parts = harvest.relative_to(root).parts
+    if len(parts) > 8 and parts[:8:2] == ("projects", "experiments", "runs", "attempts") and (
+        parts[7] == "harvests"
+    ):
+        return root.joinpath(*parts[:7])
+    return None
 
 
 def scalar_stats(values: Sequence[float | None]) -> ScalarStats:
@@ -114,6 +176,8 @@ def summarize_batch(
     repeats: int,
     max_batch_usd: float | None = None,
     stopped_reason: str | None = None,
+    require_handoff: bool = False,
+    max_replacement_attempts: int = 0,
 ) -> BatchRun:
     grouped: dict[str, list[BatchItem]] = defaultdict(list)
     for item in items:
@@ -144,6 +208,8 @@ def summarize_batch(
     known_costs = [row.cost_amount for row in items if row.cost_amount is not None]
     return BatchRun(
         repeats=repeats,
+        require_handoff=require_handoff,
+        max_replacement_attempts=max_replacement_attempts,
         max_batch_usd=max_batch_usd,
         spent_usd=sum(known_costs) if known_costs else None,
         stopped_reason=stopped_reason,

@@ -4,3 +4,4 @@ Research prototype. See docs/ for the landscape audit, architecture, and researc
 """
 
 __version__ = "0.1.0.dev0"
+RESULTS_DIR = "results"

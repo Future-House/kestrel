@@ -153,9 +153,10 @@ tested recipe replay and grading, not Pi in Zed or scientific validity.
 
 ## Run an agent
 
-For a local run, supply a runnable artifact and a trusted Python object or factory as
+For a local run, supply a runnable artifact. Use `--agent toy` for the
+[starter recipe](../README.md#quick-start), or pass a trusted Python object or factory as
 `--agent python:<module>:<attr>`. It implements `AgentUnderTest.run(TaskInput) -> AgentResponse`
-(sync or async). The [recipe walkthrough](#bring-your-own-designer-pi-in-zed) shows the exact
+(sync or async). The [integration example](#bring-your-own-designer-pi-in-zed) shows the exact
 `run-agent` command with a local adapter. To try the Python example from an installed checkout, run
 `python -m kestrel.examples.custom_agent_quickstart --suite tests/fixtures/evaluation_design`.
 For LDP, install `.[ldp]` and use `LDPAgentUnderTest`. See [extension points](architecture.md#11-extending-today)
@@ -191,9 +192,6 @@ use `subagent_*` or sibling sessions that share a persona tree. That is still **
 hard stop**: polling cannot abort an in-flight token stream, and usage often stays **zero
 until the job finishes**. Pair `--max-usd` with `--max-wall-s`, optionally
 `--stop-if-usage-unposted`, and for a small probe `--cancel-when-child` / `--max-children`.
-Live child-trajectory cancel is **[observed 2026-11-17]** on a this-project trajectory id
-(`status_after=cancelled`; session-id `get_task` 404). Do not start a couple-hundred-dollar
-trait until span coverage on usage-lagging children is also trusted.
 
 ### Usage records [built, offline tests]
 
@@ -276,9 +274,40 @@ Live named-job (Crow / LITERATURE) notes, without platform ids:
 
 #### Optional SQL usage
 
-Install `fhkestrel[sql]` and supply the read-replica DSN in the `KESTREL_SQL_DSN`
-process environment. Use a read-only database account. Kestrel does not write or log the
-DSN. The query filters by execution ID, execution type, and `LLM_USAGE`; each transaction
+Install `fhkestrel[sql]` and set `KESTREL_SQL_DSN` to a PostgreSQL connection string for a
+read-only database account. Export it or add it to the CLI's local `.env`; the checkout's
+[`.env.example`](../.env.example) lists the variable. The CLI loads the nearest `.env` from
+its working directory or a parent, and exported values take precedence. If you have only a
+username and password, ask the database owner for the replica host, port, database name,
+TLS settings, and any network requirements. Do not commit the connection string.
+
+Run `kestrel runs sql-usage-check` before fetching usage. It checks that the driver loads,
+the connection string parses, and the PostgreSQL session opens. It verifies recovery mode
+and `transaction_read_only` inside a read-only transaction without querying `job_events`.
+A successful check does not establish permission to read `job_events`.
+
+If the database owner requires Cloud SQL Proxy, use the owner-supplied replica instance
+connection name. Reuse a proxy already serving that replica or start one in a separate
+terminal with `cloud-sql-proxy --address 127.0.0.1 --port PORT INSTANCE_CONNECTION_NAME`,
+replacing the placeholders and choosing an unused port. Use the proxy's loopback address
+and port in `KESTREL_SQL_DSN` with the database and TLS settings supplied by the owner.
+A listening port confirms only the local bind; the proxy can still fail to connect upstream.
+
+- If Kestrel reports a malformed DSN, correct the PostgreSQL URI or conninfo syntax. If
+  the connection is refused, check the configured host and port and whether the listener is running.
+- If the connection drops before login, inspect the proxy log entries for that attempt.
+  The PostgreSQL client cannot tell whether the proxy failed to refresh a cloud credential,
+  was denied Cloud SQL access, or failed to reach the upstream endpoint. If the proxy is using
+  local user Application Default Credentials (ADC), you can check token acquisition from the
+  same environment with `gcloud auth application-default print-access-token >/dev/null 2>&1`.
+  Run `gcloud auth application-default login` yourself only if user ADC is missing or expired.
+  A token does not prove Cloud SQL access; if the proxy reports an IAM denial, ask the owner
+  to verify the proxy identity's access to the replica. Keep raw logs and credentials private.
+- If PostgreSQL rejects login, check the database account and access rules. A query failure
+  after login is a separate issue; verify that the read-only account can query `job_events`
+  on the replica if the usage fetch fails after the preflight succeeds.
+
+The usage query filters by execution ID, execution type, and `LLM_USAGE`. Each transaction
 is read-only with a 45-second statement timeout. The readout marks results partial if
 more than 10,000 matching events exist.
 
@@ -455,23 +484,23 @@ provider work can continue after a stop request.
 Use this when a working pipeline is too expensive: freeze stage *k* files, attach them to
 the next task, and accept a candidate only if quality stays within ε of a **reference arm**
 and resource is strictly better. The reference is a working run, not scientific gold.
-See [Pipelines](pipelines.md#manifest) for package manifests and stage tasks, and the
-[pipeline improvement loop](roadmap.md#pipeline-improvement-loop-built-primitives-scientist-operated)
-for how to compare and freeze a stage variant.
-A stage baseline is several independent sessions of the same artifact, not one run.
-`--repeats N` (register N before spending; 3 is the usual n) and repeatable `--artifact`
-run sequentially. Results and `batch.json` are always written under a new `runs/batches/`
-directory that `/api/run-catalog` can list. Kosmos complete logs go in that
-directory's `harvests/` unless `--complete-log-dir` is set. `--out-dir` writes a second
+See [Compare instruction variants](pipelines.md#compare-instruction-variants) for how to
+compile and grade a candidate while keeping the grader and inputs fixed.
+The consuming project designates its working reference. To measure repeatability,
+register the same-configuration attempts and comparison before spending. `--repeats N`
+and repeatable `--artifact` run sequentially. Without a scientific project and experiment,
+`run-agent` uses `results/batches/`. Its working harvests go in `harvests/` unless
+`--complete-log-dir` is set. `--out-dir` writes a second
 copy of the per-replicate `AgentRunResult` JSON and `batch.json`
 (`kestrel.batch_run/v1`): mean, sample stdev, min, max, and range for `file.json_score`,
 grader mean score, cost, token subtotal, and wall time, plus whether pass/fail agrees.
-Use those means as the splice figure. `--max-usd` / `--max-wall-s` cap each session.
+Report those resource statistics with their coverage. `--max-usd` and `--max-wall-s`
+apply to each session as watchdog thresholds.
 `--max-batch-usd` caps the sum of observed provider USD for the command; remaining
 replicates are skipped (`skipped_*` rows). Default `--stop-on-incomplete` skips the rest
 after a timeout or per-run cap trip. Unknown cost is not treated as under the batch cap.
-A spread on quality is a measurement of the prompt and attachments; a spread on cost or
-tokens ranks which stage is expensive. `{replicate}` is a complete-log id field (default
+Spread describes observed outcomes under the recorded configuration. It does not attribute
+variation to a prompt or attachment. `{replicate}` is a complete-log id field (default
 `r01`). Variant detection (`detected` / `missed` / …) is a different question and is not
 overloaded here.
 
@@ -494,13 +523,78 @@ Suite YAML may set `stage_graph: stages.yaml` and optional `epsilon`. Omitting `
 means no stages, so existing benches stay valid. Frozen bodies belong under gitignored
 `data/` (`freeze_dir`, default `data/handoff_freeze`). Do not git-add them.
 
-**[built, offline]:** `prepare_log_for_promote` unwraps caller-supplied filenames from a
-complete log (including `files/project_entries`) and writes `handoff.json` only when
-`pending` is empty and checksums match. A suite supplies the names. **[planned]:** wiring
+**[built, offline]:** `prepare_log_for_promote` uses the configured filename to find
+manifest candidates in a complete log, including `files/project_entries`. It writes
+`handoff.json` only when one distinct candidate has an empty `pending` list and all
+required file checksums match. It also checks the expected stage and any declared
+session ID when the caller supplies those expectations. **[planned]:** wiring
 that helper into `kestrel stages promote` against a live `data/kosmos_logs/` directory; a
 biology margin other than this structural ε; multi-trait split as a suite field; Alex ZIP
 claim grading; a Pareto front. Do not multiply quality by 1/`aut.cost` unless a scientist
 `AggregationPolicy` exists (none does for this slice).
+
+#### Grouped unattended acquisition [built, offline-tested]
+
+Pass `--project`, `--experiment`, and optionally `--experiment-run` to place a new
+`run-agent` acquisition in `results/projects/<project>/experiments/<experiment>/runs/<run-id>/`.
+Use `--experiment` for the study and registration revision. Omit `--experiment-run` to use
+an acquisition ID in compact UTC, such as `20261201T000743Z`. If that ID already exists under
+the experiment, Kestrel adds `-02`, `-03`, and so on. Explicit IDs are plain slugs and cannot
+be reused. `run-agent` prints the reserved directory as `acquisition=`. Provider persona,
+project, and session IDs stay in the captures. The run directory contains
+`batch.json`, input snapshots in `inputs/`, and per-attempt results and captures in `attempts/`.
+The catalog reads both grouped and legacy records. A caller can pass a registration JSON
+object with `--experiment-registration`; Kestrel keeps its original bytes as
+`registration.json` at the experiment level and rejects a different registration for that ID.
+
+For a one-task unattended stage with `extra.handoff_file` and `extra.freeze_files`, add
+`--require-handoff`. Kosmos checks that the source and companions are present and validates
+stage and session identity where supplied, empty `pending`, and companion checksums before
+counting a success. When an acknowledged app gate appears without a valid handoff, Kestrel
+can send one same-session continuation. A second distinct acknowledged gate without a
+valid handoff is incomplete. The session wall watchdog measures the live session through
+handoff detection; reported `elapsed_seconds` also includes setup and log collection. A
+validated handoff establishes the stage output, not provider termination or scientific
+agreement.
+
+With `--require-handoff`, `--repeats N` targets *N validated handoffs per case* and
+`--max-replacement-attempts M` (default zero) permits at most *M extra launches per case*.
+Use replacements only if the experiment registration allows them. Kestrel can replace an
+observed handoff failure, such as a second acknowledged app gate; it stops on an ambiguous
+dispatch, a watchdog stop, an unposted cost under the batch threshold, or exhaustion of the
+replacement allowance. Paid acquisition requires explicit positive session USD, session wall,
+and batch USD thresholds. The thresholds remain watchdog limits, not billing guarantees.
+`batch.json` retains failed and skipped attempts and the command exits unsuccessfully if the
+handoff target is unmet. Report yield over all attempts separately from agreement among
+validated handoffs. `launch.json` records the outcome of persona and project creation, named
+attachment uploads, and chat dispatch without storing the request body. With
+`--continue-on-setup-timeout`, a timed-out setup step before any dispatch consumes its planned
+attempt slot, but the batch may continue. A dispatch timeout with unknown disposition still stops
+the batch; Kestrel does not resend it.
+
+#### Acquisition retention [built, offline-tested]
+
+Grouped runs write `acquisition_state: running` while collecting attempts. When the command
+finalizes, it marks the acquisition `published` if every case meets its completion target
+and the batch did not stop for unposted cost. Other finalized acquisitions are `diagnostic`.
+Scientific scores do not determine this state. Published acquisitions retain all indexed attempts,
+including failed attempts and replacements. Older batches without `acquisition_state`, or
+acquisitions with an unreadable index, are `unclassified` and require manual review.
+
+```bash
+kestrel runs acquisitions
+kestrel runs acquisitions --all
+kestrel runs prune results/projects/PROJECT/experiments/STUDY/runs/ACQUISITION
+kestrel runs prune results/projects/PROJECT/experiments/STUDY/runs/ACQUISITION \
+  --approve APPROVAL_SHA256
+```
+
+The catalog shows published datasets by default. The first `prune` command prints the
+exact directory, indexed spend, attempts without posted cost, and references found in local
+`manifest.json`, `batch.json`, and `registration.json` records. Review external dependencies
+separately. The `--approve` command recomputes the plan and removes only the named diagnostic
+acquisition when the digest matches and no dependent or unreadable records block cleanup.
+Kestrel never prunes a published acquisition or one without a finalized diagnostic state.
 
 #### Synthetic evidence-extraction check
 
@@ -610,7 +704,7 @@ Install `.[api]` from the checkout to use HTTP in addition to Python and the CLI
 server in one terminal and inspect it from another:
 
 ```sh
-kestrel serve --runs-dir runs
+kestrel serve --runs-dir results
 curl -fsS http://127.0.0.1:8765/api/health
 curl -fsS http://127.0.0.1:8765/api/run-catalog
 ```
@@ -629,8 +723,8 @@ kestrel config set actor expert:YOUR_HANDLE
 kestrel serve --workspace ./review-workspace --allow-writes --chat replay
 ```
 
-A workspace supplies its own `runs/`, except that the default workspace in a Kestrel checkout
-uses the checkout's `runs/`. Send JSON writes with the `X-Kestrel-Token` header using `csrf_token`
+A workspace supplies its own `results/`, except that the default workspace in a Kestrel checkout
+uses the checkout's `results/`. Existing workspaces with only `runs/` still use that directory. Send JSON writes with the `X-Kestrel-Token` header using `csrf_token`
 from `GET /api/session`; keep the token local. Inspect request and AgentSpec files and diffs
 before editing. For variant proposals, edits, and approval or rejection, use `kestrel variants`
 or the workspace API; approval records retain the named actor. Use `kestrel review show` to
@@ -645,16 +739,17 @@ and `budget_confirmed: true` when opening the session; replay requires no provid
 
 ### Inspect local runs and usage
 
-Use `kestrel runs list --runs-dir runs` for benchmarks and `kestrel bench report --run RUN_ID
---runs-dir runs --no-write` for per-dimension comparisons and variant effects. From Python,
+Use `kestrel runs list --runs-dir results` for benchmarks and `kestrel bench report --run RUN_ID
+--runs-dir results --no-write` for per-dimension comparisons and variant effects. From Python,
 `kestrel.models.run.load_bench_run` validates a decoded `run.json`, and `kestrel.api.store.RunStore`
 loads recorded runs and results without the HTTP extra. Use `BenchRun.metrics` and
 `BenchRun.detections` for case-level values, statuses, effects, and intervals; use `batch.json`
 for comparisons across standalone replicates. Plot variants only with their recorded effect,
-interval and threshold, and distinguish missing or ungraded cases from zero.
+interval and threshold, and distinguish missing or ungraded cases from zero. New runs use
+`results/` by default. Pass `--runs-dir runs` to read a catalog stored in the older `runs/` root.
 
-`GET /api/run-catalog` also lists indexed batches and Kosmos runs. Each Kosmos record under
-`runs/kosmos/<persona>/<project>/<session>/<run-id>/` has `run.json`, a `provider/` capture,
+`GET /api/run-catalog` also lists indexed batches and Kosmos runs. For ungrouped captures,
+`results/kosmos/<persona>/<project>/<session>/<run-id>/` has `run.json`, a `provider/` capture,
 and `evaluation.json` when recorded. `kestrel kosmos migrate` inventories legacy captures;
 `--apply` moves them into the catalog and updates batch indexes without contacting Edison.
 
@@ -750,7 +845,7 @@ kestrel review summary output-quality APPROVED_VERSION
 kestrel review submission SUBMISSION_ID
 ```
 
-Use `--runs-dir` when the runs are outside `runs/`, and use the same directory on export and
+Use `--runs-dir` when the runs are outside `results/`, and use the same directory on export and
 import. If verbose trace evidence comes from the API's separate `--kosmos-logs-dir`, pass the
 same directory with `--harvest-root` on the CLI. Keep the local export manifest with the runs;
 the ZIP does not contain the source mapping and an unrelated Kestrel store cannot import it.

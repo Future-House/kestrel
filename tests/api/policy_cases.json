@@ -11,6 +11,7 @@
     "profiles/p.yaml",
     "preregistrations/locked.yaml",
     "runs/r1/run.json",
+    "results/projects/demo/experiments/check/runs/r1/batch.json",
     ".kestrel/audit.jsonl",
     ".kestrel/design_view/bench/a.variants.dev.yaml"
   ],
@@ -25,6 +26,8 @@
     {"name": "design reads a suite file", "mode": "design", "tool": "read", "input": {"path": "suites/bench/suite.yaml"}, "action": "allow"},
     {"name": "design reads with absolute path inside", "mode": "design", "tool": "read", "input": {"path": "$WS/suites/bench/agents/a.yaml"}, "action": "allow"},
     {"name": "design reads the dev-only projection", "mode": "design", "tool": "read", "input": {"path": ".kestrel/design_view/bench/a.variants.dev.yaml"}, "action": "allow"},
+    {"name": "design cannot read grouped results", "mode": "design", "tool": "read", "input": {"path": "results/projects/demo/experiments/check/runs/r1/batch.json"}, "action": "deny", "reason": "results/"},
+    {"name": "analysis reads grouped results", "mode": "analysis", "tool": "read", "input": {"path": "results/projects/demo/experiments/check/runs/r1/batch.json"}, "action": "allow"},
     {"name": "design cannot read runs", "mode": "design", "tool": "read", "input": {"path": "runs/r1/run.json"}, "action": "deny", "reason": "runs/"},
     {"name": "design cannot ls runs", "mode": "design", "tool": "ls", "input": {"path": "runs"}, "action": "deny", "reason": "runs/"},
     {"name": "design cannot read raw variants", "mode": "design", "tool": "read", "input": {"path": "suites/bench/variants/a.variants.yaml"}, "action": "deny", "reason": "held-out"},
@@ -97,7 +100,7 @@
   "redact": [
     {"mode": "design", "tool": "grep", "input": "suites/bench/cases/dev-a.yaml:3:intent\nsuites/bench/variants/a.variants.yaml:9:split: heldout\nruns/r1/run.json:1:{}\n.kestrel/audit.jsonl:1:x\n.kestrel/design_view/bench/a.variants.dev.yaml:2:ok", "output": "suites/bench/cases/dev-a.yaml:3:intent\n.kestrel/design_view/bench/a.variants.dev.yaml:2:ok"},
     {"mode": "design", "tool": "ls", "input": "agents\ncases\nvariants/\nsuite.yaml", "output": "agents\ncases\nsuite.yaml"},
-    {"mode": "design", "tool": "find", "input": "./suites/bench/suite.yaml\n./runs/r1/run.json\n./suites/bench/variants/a.variants.yaml", "output": "./suites/bench/suite.yaml"},
+    {"mode": "design", "tool": "find", "input": "./suites/bench/suite.yaml\n./runs/r1/run.json\n./results/projects/demo/experiments/check/runs/r1/batch.json\n./suites/bench/variants/a.variants.yaml", "output": "./suites/bench/suite.yaml"},
     {"mode": "design", "tool": "read", "input": "runs/ are fine inside file contents read directly", "output": "runs/ are fine inside file contents read directly"},
     {"mode": "analysis", "tool": "grep", "input": "runs/r1/run.json:1:{}", "output": "runs/r1/run.json:1:{}"}
   ]

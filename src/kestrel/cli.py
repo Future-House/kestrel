@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
@@ -11,7 +12,7 @@ from typing import Annotated
 import typer
 import yaml
 
-from kestrel import __version__
+from kestrel import RESULTS_DIR, __version__
 from kestrel.api.workspace import DEFAULT_WORKSPACE
 
 app = typer.Typer(
@@ -43,7 +44,7 @@ app.add_typer(designers_app, name="designers")
 app.add_typer(designers_app, name="baselines", hidden=True, deprecated=True)  # pre-M1 name
 app.add_typer(variants_app, name="variants")
 app.add_typer(profile_app, name="profile")
-runs_app = typer.Typer(help="Inspect run directories (read-only).", no_args_is_help=True)
+runs_app = typer.Typer(help="Inspect runs and manage diagnostic retention.", no_args_is_help=True)
 app.add_typer(prereg_app, name="prereg")
 app.add_typer(runs_app, name="runs")
 recipe_app = typer.Typer(
@@ -76,7 +77,7 @@ pipeline_app = typer.Typer(
 )
 app.add_typer(pipeline_app, name="pipeline")
 
-RUNS_DIR = "runs"
+RUNS_DIR = RESULTS_DIR
 
 
 def _runs_batches() -> Path:
@@ -91,7 +92,7 @@ def _is_runs_batch_dir(path: Path) -> bool:
 
 
 def _catalog_batch_dir(preferred: str | None = None) -> Path:
-    """A new ``runs/batches/<id>`` directory. ``preferred`` is used when free."""
+    """Reserve an ungrouped batch; use ``preferred`` when free."""
     root = _runs_batches()
     root.mkdir(parents=True, exist_ok=True)
     name_ok = preferred and preferred not in {".", ".."} and "/" not in preferred
@@ -113,6 +114,9 @@ def _write_batch_index(
     max_batch_usd: float | None,
     stopped_reason: str | None,
     echo: bool,
+    require_handoff: bool = False,
+    max_replacement_attempts: int = 0,
+    acquisition_state: str | None = None,
 ) -> None:
     from kestrel.execution.batch import summarize_batch
 
@@ -121,12 +125,22 @@ def _write_batch_index(
         repeats=repeats,
         max_batch_usd=max_batch_usd,
         stopped_reason=stopped_reason,
+        require_handoff=require_handoff,
+        max_replacement_attempts=max_replacement_attempts,
     )
-    payload = summary.model_dump_json(indent=2)
+    if acquisition_state is not None:
+        summary = summary.model_copy(update={"acquisition_state": acquisition_state})
+    payload = summary.model_dump_json(
+        indent=2, exclude={"acquisition_state"} if acquisition_state is None else None
+    )
     for dest in dests:
         dest.mkdir(parents=True, exist_ok=True)
-        (dest / "batch.json").write_text(payload, encoding="utf-8")
+        temp = dest / ".batch.json.tmp"
+        temp.write_text(payload, encoding="utf-8")
+        temp.replace(dest / "batch.json")
     if echo:
+        if acquisition_state is not None:
+            typer.echo(f"acquisition_state={acquisition_state}")
         for dest in dests:
             typer.echo(f"batch={dest / 'batch.json'}")
         for group in summary.groups:
@@ -363,6 +377,40 @@ def runs_list(
         )
 
 
+@runs_app.command("acquisitions")
+def runs_acquisitions(
+    runs_dir: Annotated[Path, typer.Option(help="Results root.")] = Path(RUNS_DIR),
+    include_all: Annotated[
+        bool, typer.Option("--all", help="Include unpublished acquisitions.")
+    ] = False,
+) -> None:
+    """List grouped acquisitions, showing only published datasets by default."""
+    from kestrel.execution.retention import acquisitions
+
+    rows = acquisitions(runs_dir)
+    typer.echo(json.dumps([r for r in rows if include_all or r["state"] == "published"], indent=2))
+
+
+@runs_app.command("prune")
+def runs_prune(
+    path: Annotated[Path, typer.Argument(help="One finalized diagnostic acquisition directory.")],
+    runs_dir: Annotated[Path, typer.Option(help="Results root.")] = Path(RUNS_DIR),
+    approve: Annotated[
+        str | None, typer.Option(help="Approval digest from a reviewed dry run.")
+    ] = None,
+) -> None:
+    """Dry run a deletion; remove the directory only with the exact approval digest."""
+    from kestrel.execution.retention import prune, prune_plan
+
+    try:
+        if approve is None:
+            typer.echo(json.dumps(prune_plan(runs_dir, path), indent=2))
+        else:
+            typer.echo(f"deleted={prune(runs_dir, path, approve)}")
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @runs_app.command("execution-graph")
 def runs_execution_graph(
     log_dir: Annotated[Path, typer.Argument(help="Harvested Kosmos complete-log directory.")],
@@ -375,6 +423,34 @@ def runs_execution_graph(
     typer.echo(json.dumps(build_execution_graph(log_dir), indent=2))
 
 
+@contextmanager
+def _sql_usage_errors():
+    from kestrel.integrations.sql_usage import SqlUsageError, SqlUsageStartupError
+
+    try:
+        yield
+    except SqlUsageError as exc:
+        typer.echo(str(exc), err=True)
+        if isinstance(exc, SqlUsageStartupError):
+            typer.echo(
+                "If using a Cloud SQL proxy, check the proxy logs for this attempt. "
+                "The client cannot distinguish cloud authentication or authorization failures "
+                "from other causes of a dropped connection.",
+                err=True,
+            )
+        raise typer.Exit(1) from None
+
+
+@runs_app.command("sql-usage-check")
+def runs_sql_usage_check() -> None:
+    """Check the PostgreSQL connection and replica status without fetching usage."""
+    from kestrel.integrations.sql_usage import PostgresUsageReader
+
+    with _sql_usage_errors():
+        PostgresUsageReader().check_replica()
+    typer.echo("PostgreSQL connection verified: recovery mode and read-only transaction.")
+
+
 @runs_app.command("sql-usage")
 def runs_sql_usage(
     execution_id: Annotated[uuid.UUID, typer.Argument(help="Edison execution UUID.")],
@@ -384,11 +460,11 @@ def runs_sql_usage(
     ] = None,
 ) -> None:
     """Print posted LLM usage from the read replica as JSON."""
-    from kestrel.integrations.sql_usage import SqlUsageCollector, SqlUsageError
+    from kestrel.integrations.sql_usage import SqlUsageCollector
     from kestrel.models.usage import UsageQuery
 
     collector = SqlUsageCollector()
-    try:
+    with _sql_usage_errors():
         parent = collector.collect(
             UsageQuery(execution_id=str(execution_id), execution_type=execution_type)
         )
@@ -396,9 +472,6 @@ def runs_sql_usage(
             collector.collect(UsageQuery(execution_id=str(eid), execution_type="trajectory"))
             for eid in dict.fromkeys(child_id or [])
         ]
-    except SqlUsageError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1) from None
     readout = parent.model_dump(mode="json")
     if child_id:
         readout["extra"]["child_trace"] = [child.model_dump(mode="json") for child in children]
@@ -708,7 +781,7 @@ def run_agent(
         Path | None,
         typer.Option(
             "--out-dir",
-            help="Also write results here. A runs/batches catalog copy is always written.",
+            help="Also write results here. Ungrouped runs write a catalog copy in results/batches.",
         ),
     ] = None,
     max_batch_usd: Annotated[
@@ -721,6 +794,23 @@ def run_agent(
                 "Each replicate still has --max-usd."
             ),
         ),
+    ] = None,
+    require_handoff: Annotated[
+        bool, typer.Option(help="Require one validated handoff per successful stage attempt.")
+    ] = False,
+    max_replacement_attempts: Annotated[
+        int, typer.Option(min=0, help="Extra launches per case for observed handoff failures.")
+    ] = 0,
+    continue_on_setup_timeout: Annotated[
+        bool, typer.Option(help="Continue planned attempts after a pre-dispatch Kosmos timeout.")
+    ] = False,
+    project: Annotated[str | None, typer.Option(help="Scientific project ID.")] = None,
+    experiment: Annotated[str | None, typer.Option(help="Scientific experiment ID.")] = None,
+    experiment_run: Annotated[
+        str | None, typer.Option(help="Acquisition ID. Defaults to a UTC timestamp.")
+    ] = None,
+    experiment_registration: Annotated[
+        Path | None, typer.Option(help="Pin these registration bytes at the experiment level.")
     ] = None,
     stop_on_incomplete: Annotated[
         bool,
@@ -811,9 +901,12 @@ def run_agent(
     from kestrel.execution.batch import (
         batch_stop_reason,
         item_from_result,
+        new_experiment_run,
         skipped_item,
     )
+    from kestrel.execution.splice_freeze import HandoffSpec, prepare_log_for_promote
     from kestrel.metrics.file_json import score_files
+    from kestrel.models.results import AgentRunStatus
     from kestrel.models.validate import validate_artifact_file
     from kestrel.mutations import resolve_agent, resolve_mutation
     from kestrel.recipes.verifier import review_gate
@@ -822,7 +915,30 @@ def run_agent(
 
     if not artifact:
         raise typer.BadParameter("Provide at least one --artifact")
-    batch_mode = repeats > 1 or len(artifact) > 1
+    grouped = any(
+        p is not None for p in (project, experiment, experiment_run, experiment_registration)
+    )
+    if grouped and (not project or not experiment):
+        raise typer.BadParameter("Supply both --project and --experiment")
+    if grouped and any(p is not None for p in (out, out_dir, run_id, complete_log_dir)):
+        raise typer.BadParameter("Grouped runs manage their own output and log directories")
+    if max_replacement_attempts and not require_handoff:
+        raise typer.BadParameter("Replacements require --require-handoff")
+    if continue_on_setup_timeout and (
+        not require_handoff or agent not in {"kosmos", "edison-chat"}
+    ):
+        raise typer.BadParameter("Setup-timeout continuation requires Kosmos and --require-handoff")
+    if require_handoff and not stop_on_incomplete:
+        raise typer.BadParameter("Required handoff runs stop on ineligible failures")
+    if require_handoff and (out is not None or complete_log_dir is not None or run_id is not None):
+        raise typer.BadParameter("Required handoff runs manage per-attempt output and log paths")
+    if (
+        require_handoff
+        and allow_paid_api
+        and any(cap is None or cap <= 0 for cap in (max_usd, max_wall_s, max_batch_usd))
+    ):
+        raise typer.BadParameter("Paid handoff acquisition requires positive session/batch limits")
+    batch_mode = repeats > 1 or len(artifact) > 1 or max_replacement_attempts > 0
     if batch_mode and complete_log_dir is not None:
         raise typer.BadParameter(
             "omit --complete-log-dir when batching; each replicate needs its own log"
@@ -833,7 +949,20 @@ def run_agent(
         )
     extra_out_dir = out_dir
     catalog_dir = None
-    if out is None:
+    if grouped:
+        try:
+            catalog_dir = new_experiment_run(
+                Path(RUNS_DIR),
+                project,
+                experiment,
+                experiment_run,
+                registration=experiment_registration,
+            )
+        except (ValueError, OSError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(f"acquisition={catalog_dir}")
+        extra_out_dir = catalog_dir
+    elif out is None:
         if extra_out_dir is not None and _is_runs_batch_dir(extra_out_dir):
             catalog_dir = extra_out_dir
             catalog_dir.mkdir(parents=True, exist_ok=True)
@@ -852,6 +981,8 @@ def run_agent(
     last = None
     spent = 0.0
     stopped_reason = None
+    registered = []
+    stems = set()
     for art_path in artifact:
         art, errors = validate_artifact_file(art_path)
         if art is None or errors:
@@ -861,7 +992,67 @@ def run_agent(
         if not gate_ok:
             typer.echo(f"Refusing to run: {why}. See `kestrel review show {art_path}`.", err=True)
             raise typer.Exit(1)
-        for replicate in range(1, repeats + 1):
+        extra = art.extra if isinstance(art.extra, dict) else {}
+        handoff = None
+        if extra.get("handoff_file") and extra.get("freeze_files"):
+            reference = art.tasks[0].reference if len(art.tasks) == 1 else None
+            stage_id = extra.get("stage_id")
+            if stage_id is None and isinstance(reference, dict):
+                stage_id = reference.get("stage_id") or reference.get("splice_id")
+            try:
+                handoff = HandoffSpec(
+                    str(extra["handoff_file"]),
+                    tuple(map(str, extra["freeze_files"])),
+                    stage_id if isinstance(stage_id, str) else None,
+                )
+            except (ValueError, TypeError) as exc:
+                raise typer.BadParameter(f"Invalid handoff contract in {art_path}: {exc}") from exc
+        if require_handoff and (handoff is None or len(art.tasks) != 1):
+            raise typer.BadParameter(
+                "Required handoff needs one task and handoff_file/freeze_files"
+            )
+        stem = art.case_id or art_path.stem
+        if stem in stems or Path(stem).name != stem or stem in {"", ".", ".."}:
+            raise typer.BadParameter(f"Duplicate or invalid case output name: {stem!r}")
+        stems.add(stem)
+        registered.append((art_path, art, handoff, stem))
+
+    def write_index(*, final: bool = False) -> None:
+        if write_dirs:
+            state = None
+            if grouped:
+                state = "running"
+                if final:
+                    counts = Counter(
+                        i.artifact for i in items if i.status == AgentRunStatus.COMPLETE
+                    )
+                    complete = all(counts[str(path)] == repeats for path, _, _, _ in registered)
+                    state = (
+                        "published" if complete and stopped_reason != "cost_unposted"
+                        else "diagnostic"
+                    )
+            _write_batch_index(
+                write_dirs,
+                items,
+                repeats=repeats,
+                max_batch_usd=max_batch_usd,
+                stopped_reason=stopped_reason,
+                echo=final,
+                require_handoff=require_handoff,
+                max_replacement_attempts=max_replacement_attempts,
+                acquisition_state=state,
+            )
+
+    if grouped:
+        write_index()
+    attempts_dir = catalog_dir / "attempts" if grouped else catalog_dir
+    harvest_root = attempts_dir / "harvests" if attempts_dir is not None else None
+    for art_path, art, handoff, stem in registered:
+        successful = 0
+        max_attempts = repeats + max_replacement_attempts
+        for replicate in range(1, max_attempts + 1):
+            if successful == repeats or (stopped_reason is not None and replicate > repeats):
+                break
             if stopped_reason is not None:
                 items.append(
                     skipped_item(
@@ -873,15 +1064,7 @@ def run_agent(
                     )
                 )
                 typer.echo(f"skip {art.case_id or art_path.stem} r{replicate:02d} {stopped_reason}")
-                if write_dirs:
-                    _write_batch_index(
-                        write_dirs,
-                        items,
-                        repeats=repeats,
-                        max_batch_usd=max_batch_usd,
-                        stopped_reason=stopped_reason,
-                        echo=False,
-                    )
+                write_index()
                 continue
             agent_kw: dict = {}
             if agent in {"edison", "kosmos", "edison-chat"}:
@@ -899,6 +1082,8 @@ def run_agent(
                     if span_addendum:
                         agent_kw["span_addendum"] = True
                     agent_kw["attachment_bases"] = [art_path.resolve().parent, Path.cwd()]
+                    if require_handoff:
+                        agent_kw["required_handoff"] = handoff
                     if complete_log_dir is not None:
                         agent_kw["complete_log_dir"] = complete_log_dir
             a = resolve_agent(agent, allow_paid=allow_paid_api, **agent_kw)
@@ -910,38 +1095,47 @@ def run_agent(
                 a = apply_variant(
                     a, load_variant_set(variant_file, require_logged=False).by_id()[variant]
                 )
+            attempt_log_root = None if complete_log_dir is not None else harvest_root
+            if attempt_log_root is not None and (grouped or require_handoff):
+                attempt_log_root = attempt_log_root / stem / f"r{replicate:02d}"
             res = run_artifact(
                 art,
                 a,
                 budget=budget_from_caps(max_usd=max_usd, max_wall_s=max_wall_s),
-                complete_log_root=(
-                    None
-                    if complete_log_dir is not None or catalog_dir is None
-                    else catalog_dir / "harvests"
-                ),
+                complete_log_root=attempt_log_root,
                 run_id=run_id,
                 log_fields={"replicate": f"r{replicate:02d}"},
             )
-            last = res
             log_dest = getattr(a, "complete_log_dir", None)
             file_score = None
             file_passed = None
-            extra = art.extra if isinstance(art.extra, dict) else {}
-            handoff_name = extra.get("handoff_file") or "dto_splice_handoff.json"
-            freeze_names = extra.get("freeze_files") or [handoff_name]
-            if log_dest is not None:
-                from kestrel.execution.splice_freeze import prepare_log_for_promote
-
-                prepare_log_for_promote(
-                    Path(log_dest),
-                    names=[str(n) for n in freeze_names],
-                    source_name=str(handoff_name),
+            prepared = {"complete": False, "status": "missing_log"}
+            if log_dest is not None and handoff is not None:
+                prepared = prepare_log_for_promote(
+                    Path(log_dest), **handoff.kwargs(getattr(a, "last_session_id", None))
                 )
-            scored = score_files(art, res, path_bases=(art_path.resolve().parent, Path.cwd()))
-            if scored.value is not None:
-                file_score = float(scored.value)
-                file_passed = bool(scored.evidence.get("passed")) if scored.evidence else None
-            stem = art.case_id or art_path.stem
+            retryable = False
+            if require_handoff:
+                if res.status == AgentRunStatus.COMPLETE and not prepared["complete"]:
+                    retryable = not any(row.response is None for row in res.results)
+                    res = res.model_copy(
+                        update={
+                            "status": AgentRunStatus.INCOMPLETE,
+                            "incomplete_reason": f"handoff_{prepared['status']}",
+                        }
+                    )
+                elif res.status == AgentRunStatus.INCOMPLETE and not prepared["complete"]:
+                    retryable = (res.incomplete_reason or "").startswith(
+                        "incomplete: handoff_blocked:"
+                    )
+                if res.status == AgentRunStatus.COMPLETE:
+                    successful += 1
+            last = res
+            if not require_handoff or res.status == AgentRunStatus.COMPLETE:
+                scored = score_files(art, res, path_bases=(art_path.resolve().parent, Path.cwd()))
+                if scored.value is not None:
+                    file_score = float(scored.value)
+                    file_passed = bool(scored.evidence.get("passed")) if scored.evidence else None
             name = f"{stem}_r{replicate:02d}.json"
             if (
                 agent in {"kosmos", "edison-chat"}
@@ -952,28 +1146,29 @@ def run_agent(
                 from kestrel.integrations.kosmos_archive import publish_run
 
                 log_dest = publish_run(
-                    Path(RUNS_DIR),
+                    attempts_dir if grouped else Path(RUNS_DIR),
                     Path(log_dest),
                     mode="live",
                     result=res,
-                    batch_result=(catalog_dir.resolve() / name)
-                    .relative_to(Path(RUNS_DIR).resolve()).as_posix()
-                    if catalog_dir is not None
+                    batch_result=(attempts_dir.resolve() / name)
+                    .relative_to(Path(RUNS_DIR).resolve())
+                    .as_posix()
+                    if attempts_dir is not None
                     else None,
-                    move=catalog_dir is not None
-                    and Path(log_dest).resolve().is_relative_to(catalog_dir.resolve() / "harvests"),
+                    move=harvest_root is not None
+                    and Path(log_dest).resolve().is_relative_to(harvest_root.resolve()),
                 )
             result_path = None
             if write_dirs:
                 payload = res.model_dump_json(indent=2)
-                for dest in write_dirs:
+                for dest in [attempts_dir] if grouped else write_dirs:
                     dest.mkdir(parents=True, exist_ok=True)
                     (dest / name).write_text(payload, encoding="utf-8")
                 if catalog_dir is not None:
                     inputs = catalog_dir / "inputs"
                     inputs.mkdir(exist_ok=True)
                     (inputs / name).write_text(art.model_dump_json(), encoding="utf-8")
-                result_path = (catalog_dir or out_dir) / name
+                result_path = (attempts_dir or out_dir) / name
             items.append(
                 item_from_result(
                     res,
@@ -994,40 +1189,46 @@ def run_agent(
                 f"agent={res.agent_name} mean_score={res.mean_score()} "
                 f"file_json_score={file_score} replicate={replicate}"
             )
-            why = batch_stop_reason(
-                items[-1],
-                spent=spent,
-                max_batch_usd=max_batch_usd,
-                stop_on_incomplete=stop_on_incomplete,
+            replace = retryable and replicate - successful <= max_replacement_attempts
+            before_dispatch = (
+                continue_on_setup_timeout
+                and res.status == AgentRunStatus.ERROR
+                and getattr(a, "setup_timed_out_before_dispatch", False) is True
+                and getattr(a, "last_session_id", None) is None
+                and items[-1].cost_amount is None
             )
+            if before_dispatch:
+                why = None
+                typer.echo(f"setup_timeout_before_dispatch case={stem} attempt={replicate}")
+            else:
+                why = batch_stop_reason(
+                    items[-1],
+                    spent=spent,
+                    max_batch_usd=max_batch_usd,
+                    stop_on_incomplete=stop_on_incomplete and not replace,
+                )
+                if require_handoff and res.status == AgentRunStatus.ERROR:
+                    why = why or "execution_error"
             if items[-1].cost_amount is not None:
                 spent += items[-1].cost_amount
             if why:
                 stopped_reason = why
                 typer.echo(f"batch_stop={why} spent_usd={spent}")
-            if write_dirs:
-                _write_batch_index(
-                    write_dirs,
-                    items,
-                    repeats=repeats,
-                    max_batch_usd=max_batch_usd,
-                    stopped_reason=stopped_reason,
-                    echo=False,
-                )
+            if replace and not why:
+                typer.echo(f"replacement_allowed case={stem} failed_attempt={replicate}")
+            write_index()
 
     if last is None:
         raise typer.Exit(1)
     if out and not batch_mode:
         out.write_text(last.model_dump_json(indent=2), encoding="utf-8")
-    if write_dirs:
-        _write_batch_index(
-            write_dirs,
-            items,
-            repeats=repeats,
-            max_batch_usd=max_batch_usd,
-            stopped_reason=stopped_reason,
-            echo=True,
-        )
+    write_index(final=True)
+    if require_handoff:
+        completed = sum(item.status == AgentRunStatus.COMPLETE for item in items)
+        target = repeats * len(registered)
+        typer.echo(f"validated_handoffs={completed}/{target}")
+        if completed < target:
+            raise typer.Exit(1)
 
 
 @app.command("schema")
@@ -1758,6 +1959,7 @@ def kosmos_monitor(
     Posted USD is a lower bound. Kestrel cannot guarantee a hard USD ceiling without
     incremental provider usage or provider-enforced request budgets.
     """
+    from kestrel.execution.batch import grouped_harvest_attempts
     from kestrel.integrations.kosmos_archive import new_run_dir, publish_run
     from kestrel.integrations.kosmos_monitor import (
         KosmosMonitor,
@@ -1782,9 +1984,15 @@ def kosmos_monitor(
             raise ValueError("Provide --state or --session-id and --project-id")
         require_monitor_caps(max_usd, max_wall_s)
         if complete_log_dir is None:
-            complete_log_dir = new_run_dir(
-                Path(RUNS_DIR), session_id=session_id, project_id=project_id, persona_id=persona_id
-            ) / "provider"
+            complete_log_dir = (
+                new_run_dir(
+                    Path(RUNS_DIR),
+                    session_id=session_id,
+                    project_id=project_id,
+                    persona_id=persona_id,
+                )
+                / "provider"
+            )
         monitor = KosmosMonitor.from_env(
             session_id=session_id,
             project_id=project_id,
@@ -1797,7 +2005,9 @@ def kosmos_monitor(
         )
         result = monitor.run()
         if (complete_log_dir / "manifest.json").is_file():
-            published = publish_run(Path(RUNS_DIR), complete_log_dir, mode="posthoc")
+            root = Path(RUNS_DIR)
+            scope = grouped_harvest_attempts(root, complete_log_dir) or root
+            published = publish_run(scope, complete_log_dir, mode="posthoc")
             typer.echo(f"run={published.parent}", err=True)
     except (ValueError, TypeError) as exc:
         raise typer.BadParameter(str(exc)) from None

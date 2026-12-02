@@ -1,0 +1,8 @@
+{
+  "status": "success",
+  "task_summary": "Synthetic child execution for the offline demo.",
+  "project_id": "demo-project",
+  "session_id": "demo-session",
+  "started_at": "2026-11-18T00:00:00+00:00",
+  "ended_at": "2026-11-18T00:00:12+00:00"
+}

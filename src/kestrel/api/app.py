@@ -38,7 +38,13 @@ from kestrel.api.events import EventBus, WorkspaceWatcher, next_event
 from kestrel.api.paths import UnsafePath, check_id
 from kestrel.api.protocol import api_event_adapter
 from kestrel.api.routes_reviews import routes as review_routes
-from kestrel.api.run_review import batch_group, batch_results, kosmos_records, run_review
+from kestrel.api.run_review import (
+    batch_group,
+    batch_results,
+    kosmos_records,
+    provider_group,
+    run_review,
+)
 from kestrel.api.schemas import API_VERSION, SUPPORTED_RUN_SCHEMAS
 from kestrel.api.service import ServiceError, WorkspaceService
 from kestrel.api.store import NotFound, RunStore, SchemaDrift
@@ -66,7 +72,7 @@ TOKEN_HEADER = "x-kestrel-token"
 class Settings:
     runs_dir: Path | None = None
     dev_origins: tuple[str, ...] = ()
-    workspace: Path | None = None  # default checkout workspace uses the checkout's runs/
+    workspace: Path | None = None  # default checkout workspace uses the checkout's results/
     allow_writes: bool = False
     actor: str | None = None  # read once at startup from ~/.kestrel/config.yaml
     csrf_token: str | None = None  # default: random per process
@@ -297,7 +303,7 @@ def create_app(settings: Settings) -> FastAPI:
                     "run_id": r["run_id"],
                     "label": f"{r['collection_mode']} · {directory.name[:8]}",
                     "kind": "provider run",
-                    "group": "/".join(directory.relative_to(store.root).parts[1:4]),
+                    "group": provider_group(directory.relative_to(store.root)),
                 }
                 for directory, r in records
             ],

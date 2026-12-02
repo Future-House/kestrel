@@ -37,7 +37,7 @@ from typing import Any
 
 import yaml
 
-from kestrel import __version__
+from kestrel import RESULTS_DIR, __version__
 from kestrel.benchmarks import Suite, load_suite
 from kestrel.designers import DesignContext, EvalDesigner, default_registry
 from kestrel.designers.base import DesignerUnavailable
@@ -249,7 +249,7 @@ def run_bench(
     designers: list[str] | None = None,
     split: str = "all",
     case_ids: list[str] | None = None,
-    runs_dir: str | Path = "runs",
+    runs_dir: str | Path = RESULTS_DIR,
     run_id: str | None = None,
     seed: int = 0,
     imports_dir: str | Path | None = None,
@@ -477,7 +477,7 @@ def run_bench(
     return run_dir
 
 
-def resolve_run_dir(run: str, runs_dir: str | Path = "runs") -> Path:
+def resolve_run_dir(run: str, runs_dir: str | Path = RESULTS_DIR) -> Path:
     p = Path(run)
     if (p / "run.json").exists():
         return p

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from kestrel.api.paths import UnsafePath, check_id
 from kestrel.api.store import MAX_FILE_BYTES, NotFound, RunStore, SchemaDrift
 from kestrel.api.usage import _Harvest, _mapping, _read, _snapshot
+from kestrel.execution.batch import GROUPED_RUN_GLOB
 from kestrel.integrations.execution_graph import build_execution_graph
 from kestrel.integrations.kosmos_archive import SCHEMA as KOSMOS_RUN_SCHEMA
 from kestrel.models.batch import BatchItem, BatchRun
@@ -107,9 +108,7 @@ def _tool_call_activity(messages: list, message_id: str) -> list[dict]:
     fn = call.get("function") if isinstance(call.get("function"), dict) else {}
     name = call.get("name") or fn.get("name")
     args = call.get("arguments", fn.get("arguments"))
-    item = _activity_item(
-        "tool_call", _clip(args), name=name if isinstance(name, str) else None
-    )
+    item = _activity_item("tool_call", _clip(args), name=name if isinstance(name, str) else None)
     return [item] if item else []
 
 
@@ -155,40 +154,70 @@ def _attach_harvest(
         return None
 
 
+def batch_result_location(path: str) -> tuple[str, Path] | None:
+    """Decode the managed result path into its catalog key and batch directory."""
+    parts = Path(path).parts
+    if len(parts) == 3 and parts[0] == "batches":
+        scope, directory = parts[1:2], Path(*parts[:-1])
+    elif len(parts) == 8 and parts[::2] == ("projects", "experiments", "runs", "attempts"):
+        scope, directory = parts[1:6:2], Path(*parts[:-2])
+    else:
+        return None
+    if not parts[-1].endswith(".json") or parts[-1] == "batch.json":
+        return None
+    try:
+        stem = check_id(parts[-1][:-5], "batch result stem")
+        return ":".join(("batch", *(check_id(x, "batch scope") for x in scope), stem)), directory
+    except UnsafePath:
+        return None
+
+
 def batch_results(
     root: Path | None, run_id: str | None = None
 ) -> Iterator[tuple[str, str, BatchItem, AgentRunResult]]:
     """Recognize executed batch items, without following stored paths or accepting harvests."""
-    if root is None or not (root / "batches").is_dir() or (root / "batches").is_symlink():
+    if root is None:
         return
-    for directory in sorted((root / "batches").iterdir()):
+    catalogs = [(p, False) for p in root.glob("batches/*")]
+    catalogs.extend((p, True) for p in root.glob(GROUPED_RUN_GLOB))
+    for directory, grouped in sorted(catalogs):
+        if directory.resolve() != directory.absolute():
+            continue
+        relative = directory.relative_to(root)
+        scope = relative.parts[1:6:2] if grouped else (directory.name,)
+        if run_id is not None and not run_id.startswith(":".join(("batch", *scope, ""))):
+            continue
         try:
-            folder = check_id(directory.name, "batch directory")
-            if run_id is not None and not run_id.startswith(f"batch:{folder}:"):
-                continue
-            batch = BatchRun.model_validate(_read(root, "batches", folder, "batch.json"))
+            batch = BatchRun.model_validate(_read(root, *relative.parts, "batch.json"))
         except (UnsafePath, ValidationError):
             continue
+        results_dir = relative / "attempts" if grouped else relative
         names = Counter(Path(i.result_path).name for i in batch.items if i.result_path)
         for item in batch.items:
             if not item.result_path or item.status.startswith("skipped_"):
                 continue
             try:
                 name = check_id(Path(item.result_path).name, "batch result file")
-                key = f"batch:{folder}:{name.removesuffix('.json')}"
-                if names[name] != 1 or not name.endswith(".json") or name == "batch.json":
+                path = (results_dir / name).as_posix()
+                location = batch_result_location(path)
+                if names[name] != 1 or location is None:
                     continue
+                key, _ = location
                 if run_id is not None and key != run_id:
                     continue
-                result = AgentRunResult.model_validate(_read(root, "batches", folder, name))
+                result = AgentRunResult.model_validate(_read(root, *results_dir.parts, name))
             except (UnsafePath, ValidationError):
                 continue
             if (result.artifact_id, result.status.value) == (item.artifact_id, item.status):
-                yield key, f"batches/{folder}/{name}", item, result
+                yield key, path, item, result
 
 
 def kosmos_records(root: Path, run_id: str | None = None) -> Iterator[tuple[Path, dict]]:
-    for path in sorted(root.glob("kosmos/*/*/*/*/run.json")):
+    suffix = "kosmos/*/*/*/*/run.json"
+    paths = [*root.glob(suffix), *root.glob(f"{GROUPED_RUN_GLOB}/attempts/{suffix}")]
+    for path in sorted(paths):
+        if path.resolve() != path.absolute():
+            continue
         folder = path.parent
         key = f"kosmos:{folder.name}"
         if run_id is not None and key != run_id:
@@ -204,14 +233,19 @@ def kosmos_records(root: Path, run_id: str | None = None) -> Iterator[tuple[Path
             and record.get("collection_mode") in ("live", "posthoc", "unknown")
             and record.get("session_id")
             and all(record.get(k) == manifest.get(k) for k in fields)
-            and folder.relative_to(root).parts[1:4]
+            and folder.relative_to(root).parts[-4:-1]
             == tuple(record.get(k) or "unknown" for k in fields)
         ):
             yield folder, record
 
 
+def provider_group(directory: Path) -> str:
+    parts = directory.parts
+    return "/".join(parts[1:6:2] if parts[0] == "projects" else parts[-4:-1])
+
+
 def batch_group(key: str, case_id: str | None) -> str:
-    _, folder, _ = key.split(":")
+    folder = "/".join(key.split(":")[1:-1])
     if case_id is not None:
         try:
             return f"{folder}/{check_id(case_id, 'case id')}"
@@ -414,7 +448,8 @@ def run_review(store: RunStore, run_id: str, harvest_root: Path | None) -> dict:
 
     if batch_result is not None:
         _, path, item, result = batch_result
-        source = f"{Path(path).parent.as_posix()}/batch.json"
+        _, directory = batch_result_location(path)
+        source = (directory / "batch.json").as_posix()
         data = result.model_dump(mode="json")
         root = node(
             _id("run"),
@@ -532,9 +567,7 @@ def run_review(store: RunStore, run_id: str, harvest_root: Path | None) -> dict:
                 metrics=metrics,
                 status="result files unavailable" if unavailable else outcome.get("status"),
                 activity=[
-                    item
-                    for item in [_activity_item("note", _clip(outcome.get("reason")))]
-                    if item
+                    item for item in [_activity_item("note", _clip(outcome.get("reason")))] if item
                 ],
             )
             if loaded is None:

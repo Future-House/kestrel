@@ -19,6 +19,7 @@ from tests.test_edison_aut import FakeEdison, _agent, _artifact
 from tests.test_kosmos_logs import SESSION, FakeKosmos, kosmos_test_artifact
 from tests.test_kosmos_logs import _agent as _kosmos_agent
 
+DSN = "postgresql://reader:test-secret@127.0.0.1:5434/usage"
 EXECUTION = "11111111-1111-1111-1111-111111111111"
 CHILD = "22222222-2222-2222-2222-222222222222"
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -154,20 +155,122 @@ def test_no_dsn_is_a_safe_error(monkeypatch):
         SqlUsageCollector().collect(UsageQuery(execution_id=EXECUTION))
 
 
-def test_postgres_reader_bounds_parameterized_query_in_read_only_transaction(monkeypatch):
+@pytest.mark.parametrize(
+    ("kind", "dsn", "driver_error", "message"),
+    [
+        ("missing DSN", None, None, "Set KESTREL_SQL_DSN"),
+        ("missing driver", DSN, None, "Install 'fhkestrel[sql]'"),
+        ("malformed DSN", "postgresql://reader:test-secret@[", None, "Malformed KESTREL_SQL_DSN"),
+        ("refused", DSN, "Connection refused", "Check the configured host, port, and listener"),
+        (
+            "proxy accepts then drops",
+            DSN,
+            "server closed the connection unexpectedly",
+            "check the proxy logs for this attempt",
+        ),
+        ("login rejected", DSN, "rejected", "PostgreSQL login was rejected"),
+        (
+            "login rejected without SQLSTATE",
+            DSN,
+            'FATAL:  password authentication failed for user "reader"',
+            "PostgreSQL login was rejected",
+        ),
+    ],
+)
+def test_cli_reports_safe_startup_errors(monkeypatch, kind, dsn, driver_error, message):
+    class DriverError(RuntimeError):
+        sqlstate = "28P01" if kind == "login rejected" else None
+
+    def parse(value):
+        if kind == "malformed DSN":
+            raise DriverError(value)
+
+    def connect(*_args, **_kwargs):
+        assert driver_error is not None, "Invalid configuration should not connect."
+        raise DriverError(f"connection failed ({dsn}): {driver_error}")
+
+    driver = SimpleNamespace(
+        Error=DriverError,
+        conninfo=SimpleNamespace(conninfo_to_dict=parse),
+        connect=connect,
+        sql=SimpleNamespace(SQL=str, Literal=repr),
+    )
+    monkeypatch.setitem(sys.modules, "psycopg", None if kind == "missing driver" else driver)
+    if dsn is None:
+        monkeypatch.delenv(sql_usage.DSN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(sql_usage.DSN_ENV, dsn)
+    result = CliRunner().invoke(app, ["runs", "sql-usage", EXECUTION])
+    assert result.exit_code == 1
+    assert message in result.stderr
+    assert "test-secret" not in result.output
+    assert "application-default login" not in result.output
+    if kind == "proxy accepts then drops":
+        assert "cannot distinguish" in result.stderr
+        assert "cloud authentication or authorization" in result.stderr
+
+
+@pytest.fixture
+def fake_postgres(monkeypatch):
+    def install(execute):
+        def connect(dsn, *, autocommit, connect_timeout):
+            assert dsn == DSN and autocommit and connect_timeout == 5
+            return nullcontext(SimpleNamespace(execute=execute))
+
+        driver = SimpleNamespace(
+            Error=RuntimeError,
+            conninfo=SimpleNamespace(conninfo_to_dict=lambda _: {}),
+            connect=connect,
+            sql=SimpleNamespace(SQL=str, Literal=repr),
+        )
+        monkeypatch.setitem(sys.modules, "psycopg", driver)
+        monkeypatch.setenv(sql_usage.DSN_ENV, DSN)
+
+    return install
+
+
+@pytest.mark.parametrize("status", [(True, True), (False, True), (True, False)])
+def test_sql_usage_preflight_checks_replica_without_reading_events(fake_postgres, status):
+    statements = []
+
+    def execute(query):
+        statements.append(query)
+        assert "job_events" not in query
+        if query.startswith("SELECT"):
+            assert "pg_is_in_recovery()" in query and "transaction_read_only" in query
+            return SimpleNamespace(fetchone=lambda: status)
+
+    fake_postgres(execute)
+    result = CliRunner().invoke(app, ["runs", "sql-usage-check"])
+    assert statements[0] == "BEGIN TRANSACTION READ ONLY"
+    if status == (True, True):
+        assert result.exit_code == 0
+        assert "PostgreSQL connection verified" in result.stdout
+        assert statements[-1] == "ROLLBACK"
+    else:
+        assert result.exit_code == 1
+        assert "requires recovery mode and a read-only transaction" in result.stderr
+
+
+def test_query_failure_is_distinct_from_startup_failure(fake_postgres):
+    def execute(query, params=None):
+        if "job_events" in query:
+            raise RuntimeError(f"query details: {DSN}")
+
+    fake_postgres(execute)
+    result = CliRunner().invoke(app, ["runs", "sql-usage", EXECUTION])
+    assert result.exit_code == 1
+    assert result.stderr.strip() == "SQL usage query failed after connecting to PostgreSQL."
+
+
+def test_postgres_reader_bounds_parameterized_query_in_read_only_transaction(fake_postgres):
     commands = []
 
     def execute(query, params=None):
         commands.append((query.strip(), params))
         return SimpleNamespace(fetchall=list)
 
-    driver = SimpleNamespace(
-        Error=RuntimeError,
-        connect=lambda *_args, **_kwargs: nullcontext(SimpleNamespace(execute=execute)),
-        sql=SimpleNamespace(SQL=str, Literal=repr),
-    )
-    monkeypatch.setitem(sys.modules, "psycopg", driver)
-    monkeypatch.setenv(sql_usage.DSN_ENV, "unused-by-fake-driver")
+    fake_postgres(execute)
     assert sql_usage.PostgresUsageReader().read_events(EXECUTION, "SESSION", limit=10_001) == []
     assert commands[:2] == [
         ("BEGIN TRANSACTION READ ONLY", None),

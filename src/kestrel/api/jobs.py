@@ -1,7 +1,7 @@
 """Local background runs (offline only): pre-flight, launch as a subprocess, status, log, cancel.
 
 Each job is ``kestrel bench run`` in a child process (own session, so cancel can stop the whole
-group) writing ``<workspace>/runs/<run_id>/status.json`` (``kestrel.job_status/v1``:
+group) writing ``<results-root>/<run_id>/status.json`` (``kestrel.job_status/v1``:
 queued/running/done/failed/cancelled, pid, log path) and ``job.log`` next to the run it produces.
 No remote jobs, no queue: one job at a time. The API refuses paid or networked designers;
 use the CLI with ``--allow-paid-api`` and an approved budget for those runs.

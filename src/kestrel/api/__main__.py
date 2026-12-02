@@ -1,4 +1,4 @@
-"""``python -m kestrel.api --runs-dir runs``: serve the local API read-only by default.
+"""``python -m kestrel.api``: serve the local API read-only by default.
 
 Binds to loopback only; non-loopback hosts are refused (there is no override).
 """
@@ -10,6 +10,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from kestrel import RESULTS_DIR
+
 LOOPBACK_BIND = ("127.0.0.1", "::1", "localhost")
 DEFAULT_PORT = 8765
 
@@ -18,7 +20,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="python -m kestrel.api", description="Kestrel local API (read-only by default)."
     )
-    p.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    p.add_argument("--runs-dir", type=Path, default=Path(RESULTS_DIR))
     p.add_argument(
         "--kosmos-logs-dir", type=Path, help="Local Kosmos harvests and indexed batch results."
     )

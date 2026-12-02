@@ -9,11 +9,8 @@ build/
 .pytest_cache/
 # Kestrel run outputs (may contain agent outputs; never commit by default)
 .kestrel/
-/runs/*
-!/runs/batches/
-/runs/batches/*
-!/runs/batches/demo-synthetic/
-!/runs/batches/demo-synthetic/**
+/results/
+/runs/
 /proposals/
 
 # Secrets (API keys); never commit

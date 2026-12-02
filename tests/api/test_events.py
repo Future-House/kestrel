@@ -74,7 +74,7 @@ def test_hidden_and_non_tracked_files_ignored(
 
 
 def test_job_status_events(watcher: WorkspaceWatcher, workspace_dir: Path) -> None:
-    d = workspace_dir / "runs" / "r1"
+    d = workspace_dir / "results" / "r1"
     d.mkdir()
     (d / "status.json").write_text(json.dumps({"state": "queued"}))
     assert watcher.scan_once() == [{"type": "job_status", "run_id": "r1", "state": "queued"}]

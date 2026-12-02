@@ -770,18 +770,20 @@ variant set + approval log, metric profile, pre-registration, `suite.yaml` under
 ### 12.1 Run catalog and review projections [built, offline fixtures]
 
 `GET /api/run-catalog` lists benchmarks and validated batch and Kosmos records under the
-configured roots. `runs/batches/demo-synthetic/` is a bundled synthetic batch result.
+configured roots. The synthetic catalog fixture under `tests/fixtures/run_catalog/`
+verifies batch and trace projection without placing synthetic results in the default catalog.
 The declared case and designer identifiers describe planned benchmark work. Agent results,
 per-task grades, and provider trace nodes describe observations. `kestrel.run_review/v1` is a
 bounded projection for inspection; use the canonical records and full review evidence to
 support scientific claims.
 
 A task can attach a Kosmos graph through its recorded `kosmos_complete_log_index`.
-The API accepts the recorded location only inside `runs/` or the configured harvest root, rejects symlink
+The API accepts the recorded location only inside `results/` or the configured harvest root, rejects symlink
 aliases, and requires the task and harvest manifest to agree on `session_id` and `project_id`.
 An attachment is evidence about an existing Kestrel run. A Kosmos catalog entry uses a
-`kestrel.kosmos_run/v1` record under `runs/kosmos/<persona>/<project>/<session>/<run-id>/`,
-whose provider IDs must match the sibling `provider/manifest.json`. Live and post-hoc entries
+`kestrel.kosmos_run/v1` record under the acquisition's `attempts/kosmos/`, or under `results/kosmos/`
+for an ungrouped capture. The suffix `<persona>/<project>/<session>/<run-id>/` encodes
+provider IDs that must match those in `provider/manifest.json`. Live and post-hoc entries
 share this layout, with optional evaluation data. The catalog also reads legacy `batches/*/batch.json`
 indexes and matches result files beside the index by basename, artifact ID, and status. The
 catalog has no attestation mechanism; recognition of a supported record is not authentication.
@@ -927,6 +929,12 @@ those exact parameters before spawning.
 `AgentRunResult`, `BatchRun`, review records, and metric results from Python or the CLI.
 `kestrel bench report` renders Markdown. `kestrel review export` writes a review XLSX and its
 selected evidence in a ZIP; it is a review instrument, not a general spreadsheet export.
+[Grouped unattended acquisition](usage.md#grouped-unattended-acquisition-built-offline-tested)
+uses a scientific project, experiment, and run hierarchy for new `run-agent` runs.
+The catalog reads that hierarchy alongside legacy batches. A one-task stage can require a
+validated handoff before it counts toward an acquisition target. Opt-in replacements
+preserve attempt order and stop on uncertain dispatch or budget outcomes.
+
 
 **Planned, optional adapters.** Build analysis on the existing Python models and functions so
 CLI exports, figures, and reports share the same scientific definitions:

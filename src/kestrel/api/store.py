@@ -105,6 +105,8 @@ class RunStore:
         for d in sorted(self.root.iterdir()):
             if not d.is_dir() or d.is_symlink() or not d.name or not _safe(d.name):
                 continue
+            if d.name in {"projects", "batches", "kosmos"} and not (d / "run.json").is_file():
+                continue  # Acquisition catalogs are indexed separately from benchmark runs.
             out.append(self._summary(d))
         return sorted(out, key=lambda s: (s.created or "", s.run_id), reverse=True)
 

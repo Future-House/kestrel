@@ -1,0 +1,15 @@
+{
+  "execution_id": "demo-session",
+  "cost_usd": 1.25,
+  "input_token_count": 1000,
+  "completion_token_count": 200,
+  "executions": [
+    {
+      "execution_id": "demo-exec-1",
+      "execution_type": "trajectory",
+      "cost_usd": 0.4,
+      "input_token_count": 300,
+      "completion_token_count": 80
+    }
+  ]
+}

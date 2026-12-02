@@ -410,8 +410,7 @@ def test_model_results_use_same_rubric_and_keep_failures_separate(runs_dir, evid
 
 
 def test_api_and_cli_share_workbook_confirmation(runs_dir, workspace_dir, tmp_path):
-    # This local workspace points at its own runs/; copy the fixture through its writer.
-    write_run(workspace_dir / "runs", RUN)
+    write_run(workspace_dir / "results", RUN)
     review_path = f"/api/runs/{RUN}/expert-review"
     with TestClient(create_app(Settings(runs_dir=runs_dir)), base_url="http://localhost") as client:
         assert client.post(f"{review_path}/export", json={"rubric": RUBRIC}).status_code == 405
@@ -476,7 +475,7 @@ def test_api_and_cli_share_workbook_confirmation(runs_dir, workspace_dir, tmp_pa
                 "import",
                 str(file),
                 "--runs-dir",
-                str(workspace_dir / "runs"),
+                str(workspace_dir / "results"),
                 "--confirm",
                 preview["confirmation"],
             ],
@@ -504,7 +503,7 @@ def test_api_and_cli_share_workbook_confirmation(runs_dir, workspace_dir, tmp_pa
 @pytest.fixture
 def browser_client(workspace_dir, runs_dir, evidence, monkeypatch, request):
     monkeypatch.setattr("kestrel.api.routes_reviews.getuser", lambda: "machine-reviewer")
-    root = workspace_dir / "runs"
+    root = workspace_dir / "results"
     copytree(runs_dir, root, dirs_exist_ok=True, symlinks=True)
     settings = Settings(
         workspace=workspace_dir, allow_writes=True, csrf_token="test-token",

@@ -150,7 +150,7 @@ async def test_workspace_mode_omits_designer_tools_and_design_view(workspace_dir
 
 
 async def test_workspace_chat_reads_run_and_drafts_with_permission(workspace_dir: Path) -> None:
-    source = "runs/offline/report.md"
+    source = "results/offline/report.md"
     report = workspace_dir / source
     report.parent.mkdir()
     report.write_text("# Offline report")
@@ -335,7 +335,7 @@ async def test_simple_agent_conversation_and_workspace_tasks(
             return Message(role="assistant", content="pong")
         if len(seen) == 2:
             return ToolRequestMessage(
-                tool_calls=[ToolCall.from_name("read", path="runs/offline/report.md")]
+                tool_calls=[ToolCall.from_name("read", path="results/offline/report.md")]
             )
         if len(seen) == 3:
             assert (
@@ -352,7 +352,7 @@ async def test_simple_agent_conversation_and_workspace_tasks(
         return Message(role="assistant", content="Drafted follow-up")
 
     monkeypatch.setattr(LLMCallOp, "forward", completion)
-    report = workspace_dir / "runs/offline/report.md"
+    report = workspace_dir / "results/offline/report.md"
     report.parent.mkdir()
     report.write_text("# Offline report")
     eng = LdpChatEngine(make_live_agent("claude-sonnet-4-6", "workspace prompt"), live=False)

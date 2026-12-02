@@ -25,7 +25,7 @@ def fake(script: str):
     """Command factory running ``python -c script`` in place of ``kestrel bench run``."""
 
     def make(suite_dir, run_id, designers, split, prereg):
-        return [sys.executable, "-c", script, str(suite_dir.parent.parent / "runs" / run_id)]
+        return [sys.executable, "-c", script, str(suite_dir.parent.parent / "results" / run_id)]
 
     return make
 
@@ -90,7 +90,7 @@ def test_launch_done_with_status_and_log(mgr: JobManager, workspace_dir: Path) -
     final = mgr.status("r1")
     assert final.exit_code == 0 and final.finished and final.error is None
     assert "working" in mgr.log_tail("r1")["text"]
-    raw = json.loads((workspace_dir / "runs/r1/status.json").read_text())
+    raw = json.loads((workspace_dir / "results/r1/status.json").read_text())
     assert raw["schema_version"] == "kestrel.job_status/v1" and raw["state"] == "done"
     assert "--allow-paid-api" not in raw["command"]
 
@@ -150,7 +150,7 @@ def test_refuses_paid_and_networked_designers(mgr: JobManager, workspace_dir: Pa
     m = JobManager(Workspace(workspace_dir), registry={"paid": Paid()}, command_factory=fake(OK))
     with pytest.raises(JobError, match="needs network/paid API"):
         m.launch("bench", ["paid"], run_id="x1")
-    assert not (workspace_dir / "runs" / "x1").exists()  # nothing created
+    assert not (workspace_dir / "results" / "x1").exists()  # nothing created
 
 
 @pytest.mark.parametrize("bad", ["../x", "a/b", ".hidden", ""])
@@ -160,7 +160,7 @@ def test_run_id_is_validated(mgr: JobManager, bad: str) -> None:
 
 
 def test_stale_running_status_becomes_failed(mgr: JobManager, workspace_dir: Path) -> None:
-    d = workspace_dir / "runs" / "ghost"
+    d = workspace_dir / "results" / "ghost"
     d.mkdir()
     (d / "status.json").write_text(
         json.dumps(
@@ -184,7 +184,7 @@ def test_stale_running_status_becomes_failed(mgr: JobManager, workspace_dir: Pat
 
 
 def test_only_own_processes_can_be_cancelled(mgr: JobManager, workspace_dir: Path) -> None:
-    d = workspace_dir / "runs" / "foreign"
+    d = workspace_dir / "results" / "foreign"
     d.mkdir()
     (d / "status.json").write_text(
         json.dumps(
@@ -216,7 +216,7 @@ def test_env_is_scrubbed() -> None:
 def test_log_tail_is_bounded(mgr: JobManager, workspace_dir: Path) -> None:
     mgr.launch("bench", ["deterministic-template"], run_id="r7")
     wait_state(mgr, "r7", {"done", "failed"})
-    (workspace_dir / "runs/r7/job.log").write_text("x" * 200_000)
+    (workspace_dir / "results/r7/job.log").write_text("x" * 200_000)
     t = mgr.log_tail("r7", max_bytes=10**9)
     assert len(t["text"]) <= 64 * 1024 and t["truncated"] is True and t["size"] == 200_000
 
@@ -226,10 +226,10 @@ def test_real_offline_bench_run(workspace_dir: Path) -> None:
     m = JobManager(Workspace(workspace_dir))
     m.launch("bench", ["deterministic-template"], run_id="real", split="dev")
     assert wait_state(m, "real", {"done", "failed"}, timeout=120) == "done", m.log_tail("real")
-    assert (workspace_dir / "runs/real/run.json").is_file()
+    assert (workspace_dir / "results/real/run.json").is_file()
     from kestrel.api.store import RunStore
 
-    assert [r.run_id for r in RunStore(workspace_dir / "runs").list_runs()] == ["real"]
+    assert [r.run_id for r in RunStore(workspace_dir / "results").list_runs()] == ["real"]
 
 
 # ------------------------------------------------------------------ HTTP

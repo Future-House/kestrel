@@ -301,6 +301,8 @@ async def arun_artifact(
         results = list(await asyncio.gather(*(one(t) for t in artifact.tasks)))
     else:
         results = []
+        scoped_wall = hasattr(agent, "last_session_elapsed_s")
+        excluded_wall_s = 0.0
         for task in artifact.tasks:
             if watch_requested or skip_remaining:
                 why = (
@@ -316,18 +318,22 @@ async def arun_artifact(
                     )
                 )
                 continue
+            task_start = clock() if scoped_wall else None
             results.append(await _grade_one(agent, task))
             _run_complete_log(agent, log_dest)
             if (results[-1].detail or "").startswith("incomplete:"):
                 skip_remaining = True
             if budget is None:
                 continue
-            elapsed = clock() - t0
-            # Timing-only snapshot for the watch; provider collect happens once at the end.
+            now = clock()
+            session_elapsed = getattr(agent, "last_session_elapsed_s", None)
+            if task_start is not None and session_elapsed is not None:
+                # The session wall limit excludes provider setup and log collection.
+                excluded_wall_s += max(0.0, now - task_start - session_elapsed)
             wall = wall_clock_snapshot(
                 started_at=started_at,
                 ended_at=dt.datetime.now(dt.UTC).isoformat(),
-                elapsed_seconds=elapsed,
+                elapsed_seconds=now - t0 - excluded_wall_s,
                 query=_agent_query(agent),
             )
             mid = _collect(collector, _agent_query(agent))

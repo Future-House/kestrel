@@ -8,7 +8,7 @@ Layout (``kestrel workspace init``)::
       AGENTS.md               # instructions for a coding agent working here (chat engine)
       suites/<suite_id>/      # suite.yaml, cases/, agents/, variants/, pools/, experts/
       profiles/  preregistrations/
-      runs/<run_id>/          # immutable run records (+ status.json for background jobs)
+      results/<run_id>/       # immutable run records (+ status.json for background jobs)
       uploads/                # scientist-attached files for workspace chat
       .kestrel/history/       # content-addressed snapshots (see kestrel.api.history)
       .kestrel/chat/          # archived chat exports (not readable by the assistant)
@@ -29,6 +29,7 @@ from typing import Any
 import yaml
 from pydantic import Field, ValidationError
 
+from kestrel import RESULTS_DIR
 from kestrel.api.files import atomic_write_bytes, atomic_write_text
 from kestrel.api.paths import SAFE_ID, UnsafePath, check_id, resolve_inside
 from kestrel.models.common import StrictModel
@@ -40,7 +41,7 @@ SUBDIRS = (
     "suites",
     "profiles",
     "preregistrations",
-    "runs",
+    RESULTS_DIR,
     "uploads",
     ".kestrel/history",
     ".kestrel/chat",
@@ -206,9 +207,14 @@ class Workspace:
     @property
     def runs_dir(self) -> Path:
         checkout = kestrel_checkout_root(self.root)
-        if checkout is not None and self.root == checkout / DEFAULT_WORKSPACE:
-            return checkout / "runs"
-        return self.root / "runs"
+        root = (
+            checkout
+            if checkout is not None and self.root == checkout / DEFAULT_WORKSPACE
+            else self.root
+        )
+        results = root / RESULTS_DIR
+        legacy = root / "runs"
+        return legacy if not results.exists() and legacy.is_dir() else results
 
     @property
     def kestrel_dir(self) -> Path:

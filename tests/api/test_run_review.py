@@ -11,8 +11,8 @@ from kestrel.models.batch import BatchItem, BatchRun
 from .conftest import make_agent_run
 
 
-def test_shipped_synthetic_demo_is_browsable():
-    runs = Path(__file__).resolve().parents[2] / "runs"
+def test_synthetic_catalog_fixture_is_browsable():
+    runs = Path(__file__).resolve().parents[1] / "fixtures" / "run_catalog"
     with TestClient(create_app(Settings(runs_dir=runs)), base_url="http://localhost") as client:
         catalog = client.get("/api/run-catalog").json()["runs"]
         assert any(run["run_id"] == "batch:demo-synthetic:demo-synthetic" for run in catalog)

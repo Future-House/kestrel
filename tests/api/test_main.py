@@ -18,7 +18,7 @@ from kestrel.api.__main__ import parse_args
 
 
 def test_defaults_bind_loopback() -> None:
-    assert parse_args([]).runs_dir == Path("runs")
+    assert parse_args([]).runs_dir == Path("results")
     args = parse_args(["--runs-dir", "x"])
     assert args.host == "127.0.0.1"
     assert args.runs_dir == Path("x")

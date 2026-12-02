@@ -25,6 +25,7 @@ from kestrel.execution.attachments import (
     upload_attachments,
 )
 from kestrel.execution.runner import AgentIncomplete
+from kestrel.execution.splice_freeze import HandoffSpec, select_splice_handoff
 from kestrel.integrations.edison import (
     _status,
     render_edison_query,
@@ -42,6 +43,7 @@ from kestrel.integrations.kosmos_logs import (
     harvest_kosmos_session,
     list_project_tasks,
     posted_session_and_project_usd,
+    project_entry_names,
     uuid_or_str,
     write_json,
 )
@@ -124,12 +126,18 @@ def _tool_call_arguments(item: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _message_dict(msg: Any) -> dict[str, Any]:
+    return msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
+
+
+def _conversation_messages(conv: Any) -> list[Any]:
+    msgs = conv.get("messages") if isinstance(conv, dict) else getattr(conv, "messages", None)
+    return list(msgs or [])
+
+
 def _last_send_message_call(conv: Any) -> dict[str, Any] | None:
-    msgs = getattr(conv, "messages", None) if conv is not None else None
-    if msgs is None and isinstance(conv, dict):
-        msgs = conv.get("messages")
-    for msg in reversed(list(msgs or [])):
-        data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
+    for msg in reversed(_conversation_messages(conv)):
+        data = _message_dict(msg)
         if data.get("role") == "tool":
             continue
         for item in data.get("tool_calls") or []:
@@ -154,6 +162,18 @@ def app_channel_waiting(conv: Any) -> bool:
         return False
     wait = args.get("wait")
     return wait is not False and str(wait).lower() not in {"false", "0"}
+
+
+def _acknowledged_app_gate(conv: Any) -> str | None:
+    if not app_channel_waiting(conv):
+        return None
+    gate = (_last_send_message_call(conv) or {}).get("id")
+    if gate and any(
+        msg.get("role") == "tool" and msg.get("tool_call_id") == gate
+        for msg in map(_message_dict, _conversation_messages(conv))
+    ):
+        return str(gate)
+    return None
 
 
 def app_channel_display_text(conv: Any, *, n: int = 240) -> str:
@@ -300,6 +320,7 @@ class KosmosAgentUnderTest:
         attachment_bases: Any = None,
         span_vocab: SpanVocab | list[str] | None = None,
         span_addendum: bool = False,
+        required_handoff: HandoffSpec | None = None,
         sleep: Any = None,
         monotonic: Any = None,
     ):
@@ -338,6 +359,7 @@ class KosmosAgentUnderTest:
         self.attachments = list(attachments or [])
         self.attachment_bases = [Path(b) for b in (attachment_bases or [])]
         self.span_addendum = bool(span_addendum)
+        self.required_handoff = required_handoff
         self._uploaded: list[dict[str, Any]] = []
         self._send_meta: dict[str, Any] = {}
         self._n_user_sends = 0
@@ -355,6 +377,11 @@ class KosmosAgentUnderTest:
         self._last_sql_usage: UsageSnapshot | None = None
         self.last_session_id: str | None = None
         self.last_manifest: dict[str, Any] | None = None
+        self.last_session_elapsed_s: float | None = None
+        self._final_harvest: tuple[str, Path] | None = None
+        self.setup_timed_out_before_dispatch = False
+        self._launch_steps: list[dict[str, str]] = []
+        self._dispatch_attempted = False
         self._id_extra: dict[str, Any] = {}
         self._cancel_attempts: list[dict[str, Any]] = []
         self._stop_reason: str | None = None
@@ -707,6 +734,8 @@ class KosmosAgentUnderTest:
         """Harvest the last session into ``dest``. Safe to call more than once."""
         dest = Path(dest)
         self.complete_log_dir = dest
+        if self._final_harvest == (self.last_session_id, dest.resolve()):
+            return
         if not self.last_session_id:
             if (dest / MONITOR_STATE_NAME).exists() or (dest / "manifest.json").exists():
                 return
@@ -798,14 +827,43 @@ class KosmosAgentUnderTest:
             }
         )
 
+    def _launch_step(self, operation: str, fn, *args, **kwargs):
+        assert self.complete_log_dir is not None
+        receipt = self.complete_log_dir / "launch.json"
+        step = {"operation": operation, "status": "started"}
+        self._launch_steps.append(step)
+        if operation == "send_chat_message":
+            self._dispatch_attempted = True
+        journal = {"steps": self._launch_steps, "dispatch_attempted": self._dispatch_attempted}
+        write_json(receipt, journal)
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            if not self._dispatch_attempted:
+                self.setup_timed_out_before_dispatch = isinstance(exc, TimeoutError)
+                if not self.setup_timed_out_before_dispatch:
+                    # The Edison SDK uses httpx; it is optional for offline Kestrel.
+                    with contextlib.suppress(ImportError):
+                        from httpx import TimeoutException
+
+                        self.setup_timed_out_before_dispatch = isinstance(exc, TimeoutException)
+            step.update(status="error", error_type=type(exc).__name__)
+            write_json(receipt, journal)
+            raise
+        step["status"] = "returned"
+        write_json(receipt, journal)
+        return result
+
     def _ensure_project(self) -> str:
         if self.project_id:
             return self.project_id
         if not self.persona_id:
-            self.persona_id = ensure_persona(
-                self.client, name=self.persona_name, job_name=self.job_name
+            self.persona_id = self._launch_step(
+                "create_persona", ensure_persona, self.client,
+                name=self.persona_name, job_name=self.job_name,
             )
-        pid = self.client.create_project(
+        pid = self._launch_step(
+            "create_project", self.client.create_project,
             name=f"{self.persona_name}-project",
             persona_id=uuid_or_str(self.persona_id),
             description="Kestrel Kosmos watchdog live test (not a trait run).",
@@ -1062,6 +1120,10 @@ class KosmosAgentUnderTest:
             self._sleep(min(wait, remaining) if wait else 0.0)
 
     def run(self, task: TaskInput) -> AgentResponse:
+        self.last_session_elapsed_s = None
+        self.setup_timed_out_before_dispatch = False
+        self._launch_steps = []
+        self._dispatch_attempted = False
         if self.complete_log_dir is None:
             self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
         dest = self.complete_log_dir
@@ -1077,12 +1139,15 @@ class KosmosAgentUnderTest:
             bases=bases,
         )
         storage_ids = list(data_storage_ids_from_task(task))
-        if files:
-            self._uploaded = upload_attachments(self.client, project_id, files)
-            for rec in self._uploaded:
-                dsid = rec.get("data_storage_id")
-                if dsid:
-                    storage_ids.append(str(dsid))
+        for name, path in files:
+            self._uploaded.extend(self._launch_step(
+                f"upload_attachment:{name}", upload_attachments, self.client, project_id,
+                [(name, path)],
+            ))
+        for rec in self._uploaded:
+            dsid = rec.get("data_storage_id")
+            if dsid:
+                storage_ids.append(str(dsid))
         query = render_edison_query(task)
         path_in_query = any(
             str(path) in query or path.name in query for _, path in files if path.name
@@ -1105,7 +1170,7 @@ class KosmosAgentUnderTest:
         }
         if storage_ids:
             send_kw["data_storage_ids"] = storage_ids
-        sent = self.client.send_chat_message(**send_kw)
+        sent = self._launch_step("send_chat_message", self.client.send_chat_message, **send_kw)
         session_id = as_id(sent if isinstance(sent, (str, UUID)) else _field(sent, "session_id"))
         if not session_id:
             raise RuntimeError("send_chat_message returned no session_id")
@@ -1161,6 +1226,8 @@ class KosmosAgentUnderTest:
         deadline = started + self.timeout_s
         usage = None
         conv = None
+        handoff_validated = False
+        continued_gate = None
         bound = self._bind_watchdog_signals()
         try:
             while self._monotonic() < deadline:
@@ -1179,7 +1246,8 @@ class KosmosAgentUnderTest:
                         conv = None
                 elapsed = self._monotonic() - started
                 self._apply_structured_send_message_roles(conv)
-                self._maybe_continue_after_app_gate(conv)
+                if self.required_handoff is None:
+                    self._maybe_continue_after_app_gate(conv)
                 self._resolve_pending_roles(kids)
                 for kid in kids:
                     self._emit_unknown_child(kid)
@@ -1199,12 +1267,37 @@ class KosmosAgentUnderTest:
                 if self._budget_tripped(usage, elapsed, child_ids=list(statuses)):
                     self._cancel_inflight(usage, reason="budget_cap")
                     break
+                if self.required_handoff is not None:
+                    names = project_entry_names(self.client, project_id)
+                    if names is not None:
+                        selected = None
+                        if set(self.required_handoff.names) <= names:
+                            observed_at = self._monotonic()
+                            if observed_at >= deadline:
+                                self._cancel_inflight(usage, reason="timeout")
+                                break
+                            self.complete_log(dest)
+                            _, _, selected = select_splice_handoff(
+                                dest, **self.required_handoff.kwargs(session_id)
+                            )
+                        if selected is not None and all(s in _TERMINAL for s in statuses.values()):
+                            self.last_session_elapsed_s = observed_at - started
+                            handoff_validated = True
+                            break
+                        if selected is None and (gate := _acknowledged_app_gate(conv)):
+                            if self._maybe_continue_after_app_gate(conv):
+                                continued_gate = gate
+                            elif continued_gate is not None and continued_gate != gate:
+                                self._stop_reason = "handoff_blocked"
+                                break
                 if self.poll_interval_s:
                     remaining = deadline - self._monotonic()
                     if remaining > 0:
                         self._sleep(min(self.poll_interval_s, remaining))
             else:
                 self._cancel_inflight(usage, reason="timeout")
+            if self.last_session_elapsed_s is None:
+                self.last_session_elapsed_s = self._monotonic() - started
             self._wait_for_posted_usage()
             self._finish_harvest()
         except (Exception, KeyboardInterrupt):
@@ -1228,6 +1321,18 @@ class KosmosAgentUnderTest:
             mapped.metadata["usd_cap_reached"] = self._stop_reason == "budget_cap"
             mapped.metadata["cancel_n_attempts"] = len(self._cancel_attempts)
         mapped.trace = self._thin_trace(self.complete_log_dir)
+        if handoff_validated and self.required_handoff is not None:
+            _, _, selected = select_splice_handoff(dest, **self.required_handoff.kwargs(session_id))
+            if selected is not None:
+                self._save_watchdog_state(monitor_status="handoff_validated", final=True)
+                mapped.metadata["handoff_validated"] = True
+                return mapped
+            self._save_watchdog_state(monitor_status="incomplete", final=True)
+            raise AgentIncomplete("handoff changed during final harvest", response=mapped)
+        if self._stop_reason == "handoff_blocked":
+            self._save_watchdog_state(monitor_status="incomplete", final=True)
+            raise AgentIncomplete("handoff_blocked: another app gate after one continuation",
+                                  response=mapped)
         reason = (
             f"wall limit of {self.timeout_s}s reached" if self._stop_reason == "timeout"
             else f"watchdog stop requested ({self._stop_reason})"
@@ -1241,6 +1346,8 @@ class KosmosAgentUnderTest:
         self._refresh_usage()
         if self.complete_log_dir is not None:
             self.complete_log(self.complete_log_dir)
+            if self.last_session_id is not None:
+                self._final_harvest = (self.last_session_id, self.complete_log_dir.resolve())
 
     def _map_response(self, conv: Any) -> AgentResponse:
         if conv is not None:

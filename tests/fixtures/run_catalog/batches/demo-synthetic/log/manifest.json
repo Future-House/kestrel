@@ -1,0 +1,8 @@
+{
+  "persona_id": "demo-persona",
+  "project_id": "demo-project",
+  "session_id": "demo-session",
+  "status_codes": {
+    "usage_session": 200
+  }
+}

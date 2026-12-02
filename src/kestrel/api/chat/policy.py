@@ -12,15 +12,15 @@ inside the Pi process. Run Pi in a container before using it with real data.
 
 Modes
 -----
-``workspace`` (default): analyze recorded runs, read ``uploads/``, and write drafts under
+``workspace`` (default): analyze recorded results, read ``uploads/``, and write drafts under
 ``proposals/`` with approval; no bash and no eval-designer skill or CLI.
 ``design``: may read suites, AgentSpec, requests, profiles and the dev-only
-variant projection under ``.kestrel/design_view/``; may not read ``runs/``, raw variant files or
-logs (they contain held-out variants), or other ``.kestrel/`` internals; may propose (write new
-files) inside ``suites/``, ``profiles/``, ``preregistrations/``, each write behind a permission
+variant projection under ``.kestrel/design_view/``; may not read recorded results, raw variant
+files or logs (they contain held-out variants), or other ``.kestrel/`` internals. It may propose
+new files inside ``suites/``, ``profiles/``, ``preregistrations/``, each write behind a permission
 card; ``bash`` is limited to a few ``kestrel`` commands. Never: approvals, locks, ratings, paid
 runs.
-``analysis`` (explicit): read-only, may read ``runs/``; no writes, no bash.
+``analysis`` (explicit): read-only, may read recorded results; no writes, no bash.
 """
 
 from __future__ import annotations
@@ -181,9 +181,9 @@ def read_decision(policy: Policy, rel: str | None, what: str) -> Decision:
         if _is_design_view(rel) or rel == ".kestrel":
             return allow()
         return deny(f"{what}: Kestrel internals (.kestrel/) are not readable by the assistant")
-    if policy.mode == "design" and (rel == "runs" or rel.startswith("runs/")):
+    if policy.mode == "design" and rel.split("/", 1)[0] in {"results", "runs"}:
         return deny(
-            f"{what}: runs/ is not readable while designing an evaluation "
+            f"{what}: {rel.split('/', 1)[0]}/ is not readable while designing an evaluation "
             "(the assistant must not see results). Analysis mode is a separate session."
         )
     if policy.mode != "analysis" and (_is_variants_area(rel) or _is_log(rel)):
@@ -197,12 +197,11 @@ def read_decision(policy: Policy, rel: str | None, what: str) -> Decision:
             "suites",
             "profiles",
             "preregistrations",
+            "results",
             "runs",
             "proposals",
             "uploads",
-        ) or any(
-            part.startswith(".") for part in parts
-        ):
+        ) or any(part.startswith(".") for part in parts):
             return deny(f"{what}: path is outside the workspace chat read scope")
     return allow()
 
@@ -360,7 +359,9 @@ def decide(policy: Policy, tool: str, tool_input: dict[str, Any]) -> Decision:
     return deny(f"tool {tool!r} is not available to the assistant")
 
 
-_REDACT_DESIGN = re.compile(r"(^|[\s'\"(:/])(\.kestrel/(?!design_view)|runs/|variants/)")
+_REDACT_DESIGN = re.compile(
+    r"(^|[\s'\"(:/])(\.kestrel/(?!design_view)|(?:results|runs)/|variants/)"
+)
 
 
 def redact(policy: Policy, tool: str, text: str) -> str:

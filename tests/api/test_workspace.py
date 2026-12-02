@@ -29,7 +29,7 @@ def test_init_layout(tmp_path: Path) -> None:
         "suites",
         "profiles",
         "preregistrations",
-        "runs",
+        "results",
         "uploads",
         ".kestrel/history",
         ".kestrel/chat",
@@ -71,9 +71,11 @@ def test_checkout_default_workspace_uses_checkout_runs(tmp_path: Path) -> None:
     repo = _fake_checkout(tmp_path / "kestrel")
     root = init_workspace(repo / ".kestrel" / "workspace")
     assert kestrel_checkout_root(root) == repo.resolve()
-    assert Workspace(root).runs_dir == repo.resolve() / "runs"
+    assert Workspace(root).runs_dir == repo.resolve() / "results"
     assert (root / ".gitignore").read_text().splitlines()[-1] == "*"
     other = init_workspace(repo / "other-workspace")
+    assert Workspace(other).runs_dir == other / "results"
+    (other / "results").rename(other / "runs")
     assert Workspace(other).runs_dir == other / "runs"
 
 
