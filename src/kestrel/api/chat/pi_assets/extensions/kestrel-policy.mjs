@@ -1,7 +1,7 @@
 // Pi extension: the Kestrel chat containment gate. Loaded by the chat engine with
 //   pi --mode rpc --no-extensions -e <this file>
 // and configured through KESTREL_CHAT_POLICY (path to a JSON file the engine writes:
-// {"workspace": "...", "mode": "design" | "analysis", "ask_timeout_ms": 600000}).
+// {"workspace": "...", "mode": "...", "review_path": "...", "ask_timeout_ms": 600000}).
 //
 // It vetoes tool calls BEFORE they run (see policy.mjs for the rules) and turns "ask" verdicts into
 // permission cards via Pi's extension-UI sub-protocol (select, titled with a JSON payload that
@@ -17,7 +17,7 @@ function loadPolicy() {
   if (!file) return { policy: null, cfg: {}, error: "KESTREL_CHAT_POLICY is not set" };
   try {
     const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
-    return { policy: makePolicy(cfg.workspace, cfg.mode), cfg, error: null };
+    return { policy: makePolicy(cfg.workspace, cfg.mode, cfg.review_path), cfg, error: null };
   } catch (e) {
     return { policy: null, cfg: {}, error: String(e?.message ?? e) };
   }

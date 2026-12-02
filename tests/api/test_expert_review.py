@@ -1,9 +1,12 @@
 import json
+import signal
+import sys
 from base64 import b64encode
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from shutil import copytree
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -407,6 +410,103 @@ def test_model_results_use_same_rubric_and_keep_failures_separate(runs_dir, evid
     draft_key, _ = reviews.export(RUN, "lite", draft, _selection(), allow_draft=True)
     with pytest.raises(ReviewError, match="requires an approved rubric"):
         judge(reviews, draft_key, MockClient())
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "api_base"),
+    [
+        ("openai", "gpt-4.1-mini-2025-04-14", "https://api.openai.com/v1"),
+        ("anthropic", "claude-haiku-4-5-20251001", "https://api.anthropic.com/v1/messages"),
+    ],
+)
+def test_live_judge_cli_requires_caps_and_retains_pending_rows(
+    runs_dir, evidence, monkeypatch, provider, model, api_base
+):
+    path, run = evidence
+    run.results[0].response.answer = "END OF ANSWER"
+    path.write_text(run.model_dump_json())
+    reviews = Reviews(RunStore(runs_dir))
+    rubric = Rubric.model_validate(RUBRIC)
+    rubric.criteria[0].require_comment = True
+    export_id, data = reviews.export(RUN, "lite", rubric, _selection())
+
+    # A blank rationale is invalid for an otherwise scored human response.
+    xlsx, _ = _unpack(data)
+    completed = _complete(
+        xlsx,
+        "Fixture reviewer",
+        _alias(reviews, export_id),
+        "1",
+        edit=lambda wb: [setattr(cell, "value", None) for cell in wb["Review"]["D"][1:]],
+    )
+    assert reviews.preview(completed)["counts"]["error"] == 1
+
+    runner = CliRunner()
+    args = [export_id, "--runs-dir", str(runs_dir)]
+    prompts = json.loads(runner.invoke(app, ["review", "judge-prompts", *args]).stdout)
+    assert len(prompts) > 1
+    calls = []
+
+    def complete(**kwargs):
+        calls.append(kwargs)
+        response = json.dumps(
+            [
+                {"criterion": "quality", "score": "1", "comment": " ", "evidence": ["fixture"]},
+                {"criterion": "clarity", "score": "missing", "comment": "", "evidence": []},
+            ]
+        )
+        if provider == "anthropic":
+            response = f"```json\n{response}\n```"
+        return SimpleNamespace(
+            model=model,
+            usage=None,
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content=response)),
+            ],
+        )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "litellm",
+        SimpleNamespace(
+            completion=complete,
+            get_model_info=lambda _: {"input_cost_per_token": 1e-6, "output_cost_per_token": 1e-6},
+        ),
+    )
+    live = ["review", "judge", *args, "--model", model, "--allow-paid-api", "--max-wall-s", "5"]
+    assert runner.invoke(app, live).exit_code == 1
+    assert runner.invoke(app, [*live, "--max-usd", "nan"]).exit_code == 1
+    assert calls == []
+    # Reserve enough for either first prompt, but not for both when usage is unavailable.
+    cap = (max(len(p["prompt"].encode()) for p in prompts) + 256 + 768 + 1) * 1e-6
+    result = runner.invoke(app, [*live, "--max-usd", str(cap)])
+    assert result.exit_code == 0, result.output
+    saved = json.loads(result.stdout)
+    assert saved == reviews.submission(saved["submission_id"])
+    assert saved["judge"]["mode"] == "live"
+    assert saved["judge"]["provider"] == provider
+    assert len(calls) == saved["usage"]["calls_without_usage"] == 1
+    assert calls[0]["model"] == f"{provider}/{model}"
+    assert calls[0]["api_base"] == api_base
+    assert calls[0]["num_retries"] == calls[0]["max_retries"] == 0
+    assert "response_format" not in calls[0]
+    assert saved["usage"]["calls"][0]["returned_model"] == model
+    assert saved["counts"] == {"error": 1, "missing": 1, "pending": 2 * (len(prompts) - 1)}
+    assert saved["rows"][0]["errors"] == ["scored result needs a rationale"]
+    assert saved["attempts"][0]["response"]
+    assert all("pending_reason" in attempt for attempt in saved["attempts"][1:])
+
+    def interrupted(**kwargs):
+        calls.append(kwargs)
+        signal.raise_signal(signal.SIGALRM)
+
+    monkeypatch.setattr(sys.modules["litellm"], "completion", interrupted)
+    result = runner.invoke(app, [*live, "--max-usd", "1"])
+    assert result.exit_code == 0, result.output
+    timed_out = json.loads(result.stdout)
+    assert len(calls) == 2  # A single dispatch from each invocation.
+    assert "timed out" in timed_out["attempts"][0]["errors"][0]
+    assert timed_out["counts"] == {"error": 2, "pending": 2 * (len(prompts) - 1)}
 
 
 def test_api_and_cli_share_workbook_confirmation(runs_dir, workspace_dir, tmp_path):

@@ -36,6 +36,7 @@ from kestrel.models import (
 )
 from kestrel.recipes.models import COMMIT_SHA, Recipe, SourceKind
 from kestrel.recipes.replay import ReplayReport, artifact_task_digest
+from kestrel.reviews.comparability import has_gate
 from kestrel.validity import answer_leaked, ground_truth_problems, near_duplicate_pairs
 
 VERIFIER_VERSION = "kestrel.recipe_verifier/v1"
@@ -60,7 +61,9 @@ def verify_replay(
     allow = {normalize_license(x) for x in license_allowlist}
 
     # -- schema / identity
-    if not artifact.tasks:
+    if has_gate(recipe.comparison):
+        open_items.append("comparability: approve the frozen inputs and feasibility rules")
+    elif not artifact.tasks:
         failed.append("schema: artifact has no tasks")
     if artifact.recipe is None or artifact.recipe.sha256 != recipe.recipe_sha256():
         failed.append("recipe: artifact.recipe.sha256 does not match the recipe")
@@ -150,9 +153,16 @@ class ReviewGateError(ValueError):
     pass
 
 
-def review_gate(artifact: EvaluationArtifact) -> tuple[bool, str]:
-    """May this artifact be executed against agents? (runnable, reason)."""
+def review_gate(
+    artifact: EvaluationArtifact, *, for_comparison_review: bool = False
+) -> tuple[bool, str]:
+    """Check recipe approval; gated comparisons can only execute through expert review."""
+    gated = has_gate(artifact.extra.get("comparison"))
+    if gated and not for_comparison_review:
+        return False, "registered comparison: use coverage and expert review, not agent execution"
     r = artifact.review
+    if gated and (r is None or r.status != ReviewStatus.APPROVED or artifact.recipe is None):
+        return False, "registered comparison needs scientist approval of frozen inputs and rules"
     if r is None:
         return True, "no review record (not recipe-built)"
     if r.failed_checks:
@@ -169,6 +179,7 @@ def review_gate(artifact: EvaluationArtifact) -> tuple[bool, str]:
                     EXPERT_ACTOR.match(d.actor)
                     and sorted(d.details.get("open_items") or []) == sorted(r.open_items)
                     and d.details.get("task_digest") == digest
+                    and (not gated or d.details.get("recipe_sha256") == artifact.recipe.sha256)
                 )
                 if ok:
                     return True, f"approved by {d.actor}"

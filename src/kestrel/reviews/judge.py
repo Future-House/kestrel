@@ -8,19 +8,30 @@ responses, evidence excerpts, and explicit validation failures.
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
+from time import monotonic
 from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
 from kestrel.api.store import NotFound, SchemaDrift
-from kestrel.designers.generic_llm import LiteLLMClient, LLMClient, prompt_sha
+from kestrel.designers.comparison_discovery import BudgetedChat, BudgetLimit
+from kestrel.designers.generic_llm import LiteLLMClient, LLMClient, ReplayLLMClient, prompt_sha
 from kestrel.models.common import StrictModel
+from kestrel.reviews.comparability import (
+    PAIR_KIND,
+    eligibility_excerpts,
+    evidence_strings,
+    outcome_report,
+)
 from kestrel.reviews.evidence import Item, ReviewError
 from kestrel.reviews.models import Criterion, Rubric, digest, encoded, read_json
-from kestrel.reviews.service import Reviews, now
+from kestrel.reviews.service import Reviews, now, require_outcome_coverage
 
 PROMPT_ID = "kestrel.rubric_judge/v1"
+RESPONSE_PARSER_ID = "kestrel.rubric_judge_json/v2"
+_JSON_FENCE = re.compile(r"```json[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 MAX_PROMPT_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
 
@@ -64,20 +75,10 @@ def judge_prompt(rubric: Rubric, item: Item) -> tuple[str, list[str]]:
     if len(prompt.encode()) > MAX_PROMPT_BYTES:
         raise ReviewError("evidence and rubric exceed the judge prompt budget")
 
-    def strings(value):
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, dict):
-            for part in value.values():
-                yield from strings(part)
-        elif isinstance(value, list):
-            for part in value:
-                yield from strings(part)
-
-    return prompt, list(strings([item.context, item.output, [f["text"] for f in files]]))
+    return prompt, list(evidence_strings([item.context, item.output, [f["text"] for f in files]]))
 
 
-def _response(criterion: Criterion, candidates, evidence):
+def _response(criterion: Criterion, candidates, evidence, item: Item):
     row = {
         "status": "error",
         "score": None,
@@ -96,8 +97,14 @@ def _response(criterion: Criterion, candidates, evidence):
         status = criterion.response(judgment.score)
         if status == "scored" and not judgment.evidence:
             raise ValueError("scored result needs at least one evidence excerpt")
+        if status == "scored" and criterion.require_comment and not judgment.comment.strip():
+            raise ValueError("scored result needs a rationale")
         if any(not q.strip() or not any(q in text for text in evidence) for q in judgment.evidence):
             raise ValueError("evidence excerpt was not found in the supplied input")
+        if status == "scored" and item.kind == PAIR_KIND and criterion.id == "eligibility":
+            row["excerpts"] = eligibility_excerpts(
+                judgment.comment, item.context["statement"], item.output
+            )
         row.update(status=status, score=judgment.score if status == "scored" else None)
     except ValidationError:
         row["errors"].append("invalid criterion result shape")
@@ -106,10 +113,7 @@ def _response(criterion: Criterion, candidates, evidence):
     return row
 
 
-def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bool = False) -> dict:
-    """Run an explicitly selected client and store results under the LLM method."""
-    if isinstance(client, LiteLLMClient) and not allow_paid:
-        raise ReviewError("live model judging requires explicit paid API authorization")
+def _inputs(reviews: Reviews, export_id: str):
     manifest = reviews.manifest(export_id)
     if manifest["mode"] != "lite":
         raise ReviewError("model judging currently uses a lite evidence export")
@@ -119,10 +123,38 @@ def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bo
     items, changed, added = reviews.current_items(manifest)
     if changed or added:
         raise ReviewError("source evidence changed after export")
+    require_outcome_coverage(manifest)
+    return manifest, rubric, items
+
+
+def judge_prompts(reviews: Reviews, export_id: str) -> list[dict]:
+    """Expose the exact prompt text and replay key without dispatching a model."""
+    _, rubric, items = _inputs(reviews, export_id)
+    prompts = []
+    for alias, item in items.items():
+        prompt, _ = judge_prompt(rubric, item)
+        prompts.append({"item": alias, "prompt_sha256": prompt_sha(prompt), "prompt": prompt})
+    return prompts
+
+
+def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bool = False) -> dict:
+    """Run an explicitly selected client and store results under the LLM method."""
+    live = isinstance(client, BudgetedChat)
+    if isinstance(client, (LiteLLMClient, BudgetedChat)) and not allow_paid:
+        raise ReviewError("live model judging requires explicit paid API authorization")
+    manifest, rubric, items = _inputs(reviews, export_id)
     config = {"model": client.model, "sampling": client.sampling, "prompt_id": PROMPT_ID}
+    if live:
+        config.update(
+            mode="live", provider=client.provider,
+            usd_cap=client.budget.max_usd, wall_cap_s=client.budget.max_wall_s,
+        )
+    elif isinstance(client, ReplayLLMClient):
+        config["mode"] = "replay"
     identity = digest(config)
     rows = []
     attempts = []
+    stop = None
     for alias, item in items.items():
         snapshot = manifest["items"][alias]
         attempt = {
@@ -142,7 +174,23 @@ def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bo
         else:
             attempt["prompt_sha256"] = "sha256:" + prompt_sha(prompt)
             try:
-                raw = client.complete(prompt)
+                if stop:
+                    raise BudgetLimit(stop)
+                if live:
+                    try:
+                        client.budget.remaining()
+                    except TimeoutError as exc:
+                        raise BudgetLimit(str(exc)) from None
+                    with client.budget.deadline():
+                        raw = client.complete(prompt)
+                else:
+                    raw = client.complete(prompt)
+            except BudgetLimit as exc:
+                stop = str(exc)
+                attempt.update(pending_reason=stop)
+            except TimeoutError:
+                stop = "live comparison deadline reached"
+                attempt["errors"].append("model call timed out; provider billing may continue")
             except Exception as exc:
                 # Provider exceptions can contain headers, credentials, or user content.
                 attempt["errors"].append(f"model call failed ({type(exc).__name__})")
@@ -150,8 +198,9 @@ def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bo
                 try:
                     if not isinstance(raw, str) or len(raw.encode()) > MAX_RESPONSE_BYTES:
                         raise ValueError
-                    attempt["response_sha256"] = digest(raw)
-                    payload = read_json(raw)
+                    attempt.update(response=raw, response_sha256=digest(raw))
+                    fence = _JSON_FENCE.fullmatch(raw.strip())
+                    payload = read_json(fence[1] if fence else raw)
                     if not isinstance(payload, list) or len(payload) > 2 * len(rubric.criteria):
                         raise ValueError
                     valid_ids = {c.id for c in rubric.criteria}
@@ -164,10 +213,12 @@ def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bo
                 except (ValueError, RecursionError):
                     attempt["errors"].append("model response is not a bounded JSON result array")
         for c in rubric.criteria:
-            result = _response(c, candidates[c.id], evidence)
+            result = _response(c, candidates[c.id], evidence, item)
             result["errors"].extend(attempt["errors"])
             if attempt["errors"]:
                 result.update(status="error", score=None)
+            if "pending_reason" in attempt:
+                result.update(status="pending", errors=[])
             rows.append(
                 {
                     "item": alias,
@@ -191,9 +242,25 @@ def judge(reviews: Reviews, export_id: str, client: LLMClient, *, allow_paid: bo
         "rubric_version": rubric.version,
         "rubric_status": rubric.status,
         "judge": config,
+        "response_parser_id": RESPONSE_PARSER_ID,
         "attempts": attempts,
         "rows": rows,
         "counts": dict(Counter(r["status"] for r in rows)),
         "errors": selection_errors,
     }
+    if manifest.get("comparison_outcomes"):
+        result["outcomes"] = outcome_report(rows)
+    if live:
+        result["usage"] = {
+            "wall_seconds": monotonic() - client.budget.started,
+            "estimated_and_reserved_usd": client.budget.estimated_usd,
+            "metered_token_usd": sum(
+                call["estimated_usd"] for call in client.calls if call["estimated_usd"] is not None
+            ),
+            "calls_without_usage": sum(call["estimated_usd"] is None for call in client.calls),
+            "provider_billed_usd": None,
+            "calls": client.calls,
+        }
+    elif isinstance(client, ReplayLLMClient):
+        result["usage"] = {"metered_token_usd": 0, "provider_billed_usd": 0, "calls": []}
     return reviews.record("llm", identity, result, digest(["llm", uuid4().hex]))

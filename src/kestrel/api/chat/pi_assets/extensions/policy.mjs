@@ -26,6 +26,7 @@ const KESTREL_ASK = [["variants", "propose"], ["inspect"], ["prereg", "init"], [
 const SCIENTIFIC = [
   ["variants", "approve"], ["variants", "reject"], ["variants", "review"], ["variants", "edit"],
   ["prereg", "lock"], ["review", "approve"], ["review", "reject"], ["config"],
+  ["design", "approve"], ["design", "confirm-addendum"],
 ];
 const VALUE_FLAGS_READ = ["--suite", "--spec", "--profile", "--workspace"];
 
@@ -35,9 +36,9 @@ const ask = (kind, summary, cost) => ({ action: "ask", kind, summary, ...(cost ?
 const startsWithSeq = (arr, seq) => seq.every((s, i) => arr[i] === s);
 const inList = (list, arr) => list.some((seq) => startsWithSeq(arr, seq) && arr.length >= seq.length);
 
-export function makePolicy(workspace, mode) {
-  if (!["design", "analysis", "workspace"].includes(mode)) throw new Error(`unknown mode ${mode}`);
-  return { workspace: fs.realpathSync(workspace), mode };
+export function makePolicy(workspace, mode, reviewPath) {
+  if (!["design", "analysis", "workspace", "comparison-review"].includes(mode)) throw new Error(`unknown mode ${mode}`);
+  return { workspace: fs.realpathSync(workspace), mode, reviewPath };
 }
 
 function realpathLoose(p) {
@@ -232,6 +233,13 @@ export function bashDecision(policy, command) {
 
 export function decide(policy, tool, input) {
   input = input ?? {};
+  if (policy.mode === "comparison-review") {
+    const p = input.path;
+    if (tool === "read" && typeof p === "string" && p === policy.reviewPath && resolveRel(policy, p) === p) {
+      return allow();
+    }
+    return deny("comparison-review can only read its selected proposal snapshot");
+  }
   if (READ_TOOLS.includes(tool)) {
     return readDecision(policy, resolveRel(policy, typeof input.path === "string" ? input.path : undefined), tool);
   }

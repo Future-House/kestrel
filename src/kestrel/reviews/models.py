@@ -7,7 +7,7 @@ import re
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, model_serializer, model_validator
 
 from kestrel.api.files import sha256_bytes
 from kestrel.api.paths import check_id
@@ -50,6 +50,15 @@ class Criterion(StrictModel):
     scale: dict[str, Instructions] = Field(min_length=2, max_length=30)
     allow_missing: bool = True
     allow_not_applicable: bool = True
+    require_comment: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        # Keep existing rubric digests and replay prompts stable.
+        if not self.require_comment:
+            data.pop("require_comment", None)
+        return data
 
     @model_validator(mode="after")
     def check_scale(self):
@@ -136,6 +145,10 @@ def review_rows(rubric: Rubric, items, responses) -> list[dict]:
                 status = criteria[criterion].response(score if isinstance(score, str) else None)
             except ValueError as exc:
                 errors.append(str(exc))
+        if status == "scored" and criteria[criterion].require_comment and (
+            not isinstance(comment, str) or not comment.strip() or len(comment) > 4000
+        ):
+            errors.append("A scored result requires a rationale of 1 to 4,000 characters.")
         rows[key] = {
             "status": "error" if errors else status,
             "score": score if status == "scored" and not errors else None,

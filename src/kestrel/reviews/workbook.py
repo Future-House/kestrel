@@ -96,6 +96,8 @@ def package(manifest, items, rubric: Rubric) -> tuple[bytes, str]:
     _row(evidence, ("Item", "Kind", "Evidence or artifact", "Preview", "Availability"))
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+        if "coverage" in manifest:
+            archive.writestr("coverage.json", encoded(manifest["coverage"]))
         for alias, item in items.items():
             target = f"evidence/{alias}.json"
             archive.writestr(target, encoded(item.body()))

@@ -14,6 +14,7 @@ import yaml
 
 from kestrel import RESULTS_DIR, __version__
 from kestrel.api.workspace import DEFAULT_WORKSPACE
+from kestrel.designers.comparison_cli import app as design_app
 
 app = typer.Typer(
     help="Kestrel: construct, validate, and execute scientific agent evaluations.",
@@ -59,6 +60,7 @@ workspace_app = typer.Typer(
 config_app = typer.Typer(help="User config (~/.kestrel/config.yaml).", no_args_is_help=True)
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(config_app, name="config")
+app.add_typer(design_app, name="design")
 app.add_typer(recipe_app, name="recipe")
 app.add_typer(review_app, name="review")
 stages_app = typer.Typer(
@@ -1718,6 +1720,47 @@ def review_export(
         typer.echo(json.dumps({"export_id": key, "path": str(out)}))
 
 
+@review_app.command("coverage")
+def review_coverage(
+    artifact: Path,
+    eligibility: Annotated[
+        str | None, typer.Option(help="Stored eligibility submission ID.")
+    ] = None,
+    runs_dir: Path = Path(RUNS_DIR),
+) -> None:
+    """Inspect confirmed and possible coverage for a frozen comparison."""
+    from kestrel.models import EvaluationArtifact
+
+    with _review_store(runs_dir) as reviews:
+        frozen = EvaluationArtifact.model_validate_json(artifact.read_bytes())
+        typer.echo(json.dumps(reviews.coverage(frozen, eligibility), indent=2))
+
+
+@review_app.command("export-comparison")
+def review_export_comparison(
+    artifact: Path,
+    out: Annotated[Path, typer.Option(help="New ZIP path.")],
+    runs_dir: Path = Path(RUNS_DIR),
+    outcomes: Annotated[
+        bool, typer.Option(help="Request outcomes for a gated comparison.")
+    ] = False,
+    eligibility: Annotated[
+        str | None, typer.Option(help="Stored eligibility submission ID.")
+    ] = None,
+) -> None:
+    """Package a reviewed comparison artifact for human and model judging; run no agent."""
+    from kestrel.models import EvaluationArtifact
+
+    with _review_store(runs_dir) as reviews:
+        if out.exists() or out.is_symlink() or not out.parent.is_dir():
+            raise ValueError("ZIP path must be new and its parent directory must exist")
+        frozen = EvaluationArtifact.model_validate_json(artifact.read_bytes())
+        key, data = reviews.export_comparison(frozen, outcomes=outcomes, eligibility=eligibility)
+        with out.open("xb") as target:
+            target.write(data)
+        typer.echo(json.dumps({"export_id": key, "path": str(out)}))
+
+
 @review_app.command("import")
 def review_import(
     workbook: Path,
@@ -1751,22 +1794,52 @@ def review_submission(submission_id: str, runs_dir: Path = Path(RUNS_DIR)) -> No
         typer.echo(json.dumps(reviews.submission(submission_id), indent=2))
 
 
-@review_app.command("judge")
-def review_judge(
+@review_app.command("judge-prompts")
+def review_judge_prompts(
     export_id: str,
-    replay: Annotated[Path, typer.Option(help="Directory of recorded prompt-SHA response files.")],
-    model: Annotated[str, typer.Option(help="Model identifier for the recorded responses.")],
     runs_dir: Path = Path(RUNS_DIR),
     harvest_root: Path | None = None,
 ) -> None:
-    """Judge an approved export using locally recorded model responses."""
+    """Print the exact local prompts and response filename hashes; call no model."""
+    from kestrel.reviews.judge import judge_prompts
+
+    with _review_store(runs_dir, harvest_root) as reviews:
+        typer.echo(json.dumps(judge_prompts(reviews, export_id), indent=2))
+
+
+@review_app.command("judge")
+def review_judge(
+    export_id: str,
+    model: Annotated[str, typer.Option(help="Explicit provider model or recorded model ID.")],
+    replay: Annotated[Path | None, typer.Option(help="Prompt-SHA response directory.")] = None,
+    allow_paid_api: Annotated[bool, typer.Option(help="Authorize live provider calls.")] = False,
+    max_usd: Annotated[float | None, typer.Option(help="Live USD reservation cap.")] = None,
+    max_wall_s: Annotated[float | None, typer.Option(help="Live deadline in seconds.")] = None,
+    runs_dir: Path = Path(RUNS_DIR),
+    harvest_root: Path | None = None,
+) -> None:
+    """Judge an approved export and retain results in the review store."""
+    from kestrel.designers.comparison_discovery import BudgetedChat, LiveBudget
     from kestrel.designers.generic_llm import ReplayLLMClient
     from kestrel.reviews.judge import judge
 
     with _review_store(runs_dir, harvest_root) as reviews:
-        if not replay.is_dir():
-            raise ValueError("replay directory does not exist")
-        typer.echo(json.dumps(judge(reviews, export_id, ReplayLLMClient(replay, model)), indent=2))
+        if not model.strip():
+            raise ValueError("select a model with --model")
+        if replay is not None:
+            if allow_paid_api or max_usd is not None or max_wall_s is not None:
+                raise ValueError("replay cannot be combined with live options")
+            if not replay.is_dir():
+                raise ValueError("replay directory does not exist")
+            client = ReplayLLMClient(replay, model)
+        else:
+            if not allow_paid_api or max_usd is None or max_wall_s is None:
+                raise ValueError("live judging needs --allow-paid-api, --max-usd and --max-wall-s")
+            budget = LiveBudget(max_usd, max_wall_s)
+            with budget.deadline():
+                client = BudgetedChat(model, budget, max_tokens=768, json_object=False)
+        result = judge(reviews, export_id, client, allow_paid=allow_paid_api)
+        typer.echo(json.dumps(result, indent=2))
 
 
 # ============================================================== recipe review gate

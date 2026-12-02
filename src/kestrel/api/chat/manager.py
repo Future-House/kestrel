@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from kestrel.api.chat.comparison_review import ComparisonReviewUnavailable
 from kestrel.api.chat.engine import ChatEngine, ChatSession, SessionLimits
 from kestrel.api.chat.export import persist_chat_session
 from kestrel.api.chat.replay import DEFAULT_SCENARIO, ReplayEngine, list_scenarios
@@ -24,6 +25,7 @@ MODE_LABELS: dict[str, str] = {
     "analysis": (
         "Analysis mode (explicit): can read runs and reports, read-only; writes nothing."
     ),
+    "comparison-review": "Read-only review of one operator-selected comparison proposal.",
 }
 
 LIVE_ENGINES = frozenset({"ldp", "pi"})
@@ -104,6 +106,8 @@ class ChatManager:
                 "budget_not_confirmed",
                 "live chat needs an explicit budget confirmation for this session",
             )
+        if mode == "comparison-review" and self.settings.chat not in LIVE_ENGINES:
+            raise ChatRefused("review_unavailable", "comparison-review requires LDP or Pi chat")
         engine = self._make_engine()
         # one conversation at a time: starting a new one ends the old (and any live process)
         for old in list(self.sessions.values()):
@@ -117,7 +121,10 @@ class ChatManager:
             limits=self.limits,
         )
         session.archive = self._archive
-        await session.start()
+        try:
+            await session.start()
+        except ComparisonReviewUnavailable as exc:
+            raise ChatRefused("review_unavailable", str(exc)) from None
         self.sessions[session.id] = session
         return session
 

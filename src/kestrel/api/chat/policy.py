@@ -72,6 +72,8 @@ SCIENTIFIC = {
     ("prereg", "lock"),
     ("review", "approve"),
     ("review", "reject"),
+    ("design", "approve"),
+    ("design", "confirm-addendum"),
     ("config",),
 }
 Action = Literal["allow", "deny", "ask"]
@@ -117,17 +119,23 @@ def uses_design_view(mode: str) -> bool:
 @dataclass(frozen=True)
 class Policy:
     workspace: Path
-    mode: Literal["design", "analysis", "workspace"] = "workspace"
+    mode: Literal["design", "analysis", "workspace", "comparison-review"] = "workspace"
     extra: dict[str, Any] = field(default_factory=dict)
+    review_path: str | None = None
 
     @classmethod
-    def for_workspace(cls, workspace: str | Path, mode: str) -> Policy:
-        if mode not in ("design", "analysis", "workspace"):
+    def for_workspace(
+        cls, workspace: str | Path, mode: str, *, review_path: str | None = None
+    ) -> Policy:
+        if mode not in ("design", "analysis", "workspace", "comparison-review"):
             raise ValueError(f"unknown mode {mode!r}")
-        return cls(Path(workspace).resolve(), mode)  # type: ignore[arg-type]
+        return cls(Path(workspace).resolve(), mode, review_path=review_path)  # type: ignore[arg-type]
 
     def to_json(self) -> dict[str, Any]:
-        return {"workspace": str(self.workspace), "mode": self.mode}
+        config = {"workspace": str(self.workspace), "mode": self.mode}
+        if self.review_path is not None:
+            config["review_path"] = self.review_path
+        return config
 
 
 # ------------------------------------------------------------------ paths
@@ -340,6 +348,16 @@ def bash_decision(policy: Policy, command: str) -> Decision:
 # ------------------------------------------------------------------ entry points
 def decide(policy: Policy, tool: str, tool_input: dict[str, Any]) -> Decision:
     """Verdict for one tool call: allow, deny (with reason), or ask the user first."""
+    if policy.mode == "comparison-review":
+        path = tool_input.get("path")
+        if (
+            tool == "read"
+            and isinstance(path, str)
+            and path == policy.review_path
+            and resolve_rel(policy, path) == path
+        ):
+            return allow()
+        return deny("comparison-review can only read its selected proposal snapshot")
     if tool in READ_TOOLS:
         path = tool_input.get("path")
         d = read_decision(

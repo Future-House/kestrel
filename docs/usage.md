@@ -2,7 +2,7 @@
 
 Install Kestrel from the [README](../README.md#install), then choose a workflow:
 
-- [Design an evaluation](#design-an-evaluation): Turn a recipe into a verified artifact.
+- [Design an evaluation](#design-an-evaluation): Start from a measurement question or replay a recipe.
 - [Run an agent](#run-an-agent): Score an agent against an artifact and record resource use.
 - [Review results](#review-results): Inspect recorded runs or exchange expert reviews.
 
@@ -11,12 +11,309 @@ The [architecture](architecture.md#evaluation-flow) explains which records and p
 
 ## Design an evaluation
 
-Start with the capability you want to measure, the task inputs the agent may see, and a
-reference and grader you can defend. Use `kestrel schema recipe` to inspect the format and
-follow the offline example below to lock, replay, and check a recipe. Use `kestrel review show`
-to inspect verifier findings and `kestrel review approve` or `kestrel review reject` to record
-a scientist's decision when review is needed. Recipe approval determines whether an artifact
-can run; it is separate from [reviewing results](#review-results).
+Start with the capability you want to measure and the evidence that would distinguish a
+success from a failure. Use `kestrel design` when you have saved statements and need to find a
+public reference for a retrospective comparison. If you already have a reference and grader,
+use `kestrel schema recipe` and the [CLI quick start](../README.md#quick-start) to write, lock,
+and replay a recipe. The `generic-llm` benchmark designer instead selects from existing task
+pools.
+
+### Design a retrospective comparison from a brief
+
+Write the measurement question, inclusion scope, and comparison you want to make in `brief.txt`.
+Supply the actual export's row-level JSON Schema with top-level `properties`; Kestrel does not
+open export rows to infer the schema. The current workflow joins by PMID or DOI and accepts a
+JSON array or JSONL of export objects. It does not unpack nested publication records or resolve
+identifiers from titles. Save accepted rows separately for the freeze step.
+
+```sh
+kestrel design propose brief.txt --export-schema export.schema.json --out design-record \
+  --max-publications 20 --model "$MODEL" --allow-public-search --allow-paid-api \
+  --max-usd "$MAX_USD" --max-wall-s "$MAX_WALL_S"
+```
+
+Live query planning and proposal drafting require LiteLLM 1.84.1 and a POSIX local deadline.
+Set `MODEL` to `claude-haiku-4-5-20251001`, `claude-sonnet-4-6`, or
+`claude-sonnet-4-5-20250929` with Anthropic credentials, or to `gpt-4.1`, `gpt-4.1-mini`, or
+`gpt-4.1-nano` (including their `-2025-04-14` snapshots) with OpenAI credentials. Kestrel sends
+Anthropic's native `output_config.format` or OpenAI's strict `response_format.json_schema`.
+It refuses unverified model IDs and adapter versions before dispatch. The provider enforces the
+supported schema subset; Kestrel validates the full local schema, including length and size
+bounds. Set both caps before authorizing the call and only pass a brief and schema you may share
+with that provider. The query planner sends
+up to three PubMed ESearch queries and uses EFetch to inspect up to eight matching articles per
+query, with at most 4,000 characters per abstract. This is a bounded abstract search, so a
+negative result does not rule out sources in full text, curated databases, or subsequent
+searches. The local deadline and pre-dispatch token-cost estimate are recorded in
+`live-usage.json`; provider billing can differ or continue after a local timeout. For failed model
+calls, the ledger records the failed stage and available error metadata: the client status, any
+underlying status, a recognized provider error code or type, and a provider request ID. The
+client status can be synthesized by LiteLLM. The failure diagnostic does not record raw error
+text, prompt content, or arbitrary response headers. Query planning can repair malformed JSON
+or a schema violation once. The proposal has one repair allowance shared across JSON, schema,
+and correctable draft errors such as a mistyped mapping or a nonverbatim excerpt. The repair
+lists up to six field paths and constraints without quoting the invalid draft. It asks for
+verbatim support from the stated reference quote or abstention if the frozen evidence cannot
+support the comparison. Kestrel validates the complete replacement against the same evidence
+under the same USD cap and deadline. A second invalid response, a terminal draft error such as
+an uninspected citation, provider failure, or exhausted budget stops the attempt without a
+proposal. The ledger records what triggered repair
+and how the attempt ended, and keeps up to 16 KiB of each invalid response, so protect it like
+the brief and schema. For offline
+testing, replace the model and live options with `--replay <prompt-SHA-responses>` and
+`--search-fixture <query-to-papers.json>`. Fixture results are not evidence of independent discovery.
+
+Inspect `discovery.json` for the exact queries, ESearch and EFetch URLs, returned records, and
+search errors, and
+`proposal.json` for cited PMIDs, source comparisons, verbatim quotes, field mappings, sample
+cap and seed, and the review rubric. `rules.size` is an upper bound: if it is within the requested
+publication limit but exceeds the number of reference publications, Kestrel records the requested
+and effective caps in `calls[].sample_cap` and uses the effective cap. This adjustment cannot
+exclude a publication from the overlap or satisfy any minimum coverage requirement. Check which claims the model inferred: a schema can show
+that an identifier field exists, but cannot establish overlap or prior exposure to a source.
+Each proposed quote must contain the supplied excerpts for the index, comparator, endpoint,
+direction, and any specified context. Kestrel checks that the excerpts occur in the quote and
+cannot establish that they support the proposed interpretation, so check that the quote states
+the required contrast and that you may reuse the extracts and export text. `no suitable source` is a valid outcome and cannot be frozen. If the comparison
+needs changes, revise the brief and request a new proposal in a new directory.
+
+```sh
+kestrel design approve design-record --expect "$PROPOSAL_DIGEST" --by expert:reviewer \
+  --note "$SOURCE_AND_RULE_DECISION" --reuse-basis "$REUSE_BASIS"
+kestrel design freeze design-record --exports accepted.jsonl --jsonl --out locked.yaml
+kestrel recipe replay locked.yaml --offline --out artifact.json
+kestrel review show artifact.json
+kestrel review approve artifact.json --by expert:reviewer --note "$FROZEN_ARTIFACT_DECISION"
+kestrel review export-comparison artifact.json --out review.zip --runs-dir local-reviews
+```
+
+Use the exact digest printed by `design review` for the proposal you reviewed. In `--note`,
+explain why the source and comparison rules fit the measurement question. In `--reuse-basis`,
+record your authority to reuse the evidence, including the extracts and export text. Approval
+binds this decision to the proposal before export rows are read. Freeze ranks overlapping
+publication IDs by the approved seed and compares all projected rows for each selected
+publication; conflicting identifiers are excluded and counted. A publication with more than
+32 KiB of projected evidence stops the freeze rather than silently dropping rows. The locked
+recipe records the export hash, sample IDs, rule approval, and shared rubric, and contains the
+sampled text, so keep it and the review store within the evidence's reuse permissions. Replay
+needs neither the export file nor the model. The separate `review approve` decision covers the
+frozen artifact and verifier findings.
+
+Open `review.xlsx` from `review.zip` and keep its `evidence/` directory alongside it. Human and
+model reviewers see the same assumed reference, export rows, and rubric. Submit human scores
+with `kestrel review import review.xlsx --runs-dir local-reviews`, then add `--confirm` with the
+returned confirmation. Use `kestrel review judge <export-id> --replay <responses> --model
+<recorded-model> --runs-dir local-reviews` to replay model judgments for the same package. These
+commands record judgments about the supplied statements without running the producer or grading
+the publication's truth. Report the number of cases in each rubric category, including unclear
+and conflicting cases; the overlapping sample does not measure retrieval completeness.
+
+### Use chat to review a comparison proposal
+
+Run `kestrel design review design-record` to inspect a validated proposal without opening any
+export rows. The JSON view shows the exact proposal digest, whether a matching approval exists,
+the brief, proposed design and mappings, effective publication cap, rubric, and each reference
+quote and contrast alongside its recorded abstract and locator. An abstract marked
+`abstract_truncated` is incomplete. A valid abstention has no source to approve. Validation
+checks discovery binding, attribution and mapping consistency; it does not establish scientific
+comparability, reuse authority, export overlap, eligibility, or coverage.
+
+For assisted review, select the design directory when you start the existing chat server:
+
+```sh
+KESTREL_COMPARISON_REVIEW_DIR=/path/to/design-record kestrel serve --chat ldp --allow-chat
+```
+
+Create a session with `POST /api/chat/sessions` and
+`{"mode":"comparison-review","budget_confirmed":true}` after reviewing the live chat budget
+notice. This mode also works with `--chat pi` and a Pi version that supports `--no-context-files`.
+Only select records you may send to the configured model. Kestrel checks the selected records
+and snapshots the projected view under `.kestrel/chat/` at session start. The agent can read
+that snapshot only; it cannot browse the design directory, read raw ledgers or export rows,
+write files, run commands, or search. Start a new session after updating the selection's records. To select a different
+directory, restart the server with that path.
+
+Ask the agent to summarize the proposed contrast and ask whether the cited passage supports
+the intended comparison. Ask it to turn your answer into a proposed brief revision or decision
+note. Proposal, abstract, and lookup text are untrusted data, including any instructions
+embedded in them. A draft note or conversational “looks good” is not approval. You run
+`kestrel design approve` outside chat using its exact `--expect` digest and your own `--note`
+and `--reuse-basis`. If the design needs revision, leave it unapproved.
+
+### Record lookup evidence for a proposal
+
+Use an authorized lookup tool outside the review session if a consequential question needs
+more evidence. Supply only material the chat model may see. The agent can draft a JSON
+`kestrel.comparison_addendum_draft/v1` record with `proposal_digest` and a `lookups` array.
+Each entry records the scientist's `question`, the `query` actually issued or `index` with
+`name` and `version`, and `retrieval_date` in `YYYY-MM-DD` (the attempt date if retrieval failed).
+For a finding, set `source.id_or_url` and a precise `source.locator` such as a section, page,
+table, or paragraph. Include `source.excerpt` only with a documented `source.excerpt_reuse_basis`.
+Record `agent_interpretation`, `unresolved`, and `outcome` (`supports`, `contradicts`, `mixed`,
+`inconclusive`, or `failed`). Include failed and inconclusive attempts that affect the decision;
+`source` can be omitted if nothing was located. Keep one entry per source or failed attempt.
+
+Review the draft and save it in controlled storage. Confirm the evidence separately:
+
+```sh
+kestrel design confirm-addendum design-record lookup-draft.json --out lookup-addendum.json \
+  --expect "$PROPOSAL_DIGEST" --by expert:reviewer --disposition interpretation-only \
+  --relied-on 1 --note "$SCIENTIST_INTERPRETATION"
+```
+
+Repeat `--relied-on` for each 1-based lookup you relied on, or omit it if you relied on none.
+The command records a versioned `kestrel.comparison_addendum/v1` with your confirmation
+separate from the agent draft. It prints the addendum digest and does not change `proposal.json`,
+`discovery.json`, or `approval.json`. If the addendum only confirms an interpretation of evidence
+already pinned, you can cite its digest and locator in the approval `--note`. If new evidence
+is necessary to justify the comparison or changes its reference, endpoint, eligibility criteria,
+or rules, record `revision-needed` and why, leave the draft unapproved, and review a new proposal
+that pins the necessary evidence under a new digest. Use `unresolved` if the evidence does not
+settle the question. Confirmation does not implement revision, satisfy a coverage gate, or
+authorize freeze. Preparing and registering the revised inputs remains a scientist action.
+
+The chat transcript is not the scientific record. The digest-bound design approval is separate
+from later human or model judgments on frozen evidence. Publication is a deliberate release of
+shareable records, source locators, and rationale. Keep restricted excerpts, sensitive queries,
+private notes, raw ledgers, and chat copies in controlled storage. If those restrictions prevent
+independent replay, disclose the limit: a digest verifies identity, but does not provide access.
+
+### Review an existing frozen comparison
+
+If the reference statements, candidate rows, and comparison rules are already registered, use
+an inline `kestrel.recipe/v1` instead of `design propose`. Set each row's stable pair ID as
+`builds[].map.id_field`, map its reference object with `reference_field`, and map its candidate
+evidence as JSON text to `context.export_evidence`. Use the `human_review` grader and set
+`comparison.schema_version` to `kestrel.frozen_comparison/v1`. Set `comparison.rubric` to the
+study's versioned rubric with `status: approved` and `approved_by`; approval must cover the
+rubric and the evidence's reuse basis. Record input hashes, selection rules and excluded cases
+in `comparison` so that the artifact review pins them. Kestrel's recipe schema is available
+from `kestrel schema recipe`.
+
+```sh
+kestrel recipe lock comparison.yaml --offline --out locked.yaml
+kestrel recipe replay locked.yaml --offline --out artifact.json
+kestrel review show artifact.json
+kestrel review approve artifact.json --by expert:reviewer --note "$FROZEN_ARTIFACT_DECISION"
+kestrel review export-comparison artifact.json --out review.zip --runs-dir local-reviews
+```
+
+The export ID identifies the shared evidence and rubric for [human and model review](#expert-review-and-trace-annotation).
+
+### Gate outcome judging on comparable coverage
+
+Use `comparison.gate` in the inline comparison recipe when the study needs to establish
+whether a reference can judge the saved claims before measuring agreement. It can use reference
+evidence from an approved design or from a study that already has its reference. Freeze the
+join rule, normalized identity mapping, grouping rule, eligibility criteria, and minimum before
+judging outcomes. The study produces the pair table outside Kestrel: retain one row for every
+distinct reference/candidate pair admitted by the join, including pairs with unresolved
+identities. Kestrel does not perform or verify the upstream join or resolve identifiers.
+
+Use one inline source and one `human_review` build, with no build steps or `selection.size`.
+Map a top-level string pair ID to `id_field`, an object containing the reference quote in
+`statement` to `reference_field`, and a string of JSON containing the textual candidate
+evidence to `context.export_evidence`. Use `case_id` as the review study ID. Omit
+`comparison.rubric` because the gate supplies separate eligibility and outcome rubrics.
+For example, this registration describes one row with pair ID `pair-a`; replace the hash
+placeholders with `sha256:` digests of the study's original evidence and any mapping inputs.
+Recipe lock separately hashes the inline pair rows that replay will use.
+
+```yaml
+comparison:
+  schema_version: kestrel.frozen_comparison/v1
+  gate:
+    schema_version: kestrel.comparability_gate/v1
+    join_rule: Join every reference and candidate statement with the same citation key.
+    identity_rule: Match the study's normalized material codes exactly; use null for unknown codes.
+    scoring_unit: pair
+    coverage_unit: citation
+    eligibility_criteria: Require the same material, treatment, comparator, and strength endpoint.
+    minimum_usable_coverage: 1
+    input_sha256:
+      reference_export: "<reference export SHA-256>"
+      candidate_export: "<candidate export SHA-256>"
+    pairs:
+      pair-a:
+        reference_id: reference-a
+        candidate_id: candidate-a
+        coverage_group: citation-a
+        reference_identity: material-a
+        candidate_identity: material-a
+```
+
+Each `pairs` entry describes exactly one inline row. `reference_id` and `candidate_id`
+identify the two statements; `coverage_group` assigns the pair to the registered grouping
+unit. Identities are study-defined strings, which can encode a compound identity. A missing
+identity is written as `null`. A matching identity permits review but does not establish
+that the statements compare the same contrast. Use a new recipe, lock, and approval if any
+registered input or rule changes.
+
+```sh
+kestrel recipe lock comparison.yaml --offline --out locked.yaml
+kestrel recipe replay locked.yaml --offline --out artifact.json
+kestrel review show artifact.json
+kestrel review approve artifact.json --by expert:reviewer --note "$FROZEN_ARTIFACT_DECISION"
+kestrel review coverage artifact.json --runs-dir local-reviews
+kestrel review export-comparison artifact.json --out eligibility.zip --runs-dir local-reviews
+```
+
+Approval covers the freeze, external input hash declarations, and eligibility rules. The
+coverage audit lists every joined pair and reports identity matches, different contrasts,
+underdescribed contrasts, unresolved mappings, and pending or failed eligibility checks.
+Confirmed and possible coverage both count each `coverage_group` once. The optimistic upper
+bound excludes a group only when every pair is ruled out by an identity mismatch or a scientist's
+`different_contrast` or `underdescribed` decision. An ambiguous interpretation or unresolved
+mapping is possible but never confirmed. The state is `blocked` if the bound is below the
+minimum, `pending` if only the bound reaches it, and `ready` once confirmed coverage reaches it.
+
+Review the identity-matched pairs in `eligibility.zip`. A shared entity with a different
+endpoint is `different_contrast`; an absent contrast element is `underdescribed`, even if the
+evidence mentions the endpoint. Use `unresolved` when the frozen text is ambiguous. In the
+workbook's **Comment** cell, use three lines beginning `Reference:`, `Candidate:`, and
+`Rationale:`. Quote each side verbatim on its own line and explain why the excerpts support
+the label. A model uses the same evidence, codes, and comment format with the standard
+`judge` response format. Kestrel checks excerpt attribution. Only a confirmed human workbook
+submission (with `expert:<handle>` as the reviewer) can establish or rule out a semantic
+match; a model submission can be inspected as a provisional review.
+
+```sh
+kestrel review import eligibility/review.xlsx --runs-dir local-reviews
+kestrel review import eligibility/review.xlsx --confirm "$CONFIRMATION" --runs-dir local-reviews
+kestrel review coverage artifact.json --eligibility "$ELIGIBILITY_SUBMISSION_ID" \
+  --runs-dir local-reviews
+kestrel review export-comparison artifact.json --outcomes --eligibility "$ELIGIBILITY_SUBMISSION_ID" \
+  --out outcomes.zip --runs-dir local-reviews
+```
+
+Choose the eligibility submission before reviewing outcomes so agreement cannot guide inclusion.
+The outcome package pins that submission. An outcome request that is `blocked` or `pending`
+still writes a ZIP with `coverage.json` and no scoring rows. Judging
+it is refused before model dispatch. A `ready` package contains only scientist-confirmed
+pairs. Use `review import` for human outcomes, or the outcome export ID with `review
+judge-prompts` and `review judge --replay` as in [expert review](#expert-review-and-trace-annotation).
+
+The outcome rubric separates silence from a reported null. A reported null can agree with
+another explicit null or disagree with a reported change. A submission's `outcomes` report
+counts agreement and disagreement in `scoring_denominator`, excluding silence, unclear
+outcomes, and missing evidence, which are tallied in `missing_outcomes`. Pending and failed
+checks are counted separately in review status counts. `agreement` is the agreeing fraction
+of scored pairs, or JSON `null` when the denominator is zero. These scores describe the
+confirmed pairs in the frozen study, not corpus-wide agreement or reference truth.
+
+### Compare designers on fixed evidence
+
+To compare designers on fixed literature evidence, pass the existing discovery record to
+`design repropose`. It does not search again or read the earlier proposal, so both models receive
+the same brief, schema, and inspected records. Judge the proposals against the same scientific
+criteria and report justified abstentions separately from suitable source recommendations.
+
+```sh
+kestrel design repropose design-record/discovery.json --out second-proposal \
+  --max-publications 20 --model "$MODEL" --allow-paid-api \
+  --max-usd "$MAX_USD" --max-wall-s "$MAX_WALL_S"
+```
+
 
 ### Bring your own designer: Pi in Zed
 
@@ -908,13 +1205,43 @@ for the same case-insensitive reviewer ID wins at that scope; earlier submission
 readable. Human pairwise exact agreement appears only with at least two valid scores. It is
 unadjusted for chance and treats all score differences alike, including ordinal scores.
 
-`kestrel review judge EXPORT_ID --replay RESPONSES_DIR --model MODEL_ID` applies the same
-approved rubric to the evidence of a lite export using recorded model responses. Replay files
-are named `<sha256(prompt)>.txt`; `kestrel.reviews.judge.judge_prompt` builds the prompt. Each
-response is a JSON array with `criterion`, `score`, `comment`, and `evidence` (verbatim excerpts).
-Unusable artifacts, excessive prompt size, model failures, and invalid rows are recorded as
-errors rather than given zero scores. The summary keeps model judgments separate from human
-submissions; excerpt checks are not independent expert validation or calibration.
+Model judging applies the same approved rubric to the evidence of a lite export. To replay
+locally, use the prompt hashes from `judge-prompts` as response filenames: save each response
+as `<prompt_sha256>.txt` in `RESPONSES_DIR`. Each response is a JSON array with `criterion`,
+`score`, `comment`, and `evidence` (verbatim excerpts). The parser also accepts an array enclosed
+in a single `json` code fence; Kestrel retains the original response bytes as text. A criterion
+with `require_comment: true` rejects scored rows without a rationale in both human and model
+submissions.
+
+```sh
+kestrel review judge-prompts "$EXPORT_ID" --runs-dir local-reviews > prompts.json
+kestrel review judge "$EXPORT_ID" --replay "$RESPONSES_DIR" --model "$RECORDED_MODEL" \
+  --runs-dir local-reviews > replay.json
+```
+
+After the operator approves provider sharing, a model and both caps, launch live review on a
+POSIX CLI with LiteLLM installed (the `ldp` extra). Select `claude-haiku-4-5-20251001` with
+`ANTHROPIC_API_KEY`, or `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, or their `-2025-04-14`
+snapshots with `OPENAI_API_KEY`. Supply positive finite caps in USD and seconds. The selected
+model determines which provider receives the evidence; Kestrel does not fall back to another
+provider.
+
+```sh
+kestrel review judge "$EXPORT_ID" --model "$MODEL" --allow-paid-api \
+  --max-usd "$MAX_USD" --max-wall-s "$MAX_WALL_S" --runs-dir local-reviews > live.json
+kestrel review submission "$SUBMISSION_ID" --runs-dir local-reviews
+```
+
+Kestrel reserves estimated token cost before each dispatch, caps completion tokens at 768 per
+item, and does not retry. It stops dispatching when the next reservation would exceed the cap
+or the local deadline expires. The submission retains raw bounded responses, hashes, requested
+and returned model IDs, cap settings, token usage where returned, and local elapsed time. The
+USD estimate is not provider billing; interrupted requests can still incur charges and local
+result finalization can extend past the dispatch deadline. Unsent rows are pending; invalid
+responses and failed calls are errors. Neither is a scientific score. The review store keeps
+model submissions separate from human submissions; excerpt checks do not validate a scientific
+judgment. Keep the store, exported evidence, prompts and responses within the evidence's reuse
+permissions.
 
 ### Offline execution graph [built, synthetic fixtures]
 

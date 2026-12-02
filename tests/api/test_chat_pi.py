@@ -11,10 +11,12 @@ from pathlib import Path
 import pytest
 
 from kestrel.api.chat import ChatSession, SessionLimits
+from kestrel.api.chat.comparison_review import ComparisonReviewUnavailable
 from kestrel.api.chat.engine import SessionClosed
 from kestrel.api.chat.pi_rpc import PiNotFound, PiRpcEngine, changed_paths, summarize_args
 from kestrel.api.chat.replay import UnknownPermission
 from kestrel.api.protocol import Cancel, PermissionResponse, UserMessage, chat_event_adapter
+from tests.test_comparison_design import _proposal
 
 HERE = Path(__file__).parent
 FAKE = HERE / "fake_pi.py"
@@ -63,6 +65,38 @@ async def run_turn(s: ChatSession, text: str = "hello") -> list[dict]:
 
 def types(events: list[dict]) -> list[str]:
     return [e["type"] for e in events]
+
+
+async def test_comparison_review_pi_gets_only_validated_snapshot(tmp_path, monkeypatch):
+    directory, output = _proposal(tmp_path)
+    monkeypatch.setenv("KESTREL_COMPARISON_REVIEW_DIR", str(directory))
+    snapshot = ".kestrel/chat/s-review.comparison-review.json"
+    script = tmp_path / "script.jsonl"
+    script.write_text(
+        (FIX / "normal_turn.jsonl").read_text().replace("suites/bench/suite.yaml", snapshot)
+    )
+    eng = PiRpcEngine([sys.executable, "-u", str(FAKE), str(script)])
+    s = ChatSession(eng, "comparison-review", tmp_path, session_id="s-review")
+    try:
+        events = await run_turn(s, "Review this proposal.")
+        assert events[-1]["reason"] == "complete"
+        assert any(e["type"] == "tool_call" and e["state"] == "done" for e in events)
+        argv = eng.argv
+        assert argv[argv.index("--tools") + 1] == "read"
+        assert "--no-context-files" in argv and "--skill" not in argv
+        policy = json.loads((tmp_path / ".kestrel/chat" / f"policy-{s.id}.json").read_text())
+        view = json.loads((tmp_path / policy["review_path"]).read_text())
+        assert view["proposal_digest"] in output
+        prompt = argv[argv.index("--append-system-prompt") + 1]
+        assert policy["review_path"] in prompt and "untrusted data" in prompt
+        assert "--expect" in prompt and "--reuse-basis" in prompt
+    finally:
+        await s.close()
+    (directory / "proposal.json").write_text("unvalidated draft")
+    bad, _, _ = make("normal_turn", tmp_path, mode="comparison-review")
+    with pytest.raises(ComparisonReviewUnavailable, match="cannot prepare"):
+        await bad.start()
+    assert not list((tmp_path / ".kestrel/chat").glob(f"*{bad.id}*"))
 
 
 async def test_normal_turn_translation(ws: Path) -> None:

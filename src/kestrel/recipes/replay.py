@@ -335,9 +335,14 @@ def replay_recipe(
     sandbox=None,
     recipe_uri: str | None = None,
 ) -> ReplayResult:
+    from kestrel.reviews.comparability import has_gate
+
+    gated = has_gate(recipe.comparison)
     cache = Path(cache_dir)
     for s in recipe.sources:
         s.check_pinned()  # refuse before touching anything
+        if gated and s.content_sha256 is None:
+            raise UnlockedRecipe("gated comparison needs locked inline input; run recipe lock")
     report = ReplayReport()
     loaded: dict[str, list[Row]] = {}
     for s in recipe.sources:
@@ -394,7 +399,7 @@ def replay_recipe(
         sources=[
             _data_source(recipe, s, report.sources[s.source_id]["content_sha256"])
             for s in recipe.sources
-            if s.source_id in used
+            if s.source_id in used or gated
         ],
         selection=SelectionProcedure(
             method="recipe_replay",
@@ -419,7 +424,10 @@ def replay_recipe(
         ),
         known_gaps=list(recipe.known_gaps),
         recipe=RecipeRef(recipe_id=recipe.recipe_id, sha256=recipe.recipe_sha256(), uri=recipe_uri),
-        extra={"recipe_replay": report.as_dict()},
+        extra={
+            "recipe_replay": report.as_dict(),
+            **({"comparison": recipe.comparison} if recipe.comparison is not None else {}),
+        },
     )
     return ReplayResult(artifact=artifact, report=report, recipe=recipe)
 
@@ -460,5 +468,6 @@ def artifact_task_digest(artifact: EvaluationArtifact) -> str:
             (s.source_id, s.uri, s.revision, s.content_sha256)
             for s in sorted(artifact.sources, key=lambda s: s.source_id)
         ],
+        *([artifact.extra["comparison"]] if "comparison" in artifact.extra else []),
         length=64,
     )

@@ -27,7 +27,7 @@ def make_ws(tmp_path: Path) -> Path:
 @pytest.mark.parametrize("case", TABLE["cases"], ids=[c["name"] for c in TABLE["cases"]])
 def test_case_table(case: dict, tmp_path: Path) -> None:
     ws = make_ws(tmp_path)
-    policy = Policy.for_workspace(ws, case["mode"])
+    policy = Policy.for_workspace(ws, case["mode"], review_path=case.get("review_path"))
     raw = json.dumps(case["input"]).replace("$WS", str(ws))
     d = decide(policy, case["tool"], json.loads(raw))
     assert d.action == case["action"], d

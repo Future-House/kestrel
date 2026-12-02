@@ -17,6 +17,62 @@ see [Usage](usage.md). For implementation milestones and proposed work, see the 
    [expert review](usage.md#expert-review-and-trace-annotation). These post-run judgments are
    separate from deterministic task grades and from pre-run recipe approval.
 
+For [retrospective statement comparisons](usage.md#design-a-retrospective-comparison-from-a-brief),
+`kestrel design` uses a brief and export schema in place of a `DesignRequest` and task pool.
+Discovery records the public literature queries and inspected abstracts; the proposal pins that
+record and specifies reference quotes, join fields, selection rules, and a rubric. Live planning
+and drafting require verified LiteLLM 1.84.1 routes that send native Anthropic or strict OpenAI
+structured output, with full local schema validation. Each stage has one repair allowance.
+Proposal repair shares that allowance across JSON, schema, and correctable policy failures, and
+passes at most six diagnostics in deterministic order, prioritizing nonverbatim excerpt paths.
+Terminal policy failures stop the attempt before repair. A replacement must pass all checks
+against the same discovery record. Passing those checks establishes neither scientific
+comparability nor eligibility. A scientist's approval pins the
+proposal before freeze opens the export. Freeze writes a locked recipe with
+only the sampled evidence, and offline replay reproduces the artifact. A registered study can
+also supply its own inline comparison recipe. Expert review packages the approved artifact
+directly, so workbook reviewers and model judges use the same evidence without an agent execution
+step. The judge CLI replays recorded responses or calls a selected model under explicit USD and
+wall-time caps, and retains rubric-bound model submissions separately from human responses.
+
+`kestrel design review` validates the proposal against its pinned discovery and renders a
+projection with the digest, matching approval status, design, rubric, and cited abstracts. It
+omits queries, raw model responses and ledgers, and private approval details. The existing LDP
+and Pi chat engines use the same projection in `comparison-review` mode. The server operator
+selects a directory through `KESTREL_COMPARISON_REVIEW_DIR`; a session may read only its validated
+snapshot, with neither discovery nor commands, writes, or lookup tools exposed. Python and Pi
+apply the same exact-path policy. Record text is untrusted tool data. This policy is not OS
+isolation and live chat sends the selected material to the configured model. Agent suggestions
+stay in chat until the scientist copies them out; chat does not record design decisions.
+
+The scientist can confirm drafted lookup evidence with `kestrel design confirm-addendum`.
+The separate `kestrel.comparison_addendum/v1` record binds the draft and human confirmation to
+one proposal digest. It separates source locators and permitted excerpts, the agent's
+interpretation, and the scientist's assessment and relied-on entries. Neither approval, freeze,
+nor coverage consumes this addendum. A scientist may cite corroboration in the existing
+decision note; a design that depends on new evidence needs a new proposal that pins it. Lookup,
+reuse verification, and preparation of revised inputs remain manual. Publication releases only
+shareable evidence and rationale, with any limits on independent replay stated explicitly.
+
+An inline comparison can register a [coverage gate](usage.md#gate-outcome-judging-on-comparable-coverage)
+in `Recipe.comparison.gate`. The study supplies distinct prejoined pairs, normalized identities,
+coverage groups, and the feasibility rules. Recipe lock records the inline source content hash;
+replay preserves all pair rows, and the artifact approval binds the recipe hash and task digest,
+which includes the registered rules and external input hash declarations. This contract keeps
+join and identity normalization outside Kestrel. Gated comparisons use expert review rather
+than agent execution.
+
+The comparison review service builds separate eligibility and outcome scopes over the same pair
+evidence. Both eligibility surfaces check excerpt attribution to each side. Model labels remain
+provisional because attribution does not establish a semantic match. Coverage uses the chosen
+eligibility submission and counts each group at most once for confirmed coverage and the optimistic
+upper bound. The review store pins the audit, eligibility submission, and scoped evidence in the
+package manifest. The shared judge entry point reconstructs that scope and refuses outcome dispatch
+until confirmed group coverage reaches the registered minimum. Below that minimum, the package
+still records coverage but contains no outcome rows. The outcome submission's denominator counts
+scored pairs rather than coverage groups. The comparison path without a gate retains its existing
+rubric and review behavior.
+
 Kestrel owns the link between scientific intent, evaluation evidence, and the decision to
 adopt a change. It maintains evaluation schemas, a lightweight runner for local grading and
 replay, and review records. Existing harnesses execute pipelines, and external optimizers

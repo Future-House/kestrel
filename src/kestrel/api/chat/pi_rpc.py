@@ -33,6 +33,7 @@ from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any
 
+from kestrel.api.chat.comparison_review import review_prompt, stage_review
 from kestrel.api.chat.design_view import materialize
 from kestrel.api.chat.engine import ChatEngine, EngineContext, SessionClosed
 from kestrel.api.chat.policy import (
@@ -52,6 +53,7 @@ TOOLS = {
     "design": "read,grep,find,ls,write,edit,bash",
     "analysis": "read,grep,find,ls",  # analysis is read-only: no write, edit, or bash tool at all
     "workspace": "read,grep,find,ls,write,edit",
+    "comparison-review": "read",
 }
 MODE_PROMPT = {
     "workspace": WORKSPACE_PROMPT,
@@ -190,8 +192,11 @@ class PiRpcEngine(ChatEngine):
             )
         return [found]
 
-    def build_argv(self, ctx: EngineContext, policy_file: Path) -> list[str]:
+    def build_argv(
+        self, ctx: EngineContext, policy_file: Path, *, review_path: str | None = None
+    ) -> list[str]:
         sessions = ctx.workspace / ".kestrel" / "chat" / "pi-sessions"
+        prompt = review_prompt(review_path) if review_path else MODE_PROMPT[ctx.mode]
         return [
             *self._locate(),
             "--mode",
@@ -206,20 +211,24 @@ class PiRpcEngine(ChatEngine):
             "--no-skills",
             "--no-prompt-templates",
             "--no-themes",
+            *(["--no-context-files"] if review_path else []),
             *(["--skill", str(ASSETS / "skills" / "kestrel")] if ctx.mode == "design" else []),
             "-e",
             str(ASSETS / "extensions" / "kestrel-policy.mjs"),
             "--tools",
             TOOLS[ctx.mode],
             "--append-system-prompt",
-            MODE_PROMPT[ctx.mode],
+            prompt,
             *self.extra_args,
         ]
 
     async def start(self, ctx: EngineContext) -> None:
         self._ctx = ctx
         ws = ctx.workspace.resolve()
-        self._policy = Policy.for_workspace(ws, ctx.mode)
+        review_path = (
+            await asyncio.to_thread(stage_review, ctx) if ctx.mode == "comparison-review" else None
+        )
+        self._policy = Policy.for_workspace(ws, ctx.mode, review_path=review_path)
         chat_dir = ws / ".kestrel" / "chat"
         chat_dir.mkdir(parents=True, exist_ok=True)
         policy_file = chat_dir / f"policy-{ctx.session_id}.json"
@@ -227,11 +236,11 @@ class PiRpcEngine(ChatEngine):
             policy_file,
             json.dumps({**self._policy.to_json(), "ask_timeout_ms": 600000}, indent=2),
         )
-        if not (ws / "AGENTS.md").exists():  # never overwrite the user's own
+        if not review_path and not (ws / "AGENTS.md").exists():
             atomic_write_text(ws / "AGENTS.md", workspace_agents_md())
         if uses_design_view(ctx.mode):
             await asyncio.to_thread(materialize, ws)
-        self.argv = self.build_argv(ctx, policy_file)
+        self.argv = self.build_argv(ctx, policy_file, review_path=review_path)
         env = {
             **os.environ,
             "KESTREL_AGENT_SESSION": "1",  # backend refuses scientific approvals from this process

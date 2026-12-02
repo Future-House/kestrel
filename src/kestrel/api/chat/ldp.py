@@ -34,6 +34,7 @@ from ldp.agent import Agent
 from ldp.graph import OpResult
 
 from kestrel.agent_session import AGENT_SESSION_ENV
+from kestrel.api.chat.comparison_review import review_prompt, stage_review
 from kestrel.api.chat.design_view import materialize
 from kestrel.api.chat.engine import ChatEngine, EngineContext, SessionClosed
 from kestrel.api.chat.pi_rpc import changed_paths, summarize_args, tree_state
@@ -240,12 +241,16 @@ class ChatWorkspace:
         rel = resolve_rel(self.policy, str(path))
         return decide(self.policy, "read", {"path": rel or str(path)}).action != "deny"
 
-    def read(self, path: str = ".") -> str:
+    def read(self, path: str = ".", offset: int = 1, limit: int | None = None) -> str:
         """Read a UTF-8 text file in the workspace.
 
         Args:
             path: Workspace-relative path.
+            offset: First line to read (1-based).
+            limit: Maximum lines to read.
         """
+        if offset < 1 or (limit is not None and limit < 1):
+            return "ERROR: offset and limit must be positive"
         rel = self._rel_path(path)
         assert rel is not None
         p = self._abs(rel)
@@ -257,7 +262,12 @@ class ChatWorkspace:
         if size > READ_LIMIT:
             return f"ERROR: file is larger than {READ_LIMIT} bytes"
         try:
-            return _truncate(p.read_text(encoding="utf-8"))
+            text = p.read_text(encoding="utf-8")
+            if offset != 1 or limit is not None:
+                start = offset - 1
+                stop = None if limit is None else start + limit
+                text = "".join(text.splitlines(keepends=True)[start:stop])
+            return _truncate(text)
         except UnicodeDecodeError:
             return "ERROR: file is not UTF-8 text"
 
@@ -444,8 +454,11 @@ class LdpChatEngine(ChatEngine):
     async def start(self, ctx: EngineContext) -> None:
         self._ctx = ctx
         ws = ctx.workspace.resolve()
-        self._policy = Policy.for_workspace(ws, ctx.mode)
-        if not (ws / "AGENTS.md").exists():
+        review_path = (
+            await asyncio.to_thread(stage_review, ctx) if ctx.mode == "comparison-review" else None
+        )
+        self._policy = Policy.for_workspace(ws, ctx.mode, review_path=review_path)
+        if not review_path and not (ws / "AGENTS.md").exists():
             atomic_write_text(ws / "AGENTS.md", workspace_agents_md())
         if uses_design_view(ctx.mode):
             await asyncio.to_thread(materialize, ws)
@@ -454,6 +467,7 @@ class LdpChatEngine(ChatEngine):
             "analysis": TOOL_NAMES_ANALYSIS,
             "design": TOOL_NAMES_DESIGN,
             "workspace": (*TOOL_NAMES_ANALYSIS, "write", "edit"),
+            "comparison-review": ("read",),
         }[ctx.mode]
         bound = {
             "read": self._ws_tools.read,
@@ -468,8 +482,11 @@ class LdpChatEngine(ChatEngine):
         if self._agent is None:
             if not self.live:
                 raise LdpUnavailable("scripted LDP chat needs an agent")
-            agents_md = (ws / "AGENTS.md").read_text(encoding="utf-8")
-            prompt = MODE_PROMPT[ctx.mode] + "\n\n" + agents_md
+            if review_path:
+                prompt = review_prompt(review_path)
+            else:
+                agents_md = (ws / "AGENTS.md").read_text(encoding="utf-8")
+                prompt = MODE_PROMPT[ctx.mode] + "\n\n" + agents_md
             self._agent = make_live_agent(self._model, prompt)
             self._meter = self._meter or LMIMeter()
         else:

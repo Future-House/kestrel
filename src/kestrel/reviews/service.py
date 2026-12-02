@@ -10,9 +10,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from kestrel.agent_session import refuse_in_agent_session
 from kestrel.api.files import sha256_bytes
 from kestrel.api.store import NotFound, RunStore, SchemaDrift
-from kestrel.reviews.evidence import ReviewError, collect
+from kestrel.models import EvaluationArtifact, GraderKind
+from kestrel.recipes.replay import artifact_task_digest
+from kestrel.recipes.verifier import EXPERT_ACTOR, review_gate
+from kestrel.reviews.comparability import (
+    PAIR_KIND,
+    comparison_rubric,
+    coverage_report,
+    eligibility_excerpts,
+    evidence_strings,
+    outcome_report,
+    registered_gate,
+)
+from kestrel.reviews.evidence import Item, ReviewError, collect
 from kestrel.reviews.models import (
     EvidenceSelection,
     Mode,
@@ -44,6 +57,15 @@ CREATE TABLE IF NOT EXISTS submissions (
 
 def now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def require_outcome_coverage(manifest: dict) -> None:
+    if manifest.get("comparison_outcomes"):
+        status = manifest["coverage"]["status"]
+        if status != "ready":
+            raise ReviewError(
+                f"outcome judging is {status}; inspect registered comparison coverage"
+            )
 
 
 class Reviews:
@@ -90,8 +112,138 @@ class Reviews:
         self._store_manifest(manifest, rubric)
         return manifest["export_id"], data
 
+    def export_comparison(
+        self,
+        artifact: EvaluationArtifact,
+        *,
+        outcomes: bool = False,
+        eligibility: str | None = None,
+    ) -> tuple[str, bytes]:
+        """Package frozen comparison evidence or a coverage-only outcome audit."""
+        rubric, items, audit = self._comparison_items(artifact, outcomes, eligibility)
+        manifest, aliases = self._snapshot_items(
+            artifact.artifact_id, "lite", rubric, EvidenceSelection(), items
+        )
+        manifest["comparison_artifact"] = artifact.model_dump(mode="json")
+        if audit is not None:
+            manifest.update(comparison_outcomes=outcomes, coverage=audit)
+        data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rubric)
+        self._store_manifest(manifest, rubric)
+        return manifest["export_id"], data
+
+    def coverage(self, artifact: EvaluationArtifact, eligibility: str | None = None) -> dict:
+        _, _, audit = self._comparison_items(artifact, False, eligibility)
+        if audit is None:
+            raise ReviewError("comparison has no registered coverage gate")
+        return audit
+
+    def _eligibility_rows(self, artifact, eligibility, items_by_id):
+        if eligibility is None:
+            return {}, False
+        record = self.submission(eligibility)
+        manifest = self.manifest(record["export_id"])
+        if (
+            "coverage" not in manifest or manifest["comparison_outcomes"]
+            or manifest["comparison_artifact"] != artifact.model_dump(mode="json")
+            or record["kind"] not in {"human", "llm"}
+        ):
+            raise ReviewError("select an eligibility submission for this approved frozen artifact")
+        human = record["kind"] == "human"
+        if human and not EXPERT_ACTOR.fullmatch(record["reviewer"]):
+            raise ReviewError("eligibility decisions require an expert:<handle> reviewer")
+        pair_ids = {item.source: key for key, item in items_by_id.items()}
+        rows = {}
+        for row in record["rows"]:
+            snapshot = manifest["items"][row["item"]]
+            key = pair_ids[snapshot["source"]]
+            if (
+                row["criterion"] != "eligibility" or key in rows
+                or snapshot != items_by_id[key].snapshot(artifact.artifact_id)
+                or row["evidence_sha256"] != snapshot["evidence_sha256"]
+            ):
+                raise ReviewError("eligibility submission does not match the frozen pair evidence")
+            rows[key] = row
+        return rows, human
+
+    def _comparison_items(self, artifact, outcomes=False, eligibility=None):
+        comparison = artifact.extra.get("comparison")
+        if (
+            artifact.recipe is None
+            or artifact.review is None
+            or not isinstance(comparison, dict)
+            or comparison.get("schema_version") != "kestrel.frozen_comparison/v1"
+        ):
+            raise ReviewError("expected a replayed comparison artifact")
+        runnable, why = review_gate(artifact, for_comparison_review=True)
+        if not runnable:
+            raise ReviewError(why)
+        gate = registered_gate(comparison)
+        if gate is None and (outcomes or eligibility is not None):
+            raise ReviewError("comparison has no registered coverage gate")
+        items = {}
+        for task in artifact.tasks:
+            if task.grader.kind != GraderKind.HUMAN_REVIEW or not isinstance(task.reference, dict):
+                raise ReviewError("invalid comparison task")
+            evidence = task.context.get("export_evidence")
+            if not isinstance(evidence, str):
+                raise ReviewError("comparison task needs JSON text in context.export_evidence")
+            candidate = read_json(evidence)
+            key, context = task.task_id, task.reference
+            if gate is not None:
+                key = task.source.original_item_id if task.source else None
+                statement = task.reference.get("statement")
+                if (
+                    key not in gate.pairs or key in items
+                    or not isinstance(statement, str) or not statement.strip()
+                    or not any(text.strip() for text in evidence_strings(candidate))
+                ):
+                    raise ReviewError(
+                        "registered pair needs a unique ID and textual evidence on both sides"
+                    )
+                context = {**context, "pair": gate.pairs[key].model_dump(mode="json")}
+            items[key] = Item(
+                source=task.task_id,
+                kind=PAIR_KIND if gate is not None else "reference_statement_comparison",
+                context=context,
+                output=candidate,
+            )
+        if gate is None:
+            rubric = Rubric.model_validate(comparison["rubric"])
+            if rubric.status != "approved":
+                raise ReviewError("comparison needs an approved rubric")
+            return rubric, list(items.values()), None
+        if items.keys() != gate.pairs.keys():
+            raise ReviewError("replayed tasks do not cover every registered pair")
+        decision = next(
+            d for d in reversed(artifact.review.decisions) if d.action == "approve_review"
+        )
+        rubric = comparison_rubric(gate, artifact.case_id, decision.actor, outcomes=outcomes)
+        rows, human = self._eligibility_rows(artifact, eligibility, items)
+        audit = coverage_report(gate, rows, human=human)
+        audit.update(
+            artifact_id=artifact.artifact_id,
+            recipe_sha256=artifact.recipe.sha256,
+            task_digest=artifact_task_digest(artifact),
+            input_sha256=gate.input_sha256,
+            eligibility_submission=eligibility,
+        )
+        if outcomes:
+            items = {
+                key: item for key, item in items.items()
+                if audit["status"] == "ready"
+                and audit["pairs"][key]["eligibility_status"] == "same_contrast"
+            }
+        else:
+            items = {
+                key: item for key, item in items.items() if gate.pairs[key].identity == "match"
+            }
+        return rubric, list(items.values()), audit
+
     def _snapshot(self, run_id, mode, rubric, selection):
         items = collect(self.store, run_id, mode, selection, self.harvest_root)
+        return self._snapshot_items(run_id, mode, rubric, selection, items)
+
+    def _snapshot_items(self, run_id, mode, rubric, selection, items):
         if (
             len(items) * len(rubric.criteria) > MAX_ROWS
             or sum(1 + len(i.files) for i in items) > MAX_ROWS
@@ -208,8 +360,20 @@ class Reviews:
     def current_items(self, manifest):
         """Re-read exactly the declared evidence, binding it to the exported item snapshots."""
         run_id = manifest["run_id"]
-        selection = EvidenceSelection.model_validate(manifest["selection"])
-        items = collect(self.store, run_id, manifest["mode"], selection, self.harvest_root)
+        if "comparison_artifact" in manifest:
+            artifact = EvaluationArtifact.model_validate(manifest["comparison_artifact"])
+            coverage = manifest.get("coverage")
+            rubric, items, current = self._comparison_items(
+                artifact, manifest.get("comparison_outcomes", False),
+                coverage["eligibility_submission"] if coverage is not None else None,
+            )
+            if current != coverage or (
+                current is not None and rubric.model_dump(mode="json") != manifest["rubric"]
+            ):
+                raise ReviewError("registered comparison scope changed after export")
+        else:
+            selection = EvidenceSelection.model_validate(manifest["selection"])
+            items = collect(self.store, run_id, manifest["mode"], selection, self.harvest_root)
         by_source = {item.source: item for item in items}
         old = manifest["items"]
         changed = [
@@ -259,32 +423,85 @@ class Reviews:
             raise ReviewError(str(exc)) from exc
         # Preserve the stored surface name for existing native review records.
         return self._check(
-            manifest, reviewer, reviewed_at, rows, None, "browser", item_comments=item_comments,
+            manifest,
+            reviewer,
+            reviewed_at,
+            rows,
+            None,
+            "browser",
+            item_comments=item_comments,
         )
 
-    def _check(self, manifest, reviewer, reviewed_at, rows, workbook_hash, surface,
-               *, item_comments=None):
+    def _check(
+        self, manifest, reviewer, reviewed_at, rows, workbook_hash, surface, *, item_comments=None
+    ):
         identity = reviewer.casefold()
         for row in rows:
             snapshot = manifest["items"][row["item"]]
             row.update(item_id=snapshot["item_id"], evidence_sha256=snapshot["evidence_sha256"])
         rb = manifest["rubric"]
+        scope_errors = []
+        try:
+            items, changed, added = self.current_items(manifest)
+            if changed or added:
+                action = (
+                    "Export a new workbook."
+                    if surface == "workbook"
+                    else "Open a new native review."
+                )
+                scope_errors.append(f"Source evidence changed. {action}")
+            elif manifest.get("coverage") is not None:
+                if manifest["comparison_outcomes"]:
+                    try:
+                        require_outcome_coverage(manifest)
+                    except ReviewError as exc:
+                        scope_errors.append(str(exc))
+                elif not EXPERT_ACTOR.fullmatch(reviewer):
+                    scope_errors.append(
+                        "Eligibility decisions require an expert:<handle> reviewer."
+                    )
+                else:
+                    for row in rows:
+                        if row["status"] == "scored":
+                            item = items[row["item"]]
+                            try:
+                                row["excerpts"] = eligibility_excerpts(
+                                    row["comment"], item.context["statement"], item.output
+                                )
+                            except ValueError as exc:
+                                row.update(
+                                    status="error", score=None, errors=[*row["errors"], str(exc)]
+                                )
+        except (NotFound, SchemaDrift, ReviewError, OSError, ValueError, RecursionError):
+            changed, added = list(manifest["items"]), 0
+            scope_errors.append("The source run or evidence is no longer readable.")
         stable_rows = [{k: v for k, v in row.items() if k != "item"} for row in rows]
         stable_rows.sort(key=lambda r: (r["item_id"], r["criterion"]))
         fingerprint_parts = [
-            "human", rb["study_id"], rb["version"], identity, reviewed_at, stable_rows,
+            "human",
+            rb["study_id"],
+            rb["version"],
+            identity,
+            reviewed_at,
+            stable_rows,
         ]
         if item_comments:
+
             def comment_key(alias):
                 snapshot = manifest["items"][alias]
                 # Comment-only revisions have no score rows to bind the evidence digest.
-                return (snapshot["item_id"],) if rows else (
-                    snapshot["item_id"], snapshot["evidence_sha256"],
+                return (
+                    (snapshot["item_id"],)
+                    if rows
+                    else (
+                        snapshot["item_id"],
+                        snapshot["evidence_sha256"],
+                    )
                 )
 
-            fingerprint_parts.append(sorted(
-                (*comment_key(alias), text) for alias, text in item_comments.items()
-            ))
+            fingerprint_parts.append(
+                sorted((*comment_key(alias), text) for alias, text in item_comments.items())
+            )
         fingerprint = digest(fingerprint_parts)
         with self._db() as db:
             duplicate = db.execute(
@@ -293,18 +510,7 @@ class Reviews:
         errors = []
         if duplicate:
             errors.append("This reviewer submission is already stored.")
-        try:
-            _, changed, added = self.current_items(manifest)
-            if changed or added:
-                action = (
-                    "Export a new workbook."
-                    if surface == "workbook"
-                    else "Open a new native review."
-                )
-                errors.append(f"Source evidence changed. {action}")
-        except (NotFound, SchemaDrift, ReviewError, OSError, ValueError, RecursionError):
-            changed, added = list(manifest["items"]), 0
-            errors.append("The source run or evidence is no longer readable.")
+        errors.extend(scope_errors)
         result = {
             "export_id": manifest["export_id"],
             "study_id": rb["study_id"],
@@ -318,6 +524,8 @@ class Reviews:
             "changed_items": changed,
             "added_items": added,
         }
+        if manifest.get("comparison_outcomes") and not errors:
+            result["outcomes"] = outcome_report(rows)
         if surface == "browser":
             result["surface"] = surface
         if item_comments:
@@ -338,6 +546,9 @@ class Reviews:
             raise ReviewError(" ".join(preview["errors"]))
         if not secrets.compare_digest(preview.pop("confirmation").encode(), confirmation.encode()):
             raise ReviewError("preview is stale or does not match this submission")
+        manifest = self.manifest(preview["export_id"])
+        if manifest.get("coverage") is not None and not manifest["comparison_outcomes"]:
+            refuse_in_agent_session("confirm comparison eligibility")
         return self.record("human", identity, preview, fingerprint)
 
     def record(self, kind, identity, submission, fingerprint):
@@ -392,10 +603,20 @@ class Reviews:
 
     def human_history(self, run_id, mode):
         return [
-            {k: record[k] for k in (
-                "submission_id", "reviewer", "review_date", "imported_at", "counts",
-                "study_id", "rubric_version", "rubric_status",
-            )} | {"surface": record.get("surface", "workbook")}
+            {
+                k: record[k]
+                for k in (
+                    "submission_id",
+                    "reviewer",
+                    "review_date",
+                    "imported_at",
+                    "counts",
+                    "study_id",
+                    "rubric_version",
+                    "rubric_status",
+                )
+            }
+            | {"surface": record.get("surface", "workbook")}
             for record, _ in self._human_records(run_id, mode)
         ]
 
@@ -407,10 +628,17 @@ class Reviews:
         mode = manifest["mode"]
         entries = []
         for record, saved in self._human_records(run_id, mode):
-            saved_alias = next((key for key, candidate in saved["items"].items() if (
-                candidate["item_id"] == item["item_id"]
-                and candidate["evidence_sha256"] == item["evidence_sha256"]
-            )), None)
+            saved_alias = next(
+                (
+                    key
+                    for key, candidate in saved["items"].items()
+                    if (
+                        candidate["item_id"] == item["item_id"]
+                        and candidate["evidence_sha256"] == item["evidence_sha256"]
+                    )
+                ),
+                None,
+            )
             if saved_alias is None:
                 continue
             comment = record.get("item_comments", {}).get(saved_alias)
@@ -427,10 +655,13 @@ class Reviews:
                     if row["comment"] or row["status"] not in {"unanswered", "row_missing"}
                 ]
                 if responses or comment:
-                    entries.append({
-                        **entry, "rows": responses,
-                        "rubric": {k: record[k] for k in ("study_id", "rubric_version")},
-                    })
+                    entries.append(
+                        {
+                            **entry,
+                            "rows": responses,
+                            "rubric": {k: record[k] for k in ("study_id", "rubric_version")},
+                        }
+                    )
         return entries
 
     @staticmethod

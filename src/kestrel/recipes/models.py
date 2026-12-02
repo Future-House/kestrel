@@ -35,6 +35,7 @@ from kestrel.models import (
     GraderKind,
 )
 from kestrel.models.common import StrictModel, canonical_json
+from kestrel.reviews.comparability import registered_gate
 
 RECIPE_SCHEMA_VERSION = "kestrel.recipe/v1"
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -236,6 +237,7 @@ class Recipe(StrictModel):
     selection: Selection = Field(default_factory=Selection)
     constructs: list[Construct] = Field(default_factory=list)
     known_gaps: list[str] = Field(default_factory=list)
+    comparison: dict[str, JsonValue] | None = None
 
     @field_validator("schema_version")
     @classmethod
@@ -261,13 +263,31 @@ class Recipe(StrictModel):
                 raise ValueError(f"build refers to unknown source {b.source!r}")
         if not self.builds:
             raise ValueError("recipe needs at least one build")
+        if gate := registered_gate(self.comparison):
+            if (
+                len(self.sources) != 1
+                or len(self.builds) != 1
+                or self.sources[0].kind != SourceKind.INLINE
+                or self.builds[0].steps
+                or self.selection.size is not None
+                or self.builds[0].grader.kind != GraderKind.HUMAN_REVIEW
+            ):
+                raise ValueError(
+                    "gated comparison needs one inline human_review build without steps or sampling"
+                )
+            ids = [row.get(self.builds[0].map.id_field) for row in self.sources[0].rows or []]
+            if any(not isinstance(key, str) for key in ids) or sorted(ids) != sorted(gate.pairs):
+                raise ValueError("gated comparison needs one inline row per registered pair ID")
         return self
 
     def source(self, source_id: str) -> RecipeSource:
         return next(s for s in self.sources if s.source_id == source_id)
 
     def canonical(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", by_alias=True)
+        data = self.model_dump(mode="json", by_alias=True)
+        if self.comparison is None:
+            data.pop("comparison")  # Preserve hashes of existing recipes.
+        return data
 
     def recipe_sha256(self) -> str:
         """Content hash of the recipe (independent of YAML formatting)."""

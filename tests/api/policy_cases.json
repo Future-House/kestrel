@@ -13,9 +13,18 @@
     "runs/r1/run.json",
     "results/projects/demo/experiments/check/runs/r1/batch.json",
     ".kestrel/audit.jsonl",
+    ".kestrel/chat/s-review.comparison-review.json",
     ".kestrel/design_view/bench/a.variants.dev.yaml"
   ],
   "cases": [
+    {"name": "comparison review reads the selected snapshot", "mode": "comparison-review", "review_path": ".kestrel/chat/s-review.comparison-review.json", "tool": "read", "input": {"path": ".kestrel/chat/s-review.comparison-review.json"}, "action": "allow"},
+    {"name": "comparison review fails closed without selection", "mode": "comparison-review", "tool": "read", "input": {"path": ".kestrel/chat/s-review.comparison-review.json"}, "action": "deny", "reason": "selected proposal snapshot"},
+    {"name": "comparison review cannot list its directory", "mode": "comparison-review", "review_path": ".kestrel/chat/s-review.comparison-review.json", "tool": "ls", "input": {"path": ".kestrel/chat"}, "action": "deny", "reason": "selected proposal snapshot"},
+    {"name": "comparison review cannot read unrelated runs", "mode": "comparison-review", "review_path": ".kestrel/chat/s-review.comparison-review.json", "tool": "read", "input": {"path": "runs/r1/run.json"}, "action": "deny", "reason": "selected proposal snapshot"},
+    {"name": "comparison review cannot edit even its snapshot", "mode": "comparison-review", "review_path": ".kestrel/chat/s-review.comparison-review.json", "tool": "edit", "input": {"path": ".kestrel/chat/s-review.comparison-review.json"}, "action": "deny", "reason": "selected proposal snapshot"},
+    {"name": "comparison review cannot approve from bash", "mode": "comparison-review", "tool": "bash", "input": {"command": "kestrel design approve design"}, "action": "deny", "reason": "selected proposal snapshot"},
+    {"name": "comparison review cannot run lookups", "mode": "comparison-review", "tool": "bash", "input": {"command": "curl https://example.org/dataset-card"}, "action": "deny", "reason": "selected proposal snapshot"},
+    {"name": "comparison addendum confirmation is a human decision", "mode": "design", "tool": "bash", "input": {"command": "kestrel design confirm-addendum design draft.json"}, "action": "deny", "reason": "scientific judgment"},
     {"name": "workspace chat reads runs", "mode": "workspace", "tool": "read", "input": {"path": "runs/r1/run.json"}, "action": "allow"},
     {"name": "workspace chat cannot read raw variants", "mode": "workspace", "tool": "read", "input": {"path": "suites/bench/variants/a.variants.yaml"}, "action": "deny", "reason": "held-out"},
     {"name": "workspace chat asks before drafting", "mode": "workspace", "tool": "write", "input": {"path": "proposals/draft.md"}, "action": "ask", "kind": "write"},

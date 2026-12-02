@@ -24,7 +24,7 @@ function makeWs() {
 for (const c of table.cases) {
   test(c.name, () => {
     const ws = makeWs();
-    const policy = makePolicy(ws, c.mode);
+    const policy = makePolicy(ws, c.mode, c.review_path);
     const input = JSON.parse(JSON.stringify(c.input).replaceAll("$WS", ws.replaceAll("\\", "\\\\")));
     const d = decide(policy, c.tool, input);
     assert.equal(d.action, c.action, JSON.stringify(d));
