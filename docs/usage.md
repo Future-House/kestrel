@@ -4,7 +4,7 @@ Install Kestrel from the [README](../README.md#install), then choose a workflow:
 
 - [Design an evaluation](#design-an-evaluation): Start from a measurement question or replay a recipe.
 - [Run an agent](#run-an-agent): Score an agent against an artifact and record resource use.
-- [Review results](#review-results): Inspect recorded runs or exchange expert reviews.
+- [Review results](#review-results): Inspect recorded runs, exchange expert reviews, or attach external evidence.
 
 For import, creation, export, stage tasks, and manifest fields, see [Pipelines](pipelines.md).
 The [architecture](architecture.md#evaluation-flow) explains which records and permissions each step owns.
@@ -1403,3 +1403,20 @@ without conversation, task-parent, or span-parent evidence as unlinked, even whe
 in project or usage lists; ambiguous counts identify trajectories with multiple distinct asserted
 parents. Missing harvests and absent references limit coverage, and the counts are not a
 validation of graph completeness or scientific quality.
+
+
+### External evaluation evidence
+
+Store each external measurement as a `kestrel.evaluation_evidence/v1` JSON sidecar next to the run. Use `kestrel schema evidence` to export the interchange schema and `kestrel.models.evidence.EvaluationEvidence.model_validate_json(path.read_bytes())` to import a record from Python. Supply the exact evaluation artifact and its `construct_id`, outcome references for the subject and any comparator, checkpoint identifiers, method, tool and version, experimental conditions, units, supporting artifact references and limitations. References use a URI and `sha256:` of the file bytes. Use relative URIs for portable local bundles and verify the bytes and construct binding when reviewing a bundle; the parser validates the record without opening references or attesting its contents.
+
+An `assessed` record contains a finite `value`, optionally with an uncertainty interval whose `method` and `level` describe how it was estimated. A paired contrast is subject minus reference in the given `unit`. Use `unassessed` for a probe not undertaken, `unavailable` for inaccessible data or internals, `unsupported` for an incompatible system or method, and `failed` for an attempted measurement without a valid result. Record a reason rather than a zero. `variant_hash` links an intervention contrast to `Variant.content_hash()`; retain its configuration and approval record with the evidence. A trusted adapter can implement `apply_variant_operation(VariantOperation)` for `action: external`; it must return a runnable `AgentUnderTest` and leave the original agent unchanged. The existing grader receives its ordinary response, not the probe result.
+
+To use `SecondaryDecisionPolicy` (`kestrel schema secondary-decision-policy`), publish or lock the policy JSON and record its `digest()` before opening outcomes. Register the ordered system IDs, scientific and secondary endpoints, conditions, tool versions, interval method and confidence level, meaningful margins in each endpoint's units, and the relevance and independence of the probe. Put that digest in both paired contrast records as `policy_sha256`. Call `policy.decide(primary, secondary)` with the validated records. The method abstains unless the primary interval lies entirely inside its equivalence margin and the secondary measurement has matching registered conditions and outcome references. A preference requires the secondary interval to lie wholly beyond its own margin in one direction. The return value is a decision for this pair, not a grade or a ranking. Keep incomparable results and the full primary outcome panel visible. Kestrel does not generate the intervals, attest that the policy was fixed before outcome access, or add the sidecars to `MetricProfile` aggregation or the HTTP run views.
+
+The optional [NNsight example](../examples/nnsight_evidence.py) uses a two-layer PyTorch model with fixed weights and checks a targeted internal change against an identity operation and an unrelated output. It writes a local evidence bundle without model downloads, GPU, or API credentials. The example passed on arm64 macOS with Python 3.12, NNsight 0.8.4, and CPU PyTorch 2.11.0. The target grade changed from 1 to 0 under activation replacement; the unrelated grade and both identity-control grades stayed at 1. The artifact check verifies the linked file hashes. These are fixture checks, not evidence of scientific validity. To run the example and its artifact check from a checkout, use a separate environment with Kestrel's development dependencies:
+
+```bash
+uv pip install 'nnsight==0.8.4' 'torch==2.11.0' 'transformers==4.57.6'
+HF_HUB_OFFLINE=1 python -m examples.nnsight_evidence /tmp/kestrel-mechanistic-example
+HF_HUB_OFFLINE=1 pytest tests/test_evaluation_evidence.py -k nnsight
+```

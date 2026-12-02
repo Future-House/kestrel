@@ -274,15 +274,16 @@ def test_cli_run_agent_exposes_aut_spend_cap():
         assert ctx.params["stop_if_usage_unposted"] is True
 
 
-@pytest.mark.parametrize("kind", ["run", "agent-runs-manifest"])
-def test_cli_schema_run(kind):
+@pytest.mark.parametrize(
+    "kind", ["run", "agent-runs-manifest", "evidence", "secondary-decision-policy"]
+)
+def test_cli_schema(kind):
     r = runner.invoke(app, ["schema", kind])
     assert r.exit_code == 0
     assert json.loads(r.output)["type"] == "object"
 
 
-@pytest.mark.parametrize("kind", ["evidence", "secondary-decision-policy"])
-def test_cli_schema_rejects_unavailable_kinds(kind):
-    r = runner.invoke(app, ["schema", kind])
+def test_cli_schema_rejects_unknown_kind():
+    r = runner.invoke(app, ["schema", "unknown-kind"])
     assert r.exit_code == 2, r.exception
-    assert f"unknown schema '{kind}'" in r.output
+    assert "unknown schema 'unknown-kind'" in r.output

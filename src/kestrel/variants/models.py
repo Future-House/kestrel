@@ -54,6 +54,7 @@ class OperationAction(StrEnum):
     ENABLE_COMPONENT = "enable_component"
     NOOP = "noop"
     COSMETIC = "cosmetic"  # wording-only change of a prompt component
+    EXTERNAL = "external"  # ref identifies an adapter-owned intervention, not a Python import
 
 
 class VariantOperation(StrictModel):
@@ -64,8 +65,8 @@ class VariantOperation(StrictModel):
 
     @model_validator(mode="after")
     def _shape(self) -> VariantOperation:
-        if self.action == OperationAction.MUTATION and not self.ref:
-            raise ValueError("mutation operation needs 'ref'")
+        if self.action in {OperationAction.MUTATION, OperationAction.EXTERNAL} and not self.ref:
+            raise ValueError(f"{self.action} operation needs 'ref'")
         needs_component = {
             OperationAction.REMOVE_COMPONENT,
             OperationAction.ENABLE_COMPONENT,

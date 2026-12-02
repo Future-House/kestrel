@@ -1279,7 +1279,7 @@ def schema(
         typer.Argument(
             help="artifact | request | run | agent-runs-manifest | variant-set | profile | "
             "prereg | recipe | agent-spec | chat-events | api-events | usage | child-span | "
-            "handoff | stage-graph | non-inferiority | batch"
+            "handoff | stage-graph | non-inferiority | batch | evidence | secondary-decision-policy"
         ),
     ] = "artifact",
 ) -> None:
@@ -1299,6 +1299,11 @@ def schema(
         "profile": MetricProfile,
         "prereg": Preregistration,
     }
+    if kind in ("evidence", "secondary-decision-policy"):
+        from kestrel.models.evidence import EvaluationEvidence, SecondaryDecisionPolicy
+
+        models["evidence"] = EvaluationEvidence
+        models["secondary-decision-policy"] = SecondaryDecisionPolicy
     if kind == "usage":
         from kestrel.models.usage import UsageSnapshot
 

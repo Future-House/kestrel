@@ -62,8 +62,25 @@ def test_variant_kind_direction_consistency():
         _v("x", "neutral", {"action": "noop"}, "improve")
     with pytest.raises(ValueError, match="approved_by"):
         _v("x", "neutral", {"action": "noop"}, "none", status="approved")
-    with pytest.raises(ValueError, match="ref"):
-        VariantOperation(action="mutation")
+    for action in ("mutation", "external"):
+        with pytest.raises(ValueError, match="ref"):
+            VariantOperation(action=action)
+
+
+def test_external_neutral_control_keeps_grading_independent(pool):
+    class ExternalControl(ToyScienceAgent):
+        def apply_variant_operation(self, op):
+            if op.action != OperationAction.EXTERNAL or op.ref != "local:identity":
+                raise NotImplementedError("Intervention unavailable on this adapter.")
+            return ToyScienceAgent()
+
+    neutral = _v("identity", "neutral", {"action": "external", "ref": "local:identity"}, "none")
+    artifact = _artifact(pool, ["ci-01"])
+    reference = run_artifact(artifact, ExternalControl())
+    control = run_artifact(artifact, apply_variant(ExternalControl(), neutral))
+    assert control.graded() and control.graded() == reference.graded()
+    with pytest.raises(VariantNotApplicable):
+        apply_variant(ToyScienceAgent(), neutral)
 
 
 def test_classify_is_direction_aware():

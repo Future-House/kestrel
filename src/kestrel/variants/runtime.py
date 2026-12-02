@@ -17,8 +17,9 @@ def apply_variant(agent: Any, variant: Variant) -> AgentUnderTest:
 
     - ``mutation``: resolve the mutation ref (builtin id or ``python:<module>:<attr>``).
     - ``noop``: behaviourally identical copy.
-    - component operations: delegated to ``agent.apply_variant_operation(op)``; adapters for
-      real agents (Edison jobs, CLI agents; planned M4) implement this hook.
+    - component and external operations: delegated to ``agent.apply_variant_operation(op)``.
+      The adapter resolves external refs and returns a separate runnable agent; grading still
+      uses the same evaluation artifact. The ref is never imported or executed by Kestrel.
     """
     from kestrel.mutations.base import identity_copy, resolve_mutation  # lazy: avoids a cycle
 
@@ -31,7 +32,7 @@ def apply_variant(agent: Any, variant: Variant) -> AgentUnderTest:
     if hook is None:
         raise VariantNotApplicable(
             f"agent {getattr(agent, 'name', agent)!r} has no apply_variant_operation(); "
-            f"cannot apply {op.action} to {op.component_id!r}"
+            f"cannot apply {op.action} to {(op.component_id or op.ref)!r}"
         )
     try:
         return hook(op)
