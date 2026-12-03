@@ -38,6 +38,7 @@ class Export(StrictModel):
     include_verbose: bool = False
     selection: EvidenceSelection = Field(default_factory=EvidenceSelection)
     allow_draft: bool = False
+    allow_html: bool = False
 
 
 class WorkbookUpload(StrictModel):
@@ -62,6 +63,7 @@ class OpenReview(StrictModel):
     mode: Mode = "lite"
     rubric: tuple[Identifier, Identifier] | None = None
     selection: EvidenceSelection = Field(default_factory=EvidenceSelection)
+    allow_html: bool = False
 
 
 ItemAlias = Annotated[str, StringConstraints(pattern=r"^I[0-9]{4}$")]
@@ -112,6 +114,7 @@ def _export_bundle(reviews: Reviews, run_id: str, body: Export) -> tuple[str, by
             body.rubric or default_rubric(mode),
             body.selection,
             allow_draft=body.rubric is None or body.allow_draft,
+            allow_html=body.allow_html,
         )
 
     key, lite = build(body.mode)
@@ -160,7 +163,14 @@ def routes(reviews: Reviews, *, actor: str | None = None) -> APIRouter:
     async def open_review(run_id: str, request: Request):
         body = await _body(request, OpenReview, 2 * 1024 * 1024)
         return await run_in_threadpool(
-            checked, reviews.open_review, run_id, body.mode, body.selection, body.rubric
+            checked,
+            lambda: reviews.open_review(
+                run_id,
+                body.mode,
+                body.selection,
+                body.rubric,
+                allow_html=body.allow_html,
+            ),
         )
 
     @router.get("/native/{review_id}/evidence/{item}")

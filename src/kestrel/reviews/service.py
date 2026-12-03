@@ -154,10 +154,13 @@ class Reviews:
         selection: EvidenceSelection,
         *,
         allow_draft: bool = False,
+        allow_html: bool = False,
     ) -> tuple[str, bytes]:
         if rubric.status == "draft" and not allow_draft:
             raise ReviewError("draft rubric requires explicit testing opt-in")
-        manifest, aliases = self._snapshot(run_id, mode, rubric, selection)
+        manifest, aliases = self._snapshot(
+            run_id, mode, rubric, selection, allow_html=allow_html
+        )
         data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rubric)
         self._store_manifest(manifest, rubric)
         return manifest["export_id"], data
@@ -381,11 +384,13 @@ class Reviews:
             }
         return rubric, list(items.values()), audit
 
-    def _snapshot(self, run_id, mode, rubric, selection):
+    def _snapshot(self, run_id, mode, rubric, selection, *, allow_html: bool = False):
         items = collect(self.store, run_id, mode, selection, self.harvest_root)
-        return self._snapshot_items(run_id, mode, rubric, selection, items)
+        return self._snapshot_items(
+            run_id, mode, rubric, selection, items, allow_html=allow_html
+        )
 
-    def _snapshot_items(self, run_id, mode, rubric, selection, items):
+    def _snapshot_items(self, run_id, mode, rubric, selection, items, *, allow_html: bool = False):
         if (
             len(items) * len(rubric.criteria) > MAX_ROWS
             or sum(1 + len(i.files) for i in items) > MAX_ROWS
@@ -403,6 +408,7 @@ class Reviews:
             "mode": mode,
             "rubric": rubric.model_dump(mode="json"),
             "selection": selection.model_dump(mode="json"),
+            **({"allow_html": True} if allow_html else {}),
             "items": {alias: item.snapshot(run_id) for alias, item in aliases.items()},
         }
         return manifest, aliases
@@ -435,7 +441,7 @@ class Reviews:
                 if read_json(content)["status"] == "approved"
             ]
 
-    def open_review(self, run_id, mode, selection, rubric_key):
+    def open_review(self, run_id, mode, selection, rubric_key, *, allow_html: bool = False):
         rubric = default_rubric(mode)
         if rubric_key is not None:
             with self._db() as db:
@@ -445,7 +451,9 @@ class Reviews:
             if not row or read_json(row[0])["status"] != "approved":
                 raise ReviewError("unknown approved study or rubric version")
             rubric = Rubric.model_validate_json(row[0])
-        manifest, aliases = self._snapshot(run_id, mode, rubric, selection)
+        manifest, aliases = self._snapshot(
+            run_id, mode, rubric, selection, allow_html=allow_html
+        )
         # Project evidence explicitly: manifest sources and file paths can identify the system.
         items = []
         for alias, item in aliases.items():
@@ -487,7 +495,8 @@ class Reviews:
         file = item.files[artifact_id - 1]
         if file.data is None:
             raise NotFound(alias)
-        return file.data, f"{alias}-{artifact_id}{file.download_suffix()}"
+        allow_html = bool(manifest.get("allow_html", False))
+        return file.data, f"{alias}-{artifact_id}{file.download_suffix(allow_html=allow_html)}"
 
     def manifest(self, export_id: str, run_id: str | None = None) -> dict:
         with self._db() as db:

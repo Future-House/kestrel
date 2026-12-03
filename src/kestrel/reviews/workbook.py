@@ -94,6 +94,7 @@ def package(manifest, items, rubric: Rubric) -> tuple[bytes, str]:
     for row in _rubric_rows(rubric):
         _row(criteria, row)
     _row(evidence, ("Item", "Kind", "Evidence or artifact", "Preview", "Availability"))
+    allow_html = bool(manifest.get("allow_html", False))
     output = BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
         if "coverage" in manifest:
@@ -115,7 +116,7 @@ def package(manifest, items, rubric: Rubric) -> tuple[bytes, str]:
             link.hyperlink = target
             item_row = link.row
             for i, file in enumerate(item.files, 1):
-                relative = f"evidence/{alias}-{i}{file.download_suffix()}"
+                relative = f"evidence/{alias}-{i}{file.download_suffix(allow_html=allow_html)}"
                 if file.data is not None:
                     archive.writestr(relative, file.data)
                 _, _, link, *_ = _row(

@@ -871,3 +871,129 @@ def test_cli_exports_and_previews_with_no_api(tmp_path: Path, runs_dir):
     result = runner.invoke(app, ["review", "import", str(completed), "--runs-dir", str(runs_dir)])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["counts"]["error"] == 1
+
+
+def test_yaml_preserved_by_default_and_html_requires_opt_in(browser_client, tmp_path: Path):
+    client, root = browser_client
+    (root / "report.html").write_text("<html><body><h1>Study report</h1></body></html>")
+    (root / "summary.htm").write_text("<html><body>Short report</body></html>")
+    (root / "bounds.yaml").write_text("study: S1\nseries: [GSE1]\n")
+    (root / "reading.yml").write_text("study: S1\nsamples: {}\n")
+    selection = {
+        "stage_outputs": [
+            {
+                "path": "report.html",
+                "label": "HTML report",
+                "context": "Inspect the rendered report and YAML files.",
+                "inputs": [
+                    {"path": "bounds.yaml", "label": "Bounds YAML"},
+                    {"path": "reading.yml", "label": "Reading YML"},
+                    {"path": "summary.htm", "label": "Short HTML"},
+                ],
+            }
+        ],
+    }
+
+    # Default export preserves .yaml/.yml but keeps .html/.htm as .bin.
+    default_export = client.post(f"{EXPERT}/export", headers=WRITE, json={"selection": selection})
+    assert default_export.status_code == 200
+    _, files_default = _unpack(default_export.content)
+    default_names = set(files_default)
+    assert any(n.endswith(".yaml") for n in default_names)
+    assert any(n.endswith(".yml") for n in default_names)
+    assert not any(n.endswith((".html", ".htm")) for n in default_names)
+    assert sum(1 for n in default_names if n.endswith(".bin")) == 2
+
+    # API opt-in preserves .html/.htm in both native downloads and workbook exports with links.
+    opened = client.post(
+        f"{EXPERT}/native/open",
+        headers=WRITE,
+        json={"selection": selection, "allow_html": True},
+    )
+    assert opened.status_code == 200, opened.text[:200]
+    opened_data = opened.json()
+    stage_item = next(i for i in opened_data["items"] if i["kind"] == "Stage-final output")
+    base = f"{EXPERT}/native/{opened_data['review_id']}/evidence/{stage_item['id']}"
+    dispositions = {}
+    for artifact in stage_item["artifacts"]:
+        resp = client.get(base, params={"artifact": artifact["id"]})
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "application/octet-stream"
+        assert resp.headers["content-disposition"].startswith("attachment;")
+        dispositions[artifact["label"]] = resp.headers["content-disposition"]
+    assert dispositions["HTML report"].endswith('.html"')
+    assert dispositions["Short HTML"].endswith('.htm"')
+    assert dispositions["Bounds YAML"].endswith('.yaml"')
+    assert dispositions["Reading YML"].endswith('.yml"')
+
+    api_export = client.post(
+        f"{EXPERT}/export",
+        headers=WRITE,
+        json={"selection": selection, "allow_html": True},
+    )
+    assert api_export.status_code == 200
+    xlsx_html, files_html = _unpack(api_export.content)
+    assert any(n.endswith(".html") for n in files_html)
+    assert any(n.endswith(".htm") for n in files_html)
+    assert any(n.endswith(".yaml") for n in files_html)
+    assert any(n.endswith(".yml") for n in files_html)
+    wb = load_workbook(BytesIO(xlsx_html))
+    evidence_sheet = wb["Evidence"]
+    links = {
+        row[1].value: (row[2].value, row[2].hyperlink.target if row[2].hyperlink else None)
+        for row in evidence_sheet.iter_rows(min_row=2)
+    }
+    for label, suffix in (
+        ("HTML report", ".html"),
+        ("Short HTML", ".htm"),
+        ("Bounds YAML", ".yaml"),
+        ("Reading YML", ".yml"),
+    ):
+        rel, target = links[label]
+        assert rel is not None and rel.endswith(suffix)
+        assert target == rel
+        assert rel in files_html
+    wb.close()
+
+    # CLI --allow-html preserves links and round-trips through review import.
+    rubric_path = tmp_path / "rubric.json"
+    rubric_path.write_text(json.dumps(RUBRIC))
+    evidence_path = tmp_path / "selection.json"
+    evidence_path.write_text(json.dumps(selection))
+    dest = tmp_path / "html-package.zip"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "review",
+            "export",
+            RUN,
+            "--rubric",
+            str(rubric_path),
+            "--evidence",
+            str(evidence_path),
+            "--allow-html",
+            "--out",
+            str(dest),
+            "--runs-dir",
+            str(root),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    cli_xlsx, cli_files = _unpack(dest.read_bytes())
+    assert any(n.endswith(".html") for n in cli_files)
+    assert any(n.endswith(".yaml") for n in cli_files)
+    wb_cli = load_workbook(BytesIO(cli_xlsx), read_only=True)
+    alias = wb_cli["Review"]["A2"].value
+    wb_cli.close()
+    completed = tmp_path / "completed.xlsx"
+    completed.write_bytes(_complete(cli_xlsx, "Reviewer", alias, "1"))
+    preview = runner.invoke(app, ["review", "import", str(completed), "--runs-dir", str(root)])
+    assert preview.exit_code == 0, preview.output
+    token = json.loads(preview.stdout)["confirmation"]
+    confirmed = runner.invoke(
+        app,
+        ["review", "import", str(completed), "--confirm", token, "--runs-dir", str(root)],
+    )
+    assert confirmed.exit_code == 0, confirmed.output
+    assert json.loads(confirmed.stdout)["counts"]["scored"] == 1

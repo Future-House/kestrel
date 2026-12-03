@@ -20,7 +20,10 @@ from kestrel.stages.promote import HANDOFF_FILENAME
 MAX_EVIDENCE = 64 * 1024 * 1024
 MAX_ITEMS = 5000
 MAX_ATTACHMENTS = 50
-_SAFE_EXTENSIONS = {".json", ".pdf", ".png", ".jpg", ".jpeg", ".txt", ".md", ".webp"}
+_SAFE_EXTENSIONS = {
+    ".json", ".pdf", ".png", ".jpg", ".jpeg", ".txt", ".md", ".webp", ".yaml", ".yml",
+}
+_HTML_EXTENSIONS = {".html", ".htm"}
 
 
 class ReviewError(ValueError):
@@ -33,9 +36,9 @@ class EvidenceFile:
     source: str
     data: bytes | None = field(repr=False)
 
-    def download_suffix(self) -> str:
+    def download_suffix(self, *, allow_html: bool = False) -> str:
         suffix = PurePosixPath(self.source).suffix.lower()
-        if suffix in _SAFE_EXTENSIONS:
+        if suffix in _SAFE_EXTENSIONS or (allow_html and suffix in _HTML_EXTENSIONS):
             return suffix
         return ".txt" if suffix in {".csv", ".tsv"} else ".bin"
 

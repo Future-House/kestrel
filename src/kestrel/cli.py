@@ -1872,6 +1872,10 @@ def review_export(
     mode: Annotated[str, typer.Option(help="lite or verbose.")] = "lite",
     evidence: Annotated[Path | None, typer.Option(help="Evidence selection JSON.")] = None,
     allow_draft: bool = False,
+    allow_html: Annotated[
+        bool,
+        typer.Option(help="Preserve .html/.htm links in the ZIP for trusted local reports."),
+    ] = False,
     runs_dir: Path = Path(RUNS_DIR),
     harvest_root: Path | None = None,
 ) -> None:
@@ -1887,7 +1891,9 @@ def review_export(
         selection = EvidenceSelection.model_validate(
             read_json(evidence.read_bytes()) if evidence else {}
         )
-        key, data = reviews.export(run_id, mode, rb, selection, allow_draft=allow_draft)
+        key, data = reviews.export(
+            run_id, mode, rb, selection, allow_draft=allow_draft, allow_html=allow_html
+        )
         with out.open("xb") as target:
             target.write(data)
         typer.echo(json.dumps({"export_id": key, "path": str(out)}))

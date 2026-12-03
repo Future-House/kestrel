@@ -1453,9 +1453,12 @@ the ZIP does not contain the source mapping and an unrelated Kestrel store canno
 Lite omits stored model, harness, agent, and automated judge fields and uses randomized
 item aliases in both native review and workbooks. It does not scan task context, output text,
 or artifact bytes for identities.
-Before sharing a ZIP, verify its contents are suitable for the reviewer. Binary artifacts with
-unrecognized extensions are packaged as `.bin`; CSV and TSV artifacts are packaged as `.txt`
-so they do not open as spreadsheets by default. Their bytes are unchanged.
+Before sharing a ZIP, verify its contents are suitable for the reviewer. YAML (`.yaml`, `.yml`)
+and other safe text or media extensions keep their suffix; CSV and TSV artifacts are packaged as
+`.txt` so they do not open as spreadsheets by default; HTML (`.html`, `.htm`) and unrecognized
+extensions are packaged as `.bin` by default. Pass `--allow-html` on `kestrel review export` (or
+`allow_html: true` on the Python/HTTP review APIs) to preserve `.html`/`.htm` links when exporting
+trusted local reports. Artifact bytes are unchanged.
 
 Extract the full ZIP and keep `review.xlsx` beside `evidence/` so the relative links resolve.
 The **Evidence** sheet shows previews and unavailable files; linked files contain full evidence.
