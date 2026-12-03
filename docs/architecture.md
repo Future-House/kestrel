@@ -993,9 +993,12 @@ on replay.
 
 The Python [multi-view study writer](usage.md#write-a-multi-view-study-report) indexes named
 presentations in one `report.md`. Analytical revisions record sources, settings, view selection
-rules, and derived table hashes. Presentation revisions reference verified analytical files and
-pin the renderer, captions, and paired SVG and PNG outputs. Shared tables stay in their original
-revision so a new renderer or metric can publish independently. The writer does not define
+rules, and derived table hashes. Presentation revisions reference verified analytical files, reject
+blank captions, and pin the renderer, structured per-figure captions, and paired SVG and PNG outputs
+(readable via `Study.read_view`). Optional Matplotlib consumers can reuse `kestrel.reports.figures`
+for fixed-width publication layout roles, shared style application, deterministic SVG/PNG saving,
+and renderer version metadata (`examples/study_report_example.py`). Shared tables stay in their
+original revision so a new renderer or metric can publish independently. The writer does not define
 scientific eligibility or weighting, and the standalone report commands retain their file formats.
 
 **Planned, optional adapters.** Build analysis on the existing Python models and functions so

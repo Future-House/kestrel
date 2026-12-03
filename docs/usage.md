@@ -1076,32 +1076,60 @@ study.write_analysis(
 ```
 
 In a separate presentation step, pass `(analysis_revision, relative_filename)` references to
-`write_view`. The renderer receives those verified paths and an output directory. For example,
-if `draw_counts(table_path, output_directory)` writes `counts.svg` and `counts.png`:
+`write_view`. The renderer receives those verified paths and an output directory. When rendering
+with Matplotlib, use `kestrel.reports.figures` (`publication_style`, `figure_size`, `save_figure`,
+and `renderer_versions`) to apply the shared publication style, choose standard physical widths
+(`3.5 in` single-column or `7.2 in` double-column layout roles such as `wide`, `two_panel`,
+`stacked`, `grid_2x2`, `bars`, and `tall_grid`), and write deterministic paired SVG and PNG files
+without importing internal helpers:
 
 ```python
+from matplotlib.figure import Figure
+
+from kestrel.reports.figures import figure_size, publication_style, renderer_versions, save_figure
+
 ref = ("counts-v1", "items.csv")
+
+
+def draw_counts(table_path, out):
+    with publication_style(rc={"svg.hashsalt": "counts-v1"}):
+        fig = Figure(figsize=figure_size("bars", rows=2), layout="constrained")
+        ax = fig.subplots()
+        ax.barh([0, 1], [2, 1])
+        ax.set(yticks=[0, 1], yticklabels=["a", "b"], xlabel="Recorded observations")
+        save_figure(fig, out / "counts")
+
+
 study.write_view(
     "counts", "v1", analysis="counts-v1", tables=[ref],
-    renderer={"id": "count-bars/v1"},
+    renderer=renderer_versions(),
     figures={"counts": "Each bar shows a recorded item count."},
     render=lambda tables, out: draw_counts(tables[ref], out),
 )
 ```
 
+For a complete runnable offline walkthrough covering analysis, raw-input removal, paired figure
+rendering, captions, `report.md`, `presentation.json`, `read_view`, and a presentation-only `v2`
+revision, run:
+
+```bash
+python examples/study_report_example.py /tmp/synthetic-study
+```
+
 The root `report.md` indexes all published views and revisions. Each revision links its analysis,
 source tables, captions, and both formats of each figure. `presentation.json` records the renderer
-identity, hashes of the tables and analytical manifests it references, and hashes of its captions
-and figures. Use renderer versions or code and style hashes to identify your rendering environment.
+identity, hashes of the tables and analytical manifests it references, structured per-figure
+`captions` and `figure_files`, and hashes of all outputs; read it with `study.read_view(name, revision)`.
+Every declared figure requires a non-blank caption and both `.svg` and `.png` outputs. A
+measurement-only view can use an empty `figures` mapping and must supply non-blank `notes`.
 Keep explanations in captions, with axis labels, legends, and necessary panel identifiers in figures.
-A measurement-only view can use an empty `figures` mapping and explain the coverage in `notes`.
 
 For a presentation-only change, use a new view revision with the same analytical references. The
 source records do not need to be available. For a new metric, write a new analytical revision that
 can reuse an existing verified table via `study.table(analysis_revision, relative_filename)`. A
 change to input bytes, eligibility, or weighting requires a new analytical revision. Existing
 revisions are never replaced, and multiple views can link the same table without making copies.
-Use one writer at a time and trusted builder and renderer callbacks. This API does not require
+Use one writer at a time and trusted builder and renderer callbacks. `Study` itself does not require
 Matplotlib, execute a replay, or change the `cost-report` and `repeatability-report` CLI formats.
 
 ### Child spans [built, offline fakes]

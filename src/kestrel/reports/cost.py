@@ -83,16 +83,14 @@ def _table(groups: dict, amounts: dict) -> list[dict]:
 
 def render_costs(rows: list[dict], path: Path) -> dict:
     """Render PNG and SVG cost bars from measured rows, without reading receipts."""
-    import matplotlib as mpl
-    from matplotlib import style
     from matplotlib.figure import Figure
 
-    from kestrel.reports.repeatability_figures import STYLE, _save, versions
+    from kestrel.reports.figures import publication_style, renderer_versions, save_figure
 
     cases: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         cases[row["case"]].append(row)
-    with mpl.rc_context(rc=mpl.rcParamsDefault), style.context(str(STYLE)):
+    with publication_style():
         fig = Figure(
             figsize=(7, max(2.25, 0.45 * len(rows) + 0.65 * len(cases) + 0.55)),
             layout="constrained",
@@ -126,8 +124,8 @@ def render_costs(rows: list[dict], path: Path) -> dict:
                     fontsize=9,
                 )
         axes[-1].set_xlabel("Provider-observed USD")
-        _save(fig, path)
-    return {**versions(), "style_sha256": sha256(STYLE.read_bytes()).hexdigest()}
+        save_figure(fig, path)
+    return renderer_versions()
 
 
 def _write_caption(rows: list[dict], path: Path) -> None:

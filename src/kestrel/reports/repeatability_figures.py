@@ -5,21 +5,25 @@ from __future__ import annotations
 import math
 import re
 from hashlib import sha256
-from io import StringIO
 from pathlib import Path
 from textwrap import fill
 
-import matplotlib as mpl
 import numpy as np
-from matplotlib import font_manager, ft2font, style
-from matplotlib.backends.backend_svg import FigureCanvasSVG
 from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 from matplotlib.ticker import PercentFormatter
-from PIL import __version__ as pillow_version
 
-STYLE = Path(__file__).with_name("publication.mplstyle")
-_PNG_DPI = 150
+from kestrel.reports.figures import (
+    PNG_DPI as _PNG_DPI,
+)
+from kestrel.reports.figures import (
+    STYLE,
+    font_files,
+    publication_style,
+    renderer_versions,
+    save_figure,
+)
+
 _CODES = {
     "available": "OK",
     "missing": "M",
@@ -31,35 +35,12 @@ _CODES = {
 _BLUE, _ORANGE, _GREY = "#0072B2", "#E69F00", "#E6E6E6"
 
 
-def font_files() -> set[Path]:
-    return set(Path(mpl.get_data_path(), "fonts", "ttf").glob("DejaVuSans*.ttf"))
-
-
 def versions() -> dict:
-    return {
-        "matplotlib": mpl.__version__,
-        "numpy": np.__version__,
-        "freetype": ft2font.__freetype_version__,
-        "backend": "svg",
-        "png_backend": "agg",
-        "png_dpi": _PNG_DPI,
-        "pillow": pillow_version,
-        "font": Path(font_manager.findfont("DejaVu Sans")).name,
-    }
+    return {k: v for k, v in renderer_versions(dpi=_PNG_DPI).items() if k != "style_sha256"}
 
 
 def _save(fig: Figure, path: Path) -> None:
-    buffer = StringIO()
-    FigureCanvasSVG(fig).print_svg(buffer, metadata={"Date": None})
-    svg = buffer.getvalue()
-    # Matplotlib hashes unrounded clip geometry, even when the serialized paths match.
-    ids = dict.fromkeys(re.findall(r'<clipPath id="(p[0-9a-f]+)"', svg))
-    for i, key in enumerate(ids, 1):
-        svg = svg.replace(f'id="{key}"', f'id="clip-{i}"').replace(
-            f"url(#{key})", f"url(#clip-{i})"
-        )
-    path.write_text(svg, encoding="utf-8")
-    fig.savefig(path.with_suffix(".png"), backend="agg", dpi=_PNG_DPI)
+    save_figure(fig, path, dpi=_PNG_DPI)
 
 
 def _heatmap(path: Path, runs: list, pairs: list, metrics: dict) -> None:
@@ -111,7 +92,7 @@ def _heatmap(path: Path, runs: list, pairs: list, metrics: dict) -> None:
         ax.tick_params(which="minor", bottom=False, left=False)
     for ax in axes[len(metrics) :]:
         ax.set_axis_off()
-    _save(fig, path)
+    save_figure(fig, path, dpi=_PNG_DPI)
 
 
 def _frequency(path: Path, rows: list, metrics: dict) -> None:
@@ -121,7 +102,7 @@ def _frequency(path: Path, rows: list, metrics: dict) -> None:
     if not groups:
         fig = Figure(figsize=(5, 1.4))
         fig.text(0.5, 0.5, "No observed terms to plot. See the attempt table.", ha="center")
-        _save(fig, path)
+        save_figure(fig, path, dpi=_PNG_DPI)
         return
     names = [k for k in metrics if k in groups] + sorted(groups.keys() - metrics.keys())
     cols = min(2, len(names))
@@ -159,7 +140,7 @@ def _frequency(path: Path, rows: list, metrics: dict) -> None:
             ax.tick_params(axis="y", length=0)
             ax.set_axisbelow(True)
             ax.grid(axis="x", color=_GREY)
-    _save(fig, path)
+    save_figure(fig, path, dpi=_PNG_DPI)
 
 
 def case_slug(case: str) -> str:
@@ -171,7 +152,7 @@ def render(
     out: Path, runs: list, pairs: list, frequencies: list, summary: dict, metrics: dict
 ) -> dict[str, tuple[str, str]]:
     panels = {}
-    with mpl.rc_context(rc=mpl.rcParamsDefault), style.context(str(STYLE)):
+    with publication_style(style_path=STYLE):
         for case in summary:
             slug = case_slug(case)
             heat = f"pairwise-agreement--{slug}.svg"
@@ -187,3 +168,6 @@ def render(
             _frequency(out / freq, [r for r in frequencies if r["case"] == case], metrics)
             panels[case] = heat, freq
     return panels
+
+
+__all__ = ["STYLE", "case_slug", "font_files", "render", "versions"]

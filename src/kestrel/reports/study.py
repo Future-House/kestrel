@@ -112,6 +112,11 @@ class Study:
         """Read the analytical registration without opening source records."""
         return json.loads(self._analysis(revision).read_bytes())
 
+    def read_view(self, name: str, revision: str) -> dict:
+        """Read the presentation manifest for one published view revision."""
+        manifest = self.root / "views" / _name(name) / _name(revision) / "presentation.json"
+        return json.loads(manifest.read_bytes())
+
     def table(self, revision: str, filename: str) -> Path:
         """Resolve and verify a table for reuse by another analysis or presentation."""
         manifest = self._analysis(revision)
@@ -132,18 +137,26 @@ class Study:
         render: Callable[[Mapping[Table, Path], Path], object],
         notes: str = "",
     ) -> Path:
-        """Render from pinned tables; figures map basenames to explanatory captions."""
+        """Render from pinned tables; figures map basenames to non-blank explanatory captions."""
         dest = self.root / "views" / _name(name) / _name(revision)
         registration = self._analysis(analysis)
         unit, selection = json.loads(registration.read_bytes())["views"][name]
         paths = {ref: self.table(*ref) for ref in tables}
         if not paths or not renderer:
             raise ValueError("A view requires pinned tables and renderer identity")
+        normalized_captions: dict[str, str] = {}
+        for stem, caption in figures.items():
+            _name(stem)
+            if not isinstance(caption, str) or not caption.strip():
+                raise ValueError(f"Provide a non-blank caption for figure: {stem!r}")
+            normalized_captions[stem] = caption.strip()
+        if not normalized_captions and (not isinstance(notes, str) or not notes.strip()):
+            raise ValueError("A view without figures requires non-blank notes")
         pins = {p: digest(p) for p in paths.values()}
         for source in {analysis, *(ref[0] for ref in tables)}:
             p = self._analysis(source)
             pins[p] = digest(p)
-        expected = {f"{_name(stem)}.{ext}" for stem in figures for ext in ("svg", "png")}
+        expected = {f"{stem}.{ext}" for stem in normalized_captions for ext in ("svg", "png")}
         with _new_directory(dest) as out:
             render(paths, out)
             for path, value in pins.items():
@@ -152,9 +165,9 @@ class Study:
             if actual != expected or len(list(out.iterdir())) != len(expected):
                 raise ValueError("Render exactly the declared SVG and PNG pairs")
             lines = [f"# {name} ({revision})", "", f"Observation unit: {unit}", "", selection]
-            if notes:
-                lines += ["", notes]
-            for stem, caption in figures.items():
+            if notes.strip():
+                lines += ["", notes.strip()]
+            for stem, caption in normalized_captions.items():
                 lines += ["", f"[{stem}]({stem}.svg) ([PNG]({stem}.png)). {caption}"]
             captions = out / "captions.md"
             captions.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -170,7 +183,14 @@ class Study:
                     "unit": unit,
                     "selection": selection,
                     "renderer": renderer,
-                    "figures": sorted(figures),
+                    "figures": sorted(normalized_captions),
+                    "captions": {
+                        stem: normalized_captions[stem] for stem in sorted(normalized_captions)
+                    },
+                    "figure_files": {
+                        stem: {"svg": f"{stem}.svg", "png": f"{stem}.png"}
+                        for stem in sorted(normalized_captions)
+                    },
                     "outputs": {p: digest(out / p) for p in sorted(expected | {captions.name})},
                 },
             )
