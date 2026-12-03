@@ -12,7 +12,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import Field, JsonValue, field_validator, model_validator
+from pydantic import Field, JsonValue, field_validator, model_serializer, model_validator
 
 from kestrel.models.common import (
     ARTIFACT_SCHEMA_VERSION,
@@ -59,7 +59,9 @@ class GeneratorInfo(StrictModel):
 
 class DataSource(StrictModel):
     source_id: str
-    kind: str = Field(description="pool | hf | aviary | file | generated | unknown")
+    kind: str = Field(
+        description="pool | hf | aviary | file | local | inline | generated | unknown"
+    )
     uri: str
     revision: str | None = None
     license: str | None = None
@@ -94,6 +96,27 @@ class SourceRef(StrictModel):
     source_id: str
     original_item_id: str
     transformations: list[Transformation] = Field(default_factory=list)
+    parent_item_id: str | None = Field(
+        default=None,
+        description="Parent base case item ID for derived counterfactual variants.",
+    )
+    perturbation_id: str | None = Field(
+        default=None,
+        description="Named counterfactual perturbation identifier.",
+    )
+    expected_shift: str | None = Field(
+        default=None,
+        description="Expected behavioral shift (e.g. invariance, abstain, flag_conflict, refuse).",
+    )
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        # Preserve digests of existing artifacts without counterfactual lineage.
+        for key in ("parent_item_id", "perturbation_id", "expected_shift"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class EvalTask(StrictModel):

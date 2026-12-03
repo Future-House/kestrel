@@ -60,16 +60,32 @@ def rows_sha256(rows: list[Row]) -> str:
 
 # ---------------------------------------------------------------- field access + templates
 
-_PATH = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$")
+_PATH = re.compile(
+    r"^[A-Za-z0-9_]+(?:\[[A-Za-z0-9._/-]+\])*(?:\.[A-Za-z0-9_]+(?:\[[A-Za-z0-9._/-]+\])*)*$"
+)
+_PATH_TOKEN = re.compile(r"([A-Za-z0-9_]+)|\[([A-Za-z0-9._/-]+)\]")
 _PLACEHOLDER = re.compile(r"\{\{|\}\}|\{([^{}]*)\}")
 
 
-def get_field(row: Row, path: str) -> Any:
-    """Dotted key lookup into dicts (``context.contexts``). No attribute access, no calls."""
+def _path_parts(path: str) -> list[str]:
     if not _PATH.match(path):
         raise RecipeError(f"invalid field path {path!r}")
+    parts: list[str] = []
+    for m in _PATH_TOKEN.finditer(path):
+        part = m.group(1) if m.group(1) is not None else m.group(2)
+        if ".." in part:
+            raise RecipeError(f"invalid field path {path!r}")
+        parts.append(part)
+    return parts
+
+
+def get_field(row: Row, path: str) -> Any:
+    """Key lookup into dicts/lists (``context.contexts`` or ``files[a.yaml].text``).
+
+    No attribute access and no calls.
+    """
     cur: Any = row
-    for part in path.split("."):
+    for part in _path_parts(path):
         if isinstance(cur, dict):
             cur = cur.get(part)
         elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):

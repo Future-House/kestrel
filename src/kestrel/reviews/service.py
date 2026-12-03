@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import secrets
 import sqlite3
 from collections import Counter, defaultdict
@@ -14,6 +15,7 @@ from kestrel.agent_session import refuse_in_agent_session
 from kestrel.api.files import sha256_bytes
 from kestrel.api.store import NotFound, RunStore, SchemaDrift
 from kestrel.models import EvaluationArtifact, GraderKind
+from kestrel.recipes.bundles import resolve_local_path, sha256_file
 from kestrel.recipes.replay import artifact_task_digest
 from kestrel.recipes.verifier import EXPERT_ACTOR, review_gate
 from kestrel.reviews.comparability import (
@@ -25,8 +27,9 @@ from kestrel.reviews.comparability import (
     outcome_report,
     registered_gate,
 )
-from kestrel.reviews.evidence import Item, ReviewError, collect
+from kestrel.reviews.evidence import EvidenceFile, Item, ReviewError, collect
 from kestrel.reviews.models import (
+    Criterion,
     EvidenceSelection,
     Mode,
     Rubric,
@@ -57,6 +60,53 @@ CREATE TABLE IF NOT EXISTS submissions (
 
 def now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def default_synthetic_rubric(study_id: str, version: str = "synthetic-spotcheck-v1") -> Rubric:
+    """Default rubric for human spot-checking audited synthetic fixtures before locking."""
+    return Rubric(
+        study_id=study_id,
+        version=version,
+        status="draft",
+        criteria=[
+            Criterion(
+                id="target_entailment",
+                instructions=(
+                    "Do the generated inputs and files entail the target ground-truth labels?"
+                ),
+                scale_type="nominal",
+                scale={
+                    "entailed": "Inputs support the target labels without ambiguity",
+                    "ambiguous": "Inputs only partially or ambiguously support the target",
+                    "not_entailed": "Inputs contradict or fail to support the target labels",
+                },
+            ),
+            Criterion(
+                id="defects_or_leakage",
+                instructions=(
+                    "Inspect for answer leakage, formatting defects, or implausible artifacts."
+                ),
+                scale_type="nominal",
+                scale={
+                    "clean": "No leakage or structural defects identified",
+                    "minor_issue": "Minor defect that does not invalidate target entailment",
+                    "defect_or_leakage": "Contains answer leakage or invalidating defect",
+                },
+            ),
+            Criterion(
+                id="disposition",
+                instructions=(
+                    "Decision for locking this synthetic fixture into an EvaluationArtifact."
+                ),
+                scale_type="nominal",
+                scale={
+                    "accept": "Accept into locked synthetic artifact",
+                    "revise": "Exclude until regenerated or revised",
+                    "reject": "Reject permanently from locked artifact",
+                },
+            ),
+        ],
+    )
 
 
 def require_outcome_coverage(manifest: dict) -> None:
@@ -130,6 +180,98 @@ class Reviews:
         data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rubric)
         self._store_manifest(manifest, rubric)
         return manifest["export_id"], data
+
+    def export_synthetic(
+        self,
+        build_path: str | Path,
+        *,
+        rubric: Rubric | None = None,
+        sample_size: int | None = None,
+        seed: int = 0,
+        allow_draft: bool = False,
+    ) -> tuple[str, bytes]:
+        """Package surviving audited synthetic fixtures into a ``kestrel review`` workbook ZIP."""
+        bp = Path(build_path).resolve()
+        build, build_sha, items = self._synthetic_items(bp, sample_size=sample_size, seed=seed)
+        if rubric is None:
+            rb = default_synthetic_rubric(build.case_id)
+        else:
+            if rubric.status == "draft" and not allow_draft:
+                raise ReviewError("draft rubric requires explicit testing opt-in")
+            rb = rubric
+        run_key = f"synthetic:{build.spec_id}"
+        manifest, aliases = self._snapshot_items(
+            run_key, "lite", rb, EvidenceSelection(), items
+        )
+        manifest["synthetic_build_path"] = str(bp)
+        manifest["synthetic_build_sha256"] = build_sha
+        manifest["synthetic_sample_size"] = sample_size
+        manifest["synthetic_seed"] = seed
+        data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rb)
+        self._store_manifest(manifest, rb)
+        return manifest["export_id"], data
+
+    def _synthetic_items(
+        self, build_path: Path, *, sample_size: int | None = None, seed: int = 0
+    ):
+        from kestrel.synthetic.builder import load_synthetic_build
+
+        try:
+            build, build_sha = load_synthetic_build(build_path)
+        except (OSError, ValueError) as exc:
+            raise ReviewError(f"invalid synthetic build record: {exc}") from exc
+        surviving = sorted(build.surviving_items(), key=lambda x: x.item_id)
+        if not surviving:
+            raise ReviewError("synthetic build has no surviving fixtures to review")
+        if sample_size is not None:
+            if sample_size < 1:
+                raise ReviewError("sample_size must be at least 1")
+            if sample_size < len(surviving):
+                surviving = sorted(
+                    random.Random(seed).sample(surviving, sample_size),
+                    key=lambda x: x.item_id,
+                )
+        items: list[Item] = []
+        build_dir = build_path.parent
+        for rec in surviving:
+            files: list[EvidenceFile] = []
+            if rec.bundle_relpath and rec.file_sha256:
+                bundle_dir = resolve_local_path(
+                    build_dir, rec.bundle_relpath, label="synthetic candidate bundle"
+                )
+                for rel, want_sha in sorted(rec.file_sha256.items()):
+                    fpath = resolve_local_path(bundle_dir, rel, label="synthetic candidate file")
+                    if not fpath.is_file() or sha256_file(fpath) != want_sha:
+                        raise ReviewError(
+                            f"synthetic candidate file {rec.item_id}/{rel} is missing or modified"
+                        )
+                    files.append(
+                        EvidenceFile(
+                            label=rel,
+                            source=f"{rec.item_id}/{rel}",
+                            data=fpath.read_bytes(),
+                        )
+                    )
+            items.append(
+                Item(
+                    source=rec.item_id,
+                    kind="synthetic_fixture",
+                    context={
+                        "spec_id": build.spec_id,
+                        "spec_sha256": build.spec_sha256,
+                        "target": rec.target,
+                        "edge_cases": rec.edge_cases,
+                        "expected_behavior": rec.expected_behavior,
+                        "provenance": rec.provenance.model_dump(mode="json")
+                        if rec.provenance
+                        else None,
+                        "checker": rec.checker.model_dump(mode="json") if rec.checker else None,
+                    },
+                    output=rec.row,
+                    files=files,
+                )
+            )
+        return build, build_sha, items
 
     def coverage(self, artifact: EvaluationArtifact, eligibility: str | None = None) -> dict:
         _, _, audit = self._comparison_items(artifact, False, eligibility)
@@ -371,6 +513,14 @@ class Reviews:
                 current is not None and rubric.model_dump(mode="json") != manifest["rubric"]
             ):
                 raise ReviewError("registered comparison scope changed after export")
+        elif "synthetic_build_sha256" in manifest:
+            _, current_sha, items = self._synthetic_items(
+                Path(manifest["synthetic_build_path"]),
+                sample_size=manifest.get("synthetic_sample_size"),
+                seed=manifest.get("synthetic_seed", 0),
+            )
+            if current_sha != manifest["synthetic_build_sha256"]:
+                raise ReviewError("synthetic build changed after export")
         else:
             selection = EvidenceSelection.model_validate(manifest["selection"])
             items = collect(self.store, run_id, manifest["mode"], selection, self.harvest_root)

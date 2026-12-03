@@ -128,7 +128,8 @@ provider calls, approval writes, and access to held-out evidence; it provides no
 | | v0.1.0.dev0 [built] | Target [planned] |
 |---|---|---|
 | Designer | Rule-based selection from task pools, recipe import, and the optional builder agent (Aviary and LDP). | — |
-| Data | Recipe replay from pinned Hugging Face commits or inline rows. | Additional data sources. |
+| Data | Recipe replay from pinned Hugging Face commits, inline rows, or local flat files and multi-file `bundle_dir` case bundles (`kind: local`). | Additional remote connectors. |
+| Counterfactual & synthetic | Paired counterfactual perturbation steps (`op: counterfactual`) with parent lineage and paired reports (`kestrel.counterfactual_report/v1`); audited synthetic-fixture builder (`spec -> generate -> verify -> review -> lock`) with paid-API caps and model-free locked replay. | Automated multi-run longitudinal calibration. |
 | Untrusted code | sandbox: Seatbelt backend (tested on macOS), Docker backend (command line tested; never executed: no Docker here), refusing `NullSandbox` otherwise | — |
 | Agent input | text description + static `AgentSpec` (component inventory, adapter handle hidden from designers) | evaluate intermediate artifacts and ordered episode evidence |
 | Variants | 16 scientist-approved variants (mutated/ablated/improved/neutral) proposed deterministically from the toy AgentSpec; direction-aware detection | variants for real agents (Edison `environment_config`, CLI config, EvoSkill) |
@@ -163,7 +164,7 @@ to protect reserved assets.
 | Capability | Evidence in the checkout | Gap and priority |
 |---|---|---|
 | Static design and execution | [`EvaluationArtifact`](../src/kestrel/models/artifact.py), [`arun_artifact`](../src/kestrel/execution/runner.py) and `EvalDesigner` support independent tasks. `tests/test_models.py` and `tests/test_designers.py` exercise local inputs and recorded responses. | Keep the static contract. A final-response wrapper can grade a final deliverable but cannot establish which observations informed decisions. |
-| Sources and replay | `RecipeSource` supports pinned HF files and inline rows; `TaskPool` reads local structured pools. `test_recipes.py`, `test_hf_discovery.py` and `test_sandbox.py` cover recorded sources and local checks; Docker invocation is covered without executing Docker. | Use a reviewed local snapshot first. A reusable local-file recipe source is missing. Hashes establish identity, not data rights, measurement validity or isolation. |
+| Sources and replay | `RecipeSource` supports pinned HF files, inline rows, and local flat files or multi-file `bundle_dir` case directories (`kind: local`); `TaskPool` reads local structured pools. `test_recipes.py`, `test_counterfactual.py`, `test_hf_discovery.py` and `test_sandbox.py` cover recorded sources and local checks; Docker invocation is covered without executing Docker. | Keep local bundles under operator control. Hashes establish identity, not data rights, measurement validity or OS isolation. |
 | Episodes | [`KestrelTaskEnv`](../src/kestrel/integrations/aviary_env.py) records tool arguments instead of executing scientific tools. `test_aviary_integration.py` uses a scripted agent. `LDPAgentUnderTest` returns step count and submission status, not the trajectory. `ArtifactTaskDataset` maps ungraded scores to zero reward; the static LDP wrapper can return an empty answer after a capped rollout. | First import one bounded episode, retain missingness and distinguish truncation from an agent decision. Defer a native scheduler. |
 | Adapters and telemetry | `EdisonAgentUnderTest` submits named jobs; `KosmosAgentUnderTest` uses Aries chat. `test_edison_aut.py`, `test_kosmos_logs.py` and `test_execution_graph.py` cover fake clients or recorded/synthetic data. The documented Edison ping establishes a narrow live path. | Neither provider path verifies live stage portability, guaranteed cancellation or complete action–observation capture. Provider usage polling cannot enforce experimental budgets. |
 | Pipelines and study state | `PipelineManifest`, `build_stage_task`, `StageGraph` and `HandoffManifest` support packaging and file-level splices. `test_pipelines.py` checks standalone export, handoffs and fake Kosmos upload; synthetic tests check public task projection and evidence extraction. | Generation of executables from objectives, conditional loops, resumable scientific state and approvals for external actions are missing. Start with one external loop and reuse handoffs. |
@@ -357,6 +358,8 @@ Principles:
 | `recipe-import` designer (replayed + reviewed artifact from `<imports>/recipe/<case>/artifact.json`) | `designers/adapters.py` | built |
 | `BuilderSession` (tools, budget, log), `BuilderEnv` (Aviary), `ScriptedBuilderAgent` / live `SimpleAgent` (LDP), `KestrelBuilderDesigner` | `builder/` | built; offline tests use scripted episodes |
 | Deterministic Hub discovery (`hf_discover`: structured tag filters, counted prefilter stages, whole-word ranking, card/file risk flags; pinned parquet-conversion branch for script-only repos) | `recipes/hf_discovery.py`, `recipes/hf_client.py`, `builder/core.py` | built; offline tests use synthetic Hub metadata |
+| Local flat files, multi-file `bundle_dir` sources, `CounterfactualStep`, and paired reports (`kestrel.counterfactual_report/v1`) | `recipes/bundles.py`, `recipes/counterfactual.py`, `reports/counterfactual.py` | built + tested (`--allow-trusted-callables` opt-in; offline examples in `examples/counterfactual_example.py`) |
+| Audited synthetic-fixture builder (`kestrel.synthetic_spec/v1`, `kestrel.synthetic_build/v1`, review export, model-free lock) | `synthetic/models.py`, `synthetic/builder.py`, `reviews/service.py` | built + tested (paid-API opt-in + USD/wall caps; offline examples in `examples/synthetic_example.py`) |
 | Source-discovery quality vs retrieval baselines | — | planned (no interfaces yet) |
 
 Flow: `BuilderSession` gets `request.designer_view()` + `DesignContext` only. Its tools are
@@ -673,10 +676,13 @@ Versioned artifacts, pinned sources, replayable recipes, and recorded comparison
    risks overfitting to the solver).
 2. `TaskInput` excludes references and grader specs. Untrusted or confirmatory workflows also
    need separate process, filesystem, credential and network permissions.
-3. Trusted Python adapters and file scorers can run in-process. Code graders are AST-only;
-   generated recipe code runs only in `kestrel.sandbox` (§3.2), which refuses when no backend
-   works. Keep untrusted benchmark and agent code outside the evaluator process. HF access never executes repository code (no `datasets`, no
-   `trust_remote_code`).
+3. Trusted Python adapters, file scorers, and explicitly opted-in `CounterfactualStep` callables
+   (`--allow-trusted-callables`) can run in-process. Code graders are AST-only; generated recipe
+   code (`op: python`) runs only in `kestrel.sandbox` (§3.2), which refuses when no backend
+   works. Keep untrusted benchmark and agent code outside the evaluator process, and keep
+   `kestrel recipe replay` deterministic and model-free (live synthetic generation runs only in
+   `kestrel synthetic build` under explicit caps). HF access never executes repository code (no
+   `datasets`, no `trust_remote_code`).
 4. Never fabricate metric values or expert judgments.
 5. No default single score; aggregation needs an explicit policy.
 6. Synthetic fixtures stay labelled; real/generated data is never labelled synthetic.
@@ -696,7 +702,9 @@ Versioned artifacts, pinned sources, replayable recipes, and recorded comparison
 | `datasets/` | local pools; `hf.py` (`load_hf_pool` via `HFClient` at a commit SHA; no `datasets` library; live `LiveHFClient` path exercised by the demos) |
 | `designers/` | designer adapters incl. `recipe-import` (`baselines/` is a deprecated shim) |
 | `sandbox/` | `Sandbox` protocol, `NullSandbox`, `seatbelt`, `docker` backends, output checks (§3.2) |
-| `recipes/` | `kestrel.recipe/v1` schema, `HFClient` (recorded/live), steps + perturbation library, replay/lock, verifier + review gate, `check_replay` |
+| `callables.py` | shared `python:<module>:<attr>` callable reference validation and dynamic import |
+| `recipes/` | `kestrel.recipe/v1` schema, `HFClient` (recorded/live), local flat and `bundle_dir` readers, steps + built-in perturbations + `CounterfactualStep`, replay/lock, verifier + review gate, `check_replay` |
+| `synthetic/` | audited synthetic-fixture builder (`kestrel.synthetic_spec/v1`, `kestrel.synthetic_build/v1`), USD/wall budget enforcement, independent checker audit, and model-free lock into `EvaluationArtifact` |
 | `builder/` | `BuilderSession` (tools, budget, log), `BuilderEnv` (Aviary), scripted/live LDP agents, `KestrelBuilderDesigner` |
 | `composer/` | rule-based composer v0 (ablatable policy flags) |
 | `validity.py` | shared dedup / leakage / ground-truth checks |
@@ -709,7 +717,7 @@ Versioned artifacts, pinned sources, replayable recipes, and recorded comparison
 | `models/evidence.py` | post-run evidence interchange and opt-in pairwise decision policy; no changes to grading or metric aggregation |
 | `pipelines/` | `kestrel.pipeline_package/v1`: inspect and import a local project without executing it, create, validate, pin, export, compile a stage to a `TaskInput`, and run/freeze agent or deterministic Python stages ([pipelines](pipelines.md)) |
 | `integrations/` | Aviary env/dataset, LDP agent adapter, Edison named-job AUT, Kosmos chat AUT + raw log harvest (lazy `[edison]` extra; fake client in tests), read-only Edison usage mapper |
-| `reports/`, `bench.py`, `cli.py` | rendering (caveats from `run.json`), orchestration (writes `run.json` via `BenchRun`, `inputs/`, agent-runs manifests), CLI |
+| `reports/`, `bench.py`, `cli.py` | rendering (caveats from `run.json`, paired counterfactual reports `kestrel.counterfactual_report/v1`), orchestration (writes `run.json` via `BenchRun`, `inputs/`, agent-runs manifests), CLI |
 | `api/` | local API (`[api]` extra): runs (read), workspace files, write plumbing, SSE events, jobs, chat (`kestrel.chat/v1` replay + optional Pi RPC adapter). `paths.py`/`schemas.py`/`store.py` have no web deps. `app.py` + `__main__.py` (FastAPI/uvicorn, lazy). Empty `[chat]` extra documents Pi as npm, not pip |
 
 `reviews/` collects and fingerprints recorded evidence, binds human and model reviews to
@@ -762,6 +770,13 @@ Optional integrations import lazily. No private FutureHouse infrastructure is re
 - New grader: add `GraderKind` + pure function in `execution/graders.py`; no code execution.
 - New recipe perturbation: add a `Perturbation` (with its known `changes_grading_semantics`) to
   `recipes/steps.py::PERTURBATIONS`; recipes must declare the same value.
+- Project-owned counterfactual perturbations and pair comparators: supply a deterministic
+  `python:<module>:<fn>` callable in `CounterfactualStep` (`(CaseInput, dict) -> list[CounterfactualVariant]`)
+  with `--allow-trusted-callables` on replay, and optionally pass `--comparator python:<module>:<fn>`
+  to `kestrel counterfactual-report`.
+- Project-owned synthetic fixtures: write a `kestrel.synthetic_spec/v1` file and supply
+  `python:<module>:<fn>` `(generator_fn, checker_fn)` callables to `kestrel synthetic build`,
+  spot-check via `kestrel review export-synthetic`, and freeze with `kestrel synthetic lock`.
 - Recipe-built artifact into a bench run: `kestrel recipe replay` → (review) →
   `<imports>/recipe/<case>/artifact.json` → `bench run --designer recipe-import --imports-dir
   <imports> --hf-cache <cache>`.

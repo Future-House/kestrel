@@ -29,6 +29,7 @@ from pathlib import Path
 
 from kestrel.models import (
     DataProvenance,
+    EvalTask,
     EvaluationArtifact,
     ManualIntervention,
     ReviewRecord,
@@ -46,6 +47,28 @@ EXPERT_ACTOR = re.compile(r"^expert:[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 def normalize_license(lic: str | None) -> str | None:
     return lic.strip().casefold() if isinstance(lic, str) and lic.strip() else None
+
+
+def _is_intentional_counterfactual_pair(a: EvalTask | None, b: EvalTask | None) -> bool:
+    """True when two tasks are an intentional parent-child or distinct-perturbation sibling pair."""
+    if a is None or b is None or a.source is None or b.source is None:
+        return False
+    if a.source.source_id != b.source.source_id:
+        return False
+    sa, sb = a.source, b.source
+    # Parent-child counterfactual pair
+    if sa.parent_item_id == sb.original_item_id and sa.perturbation_id:
+        return True
+    if sb.parent_item_id == sa.original_item_id and sb.perturbation_id:
+        return True
+    # Distinct counterfactual perturbations derived from the same base parent case
+    return bool(
+        sa.parent_item_id
+        and sa.parent_item_id == sb.parent_item_id
+        and sa.perturbation_id
+        and sb.perturbation_id
+        and sa.perturbation_id != sb.perturbation_id
+    )
 
 
 def verify_replay(
@@ -77,6 +100,8 @@ def verify_replay(
                 failed.append(f"split: source {s.source_id} does not record its split")
             if not s.content_sha256 or not s.file_sha256:
                 failed.append(f"pin: source {s.source_id} has no recorded hashes (unlocked)")
+        elif s.kind == SourceKind.LOCAL and (not s.content_sha256 or not s.file_sha256):
+            failed.append(f"pin: source {s.source_id} has no recorded hashes (unlocked)")
         lic = normalize_license(s.license)
         if lic is None:
             failed.append(f"license: source {s.source_id} has no license")
@@ -117,12 +142,18 @@ def verify_replay(
             )
 
     # -- per-task structure (shared with validity metrics)
+    by_id = {t.task_id: t for t in artifact.tasks}
     for t in artifact.tasks:
         if probs := ground_truth_problems(t):
             failed.append(f"ground_truth: {t.task_id}: {'; '.join(probs)}")
         if answer_leaked(t):
             failed.append(f"leakage: {t.task_id}: reference appears verbatim in prompt/context")
-    if pairs := near_duplicate_pairs(artifact.tasks):
+    pairs = [
+        p
+        for p in near_duplicate_pairs(artifact.tasks)
+        if not _is_intentional_counterfactual_pair(by_id.get(p[0]), by_id.get(p[1]))
+    ]
+    if pairs:
         open_items.append(f"dedup: {len(pairs)} near-duplicate task pair(s), e.g. {pairs[0][:2]}")
 
     # -- row loss
@@ -244,6 +275,9 @@ def replay_and_verify(
     sandbox=None,
     recipe_uri: str | None = None,
     max_drop_fraction: float = DEFAULT_MAX_DROP_FRACTION,
+    local_root: str | Path | None = None,
+    allow_trusted_callables: bool = False,
+    bundle_out: str | Path | None = None,
 ):
     """Replay (``replay_recipe``) then attach the verifier's ``ReviewRecord``."""
     from kestrel.recipes.replay import replay_recipe
@@ -255,6 +289,9 @@ def replay_and_verify(
         offline=offline,
         sandbox=sandbox,
         recipe_uri=recipe_uri,
+        local_root=local_root,
+        allow_trusted_callables=allow_trusted_callables,
+        bundle_out=bundle_out,
     )
     review = verify_replay(
         res.artifact,
@@ -268,7 +305,11 @@ def replay_and_verify(
 
 
 def check_replay(
-    artifact: EvaluationArtifact, *, cache_dir: str | Path, base_dir: str | Path | None = None
+    artifact: EvaluationArtifact,
+    *,
+    cache_dir: str | Path,
+    base_dir: str | Path | None = None,
+    allow_trusted_callables: bool = False,
 ) -> dict:
     """Re-replay the artifact's recipe offline and compare. Never fabricates a value:
 
@@ -293,7 +334,13 @@ def check_replay(
     if recipe.recipe_sha256() != artifact.recipe.sha256:
         return {"status": "error", "detail": "recipe file differs from artifact.recipe.sha256"}
     try:
-        again = replay_recipe(recipe, cache_dir=cache_dir, offline=True).artifact
+        again = replay_recipe(
+            recipe,
+            cache_dir=cache_dir,
+            offline=True,
+            local_root=p.parent,
+            allow_trusted_callables=allow_trusted_callables,
+        ).artifact
     except HashMismatch as exc:
         return {"status": "computed", "reproducible": False, "detail": str(exc)}
     except (SourceNotCached, RecipeError, OSError) as exc:

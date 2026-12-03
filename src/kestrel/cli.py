@@ -81,6 +81,11 @@ pipeline_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(pipeline_app, name="pipeline")
+synthetic_app = typer.Typer(
+    help="Audited synthetic-fixture builder (spec -> generate -> verify -> review -> lock).",
+    no_args_is_help=True,
+)
+app.add_typer(synthetic_app, name="synthetic")
 
 RUNS_DIR = RESULTS_DIR
 
@@ -662,6 +667,77 @@ def repeatability_report(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(output)
+
+
+@app.command("counterfactual-report")
+def counterfactual_report(
+    out_dir: Annotated[Path, typer.Option(help="Directory for JSON and Markdown report.")],
+    artifact: Annotated[
+        Path | None, typer.Option(help="Combined paired EvaluationArtifact JSON.")
+    ] = None,
+    run: Annotated[
+        Path | None, typer.Option(help="AgentRunResult JSON for the combined paired artifact.")
+    ] = None,
+    baseline_artifact: Annotated[
+        Path | None, typer.Option(help="Baseline EvaluationArtifact JSON.")
+    ] = None,
+    baseline_run: Annotated[
+        Path | None, typer.Option(help="Baseline AgentRunResult JSON.")
+    ] = None,
+    perturbed_artifact: Annotated[
+        Path | None, typer.Option(help="Perturbed EvaluationArtifact JSON.")
+    ] = None,
+    perturbed_run: Annotated[
+        Path | None, typer.Option(help="Perturbed AgentRunResult JSON.")
+    ] = None,
+    comparator: Annotated[
+        str | None,
+        typer.Option(help="Optional python:<module>:<fn> comparator for domain shift checks."),
+    ] = None,
+) -> None:
+    """Compare baseline and counterfactual perturbed runs side by side."""
+    from kestrel.models import AgentRunResult, EvaluationArtifact
+    from kestrel.reports.counterfactual import (
+        build_counterfactual_report,
+        write_counterfactual_report,
+    )
+
+    if artifact is not None or run is not None:
+        if artifact is None or run is None:
+            raise typer.BadParameter("pass both --artifact and --run for a combined paired run")
+        separate_args = (baseline_artifact, baseline_run, perturbed_artifact, perturbed_run)
+        if any(x is not None for x in separate_args):
+            raise typer.BadParameter(
+                "do not combine --artifact/--run with --baseline-*/--perturbed-* options"
+            )
+        b_art = EvaluationArtifact.model_validate_json(artifact.read_bytes())
+        b_run = AgentRunResult.model_validate_json(run.read_bytes())
+        p_art, p_run = None, None
+    else:
+        separate_args = (baseline_artifact, baseline_run, perturbed_artifact, perturbed_run)
+        if any(x is None for x in separate_args):
+            raise typer.BadParameter(
+                "pass either --artifact and --run, or all four --baseline-artifact, "
+                "--baseline-run, --perturbed-artifact, and --perturbed-run"
+            )
+        assert baseline_artifact and baseline_run and perturbed_artifact and perturbed_run
+        b_art = EvaluationArtifact.model_validate_json(baseline_artifact.read_bytes())
+        b_run = AgentRunResult.model_validate_json(baseline_run.read_bytes())
+        p_art = EvaluationArtifact.model_validate_json(perturbed_artifact.read_bytes())
+        p_run = AgentRunResult.model_validate_json(perturbed_run.read_bytes())
+    try:
+        rep = build_counterfactual_report(
+            baseline_artifact=b_art,
+            baseline_run=b_run,
+            perturbed_artifact=p_art,
+            perturbed_run=p_run,
+            comparator=comparator,
+        )
+        json_path, md_path = write_counterfactual_report(rep, out_dir)
+    except (ValueError, TypeError, ImportError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps({"json": str(json_path), "markdown": str(md_path)}))
 
 
 @bench_app.command("report")
@@ -1346,6 +1422,15 @@ def schema(
         from kestrel.recipes import Recipe
 
         models["recipe"] = Recipe
+    if kind == "counterfactual-report":
+        from kestrel.reports.counterfactual import CounterfactualReport
+
+        models["counterfactual-report"] = CounterfactualReport
+    if kind in ("synthetic-spec", "synthetic-build"):
+        from kestrel.synthetic import SyntheticBuildRecord, SyntheticSpec
+
+        models["synthetic-spec"] = SyntheticSpec
+        models["synthetic-build"] = SyntheticBuildRecord
     if kind not in models:
         raise typer.BadParameter(f"unknown schema {kind!r}")
     typer.echo(json.dumps(models[kind].model_json_schema(), indent=2))
@@ -1673,13 +1758,21 @@ def recipe_lock(
     hf_fixture: Annotated[
         Path | None, typer.Option(help="Recorded-HF directory instead of the Hub (offline).")
     ] = None,
+    local_root: Annotated[
+        Path | None,
+        typer.Option(help="Base directory for local sources (defaults to recipe directory)."),
+    ] = None,
 ) -> None:
     """Fill file/row sha256 from the pinned sources (existing hashes are verified, not replaced)."""
     from kestrel.recipes import dump_recipe, load_recipe, lock_recipe
 
     r = load_recipe(recipe)
     locked = lock_recipe(
-        r, cache_dir=cache, client=_hf_client(hf_fixture, offline), offline=offline
+        r,
+        cache_dir=cache,
+        client=_hf_client(hf_fixture, offline),
+        offline=offline,
+        local_root=local_root or recipe.resolve().parent,
     )
     dump_recipe(locked, out)
     for s in locked.sources:
@@ -1701,6 +1794,20 @@ def recipe_replay(
     license: Annotated[list[str] | None, typer.Option(help=_ALLOWLIST_HELP)] = None,
     sandbox: Annotated[
         str | None, typer.Option(help="Sandbox for python steps: docker | seatbelt | none.")
+    ] = None,
+    local_root: Annotated[
+        Path | None,
+        typer.Option(help="Base directory for local sources (defaults to recipe directory)."),
+    ] = None,
+    allow_trusted_callables: Annotated[
+        bool,
+        typer.Option(
+            help="Permit operator-trusted python:<module>:<fn> callables in counterfactual steps."
+        ),
+    ] = False,
+    bundle_out: Annotated[
+        Path | None,
+        typer.Option(help="Optional directory to materialize derived counterfactual bundles."),
     ] = None,
 ) -> None:
     """Rebuild an artifact from a recipe (no agent, no model), verify it, record review status."""
@@ -1726,6 +1833,9 @@ def recipe_replay(
         offline=offline,
         sandbox=select_sandbox(sandbox) if sandbox else None,
         recipe_uri=os.path.relpath(recipe.resolve(), out.parent.resolve()),
+        local_root=local_root or recipe.resolve().parent,
+        allow_trusted_callables=allow_trusted_callables,
+        bundle_out=bundle_out,
     )
     write_artifact(res.artifact, out)
     rv = res.artifact.review
@@ -1819,6 +1929,38 @@ def review_export_comparison(
             raise ValueError("ZIP path must be new and its parent directory must exist")
         frozen = EvaluationArtifact.model_validate_json(artifact.read_bytes())
         key, data = reviews.export_comparison(frozen, outcomes=outcomes, eligibility=eligibility)
+        with out.open("xb") as target:
+            target.write(data)
+        typer.echo(json.dumps({"export_id": key, "path": str(out)}))
+
+
+@review_app.command("export-synthetic")
+def review_export_synthetic(
+    build: Annotated[Path, typer.Argument(help="Audited synthetic build.json path.")],
+    out: Annotated[Path, typer.Option(help="New ZIP path.")],
+    runs_dir: Path = Path(RUNS_DIR),
+    rubric: Annotated[
+        Path | None,
+        typer.Option(help="Optional versioned study rubric JSON (defaults to synthetic rubric)."),
+    ] = None,
+    sample_size: Annotated[
+        int | None, typer.Option(help="Optional deterministic spot-check sample size.")
+    ] = None,
+    seed: Annotated[int, typer.Option(help="Deterministic sampling seed.")] = 0,
+    allow_draft: Annotated[
+        bool, typer.Option(help="Permit a custom draft rubric JSON.")
+    ] = False,
+) -> None:
+    """Package surviving synthetic fixtures into a review workbook ZIP for human spot-checking."""
+    from kestrel.reviews.models import Rubric, read_json
+
+    with _review_store(runs_dir) as reviews:
+        if out.exists() or out.is_symlink() or not out.parent.is_dir():
+            raise ValueError("ZIP path must be new and its parent directory must exist")
+        rb = Rubric.model_validate(read_json(rubric.read_bytes())) if rubric else None
+        key, data = reviews.export_synthetic(
+            build, rubric=rb, sample_size=sample_size, seed=seed, allow_draft=allow_draft
+        )
         with out.open("xb") as target:
             target.write(data)
         typer.echo(json.dumps({"export_id": key, "path": str(out)}))
@@ -2606,6 +2748,117 @@ def pipeline_run(
             raise typer.Exit(1)
     except (PipelineError, ValueError, RuntimeError, OSError) as exc:
         _pipeline_fail(exc)
+
+
+# ============================================================== synthetic fixtures
+
+
+@synthetic_app.command("build")
+def synthetic_build(
+    spec: Annotated[Path, typer.Argument(help="Pinned synthetic specification YAML or JSON.")],
+    generator: Annotated[
+        str, typer.Option("--generator", help="Generator callable 'python:<module>:<fn>'.")
+    ],
+    checker: Annotated[
+        str, typer.Option("--checker", help="Independent checker callable 'python:<module>:<fn>'.")
+    ],
+    out_dir: Annotated[Path, typer.Option(help="Output directory for build.json and candidates.")],
+    seed: Annotated[int | None, typer.Option(help="Override specification seed.")] = None,
+    allow_paid_api: Annotated[
+        bool, typer.Option(help="Authorize live/paid model calls inside generator_fn.")
+    ] = False,
+    max_usd: Annotated[
+        float | None, typer.Option(help="Required USD cap when --allow-paid-api is set.")
+    ] = None,
+    max_wall_s: Annotated[
+        float | None, typer.Option(help="Required wall-time cap (s) when --allow-paid-api is set.")
+    ] = None,
+) -> None:
+    """Run spec -> generator_fn -> checker_fn and write an audited build.json record."""
+    from kestrel.synthetic import (
+        PaidApiNotAuthorizedError,
+        build_synthetic_fixtures,
+    )
+
+    try:
+        record = build_synthetic_fixtures(
+            spec,
+            generator_ref=generator,
+            checker_ref=checker,
+            out_dir=out_dir,
+            seed=seed,
+            allow_paid_api=allow_paid_api,
+            max_usd=max_usd,
+            max_wall_s=max_wall_s,
+        )
+    except (ValueError, TypeError, ImportError, OSError, PaidApiNotAuthorizedError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(
+        json.dumps(
+            {
+                "build": str((out_dir / "build.json").resolve()),
+                "spec_sha256": record.spec_sha256,
+                "counts": record.counts.model_dump(mode="json"),
+                "budget": record.budget.model_dump(mode="json"),
+            },
+            indent=2,
+        )
+    )
+
+
+@synthetic_app.command("lock")
+def synthetic_lock(
+    build: Annotated[Path, typer.Argument(help="Audited synthetic build.json path.")],
+    out_recipe: Annotated[Path, typer.Option(help="Locked model-free recipe YAML to write.")],
+    out_artifact: Annotated[
+        Path, typer.Option(help="Locked EvaluationArtifact JSON to write (provenance: generated).")
+    ],
+    review_submission: Annotated[
+        str | None,
+        typer.Option(help="Optional confirmed expert review submission ID from kestrel review."),
+    ] = None,
+    runs_dir: Annotated[
+        Path | None,
+        typer.Option(help="Review store directory (required with --review-submission)."),
+    ] = None,
+    require_review: Annotated[
+        bool,
+        typer.Option(help="Lock only items explicitly accepted in --review-submission."),
+    ] = False,
+    license: Annotated[list[str] | None, typer.Option(help=_ALLOWLIST_HELP)] = None,
+    recipe_id: Annotated[str | None, typer.Option(help="Optional recipe ID override.")] = None,
+) -> None:
+    """Lock surviving (and reviewed) synthetic fixtures into a replayable artifact."""
+    from kestrel.synthetic import lock_synthetic_fixtures
+
+    try:
+        recipe, artifact = lock_synthetic_fixtures(
+            build,
+            out_recipe=out_recipe,
+            out_artifact=out_artifact,
+            review_submission=review_submission,
+            runs_dir=runs_dir,
+            require_review=require_review,
+            license_allowlist=frozenset(license) if license else None,
+            recipe_id=recipe_id,
+        )
+    except (ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(
+        json.dumps(
+            {
+                "recipe": str(out_recipe),
+                "recipe_sha256": recipe.recipe_sha256(),
+                "artifact": str(out_artifact),
+                "artifact_id": artifact.artifact_id,
+                "tasks": len(artifact.tasks),
+                "review_status": artifact.review.status.value if artifact.review else None,
+            },
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

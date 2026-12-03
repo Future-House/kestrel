@@ -6,9 +6,20 @@
 
 from __future__ import annotations
 
+from kestrel.recipes.counterfactual import (
+    COUNTERFACTUAL_MANIFEST_VERSION,
+    BundleFile,
+    CaseInput,
+    CounterfactualManifest,
+    CounterfactualPairRecord,
+    CounterfactualVariant,
+    RowLineage,
+)
 from kestrel.recipes.models import (
     RECIPE_SCHEMA_VERSION,
     Build,
+    CounterfactualStep,
+    ExpectedShift,
     FieldMap,
     FilterStep,
     OriginalGrading,
@@ -41,10 +52,18 @@ from kestrel.recipes.replay import (
 from kestrel.recipes.steps import PERTURBATIONS, RecipeError, UndeclaredGradingChange
 
 __all__ = [
+    "COUNTERFACTUAL_MANIFEST_VERSION",
     "PERTURBATIONS",
     "RECIPE_REPLAY_VERSION",
     "RECIPE_SCHEMA_VERSION",
     "Build",
+    "BundleFile",
+    "CaseInput",
+    "CounterfactualManifest",
+    "CounterfactualPairRecord",
+    "CounterfactualStep",
+    "CounterfactualVariant",
+    "ExpectedShift",
     "FieldMap",
     "FilterStep",
     "HashMismatch",
@@ -60,6 +79,7 @@ __all__ = [
     "ReplayReport",
     "ReplayResult",
     "RowFormat",
+    "RowLineage",
     "Selection",
     "SourceKind",
     "SourceNotCached",

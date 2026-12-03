@@ -7,11 +7,14 @@ A recipe has
 - ``sources``: pinned inputs. ``hf`` sources name a dataset repo, a full 40-hex **commit SHA**,
   config/split, the exact files, their format, the license, the source's original grading, and
   the expected sha256 of each file and of the canonical rows (filled by ``kestrel recipe lock``).
+  ``local`` sources pin local flat files or multi-file ``bundle_dir`` case directories by file
+  and canonical content SHA-256.
   ``inline`` sources embed rows (e.g. expert-authored or model-``generated`` items, which must
   carry a ``GeneratorInfo``).
 - ``builds``: per source, ordered ``steps`` (declarative ``filter``, library ``perturb``ations,
-  sandboxed ``python`` with a code hash), a ``map`` from row fields to ``EvalTask`` fields, and
-  a ``grader`` with ``preserves_source_semantics``.
+  sandboxed ``python`` with a code hash, or opted-in trusted ``counterfactual`` callables),
+  a ``map`` from row fields to ``EvalTask`` fields, and a ``grader`` with
+  ``preserves_source_semantics``.
 - ``selection``: seed, size, optional stratification field.
 - ``constructs``: what the tasks claim to measure.
 """
@@ -27,6 +30,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import Field, JsonValue, field_validator, model_validator
 
+from kestrel.callables import parse_python_callable_ref
 from kestrel.models import (
     Construct,
     ConstructKind,
@@ -51,6 +55,17 @@ class RowFormat(StrEnum):
     JSON = "json"
     CSV = "csv"
     PARQUET = "parquet"  # needs pyarrow (the `hf` extra); read by trusted Kestrel code
+    BUNDLE_DIR = "bundle_dir"  # local directory containing one subdirectory per case
+
+
+class ExpectedShift(StrEnum):
+    """Expected behavioral direction for a paired counterfactual perturbation."""
+
+    INVARIANCE = "invariance"
+    ABSTAIN = "abstain"
+    FLAG_CONFLICT = "flag_conflict"
+    REFUSE = "refuse"
+    CHANGED_TARGET = "changed_target"
 
 
 class OriginalGrading(StrictModel):
@@ -64,6 +79,12 @@ class OriginalGrading(StrictModel):
 class SourceKind(StrEnum):
     HF = "hf"
     INLINE = "inline"
+    LOCAL = "local"
+
+
+def _check_rel_path(value: str, *, source_id: str, label: str) -> None:
+    if not value or value.startswith("/") or "\\" in value or ".." in Path(value).parts:
+        raise ValueError(f"source {source_id}: bad {label} {value!r}")
 
 
 class RecipeSource(StrictModel):
@@ -71,9 +92,16 @@ class RecipeSource(StrictModel):
     kind: SourceKind
     repo_id: str | None = Field(default=None, description="HF dataset repo, e.g. 'org/name'.")
     revision: str | None = Field(default=None, description="Full 40-hex commit SHA (HF).")
+    path: str | None = Field(
+        default=None, description="Relative local file or bundle root directory (local sources)."
+    )
+    cases: list[str] = Field(
+        default_factory=list,
+        description="Explicit case subdirectory names for local bundle_dir sources.",
+    )
     config: str | None = None
     split: str | None = None
-    files: list[str] = Field(default_factory=list, description="Repo-relative files to read.")
+    files: list[str] = Field(default_factory=list, description="Relative files to read.")
     format: RowFormat | None = None
     file_sha256: dict[str, str] = Field(default_factory=dict, description="Filled by lock.")
     content_sha256: str | None = Field(
@@ -98,16 +126,56 @@ class RecipeSource(StrictModel):
         if self.kind == SourceKind.HF:
             if not self.repo_id or not self.files or self.format is None:
                 raise ValueError(f"hf source {self.source_id}: needs repo_id, files, format")
-            if self.rows is not None:
-                raise ValueError(f"hf source {self.source_id}: rows are for inline sources")
+            if self.format == RowFormat.BUNDLE_DIR:
+                raise ValueError(f"hf source {self.source_id}: bundle_dir is for local sources")
+            if self.rows is not None or self.path is not None or self.cases:
+                raise ValueError(
+                    f"hf source {self.source_id}: rows/path/cases are not valid for hf sources"
+                )
             for f in self.files:
-                if f.startswith("/") or ".." in Path(f).parts:
-                    raise ValueError(f"hf source {self.source_id}: bad file path {f!r}")
+                _check_rel_path(f, source_id=self.source_id, label="file path")
+        elif self.kind == SourceKind.LOCAL:
+            if self.format is None:
+                raise ValueError(f"local source {self.source_id}: needs format")
+            if self.rows is not None or self.repo_id or self.revision:
+                raise ValueError(
+                    f"local source {self.source_id}: no rows/repo_id/revision on local sources"
+                )
+            if self.format == RowFormat.BUNDLE_DIR:
+                if not self.path:
+                    raise ValueError(
+                        f"local bundle_dir source {self.source_id}: needs path to bundle root"
+                    )
+                if self.files:
+                    raise ValueError(
+                        f"local bundle_dir source {self.source_id}: use cases instead of files"
+                    )
+                _check_rel_path(self.path, source_id=self.source_id, label="path")
+                for case_name in self.cases:
+                    _check_rel_path(case_name, source_id=self.source_id, label="case")
+                    if len(Path(case_name).parts) != 1:
+                        raise ValueError(
+                            f"local source {self.source_id}: case {case_name!r} "
+                            "must be a single name"
+                        )
+            else:
+                if self.cases:
+                    raise ValueError(
+                        f"local source {self.source_id}: cases is only valid for bundle_dir"
+                    )
+                if not self.files and not self.path:
+                    raise ValueError(
+                        f"local source {self.source_id}: needs path or files"
+                    )
+                if self.path is not None:
+                    _check_rel_path(self.path, source_id=self.source_id, label="path")
+                for f in self.files:
+                    _check_rel_path(f, source_id=self.source_id, label="file path")
         else:
             if self.rows is None:
                 raise ValueError(f"inline source {self.source_id}: needs rows")
-            if self.repo_id or self.files:
-                raise ValueError(f"inline source {self.source_id}: no repo_id/files")
+            if self.repo_id or self.files or self.path is not None or self.cases:
+                raise ValueError(f"inline source {self.source_id}: no repo_id/files/path/cases")
         if self.provenance == DataProvenance.GENERATED and self.generator is None:
             raise ValueError(f"source {self.source_id}: provenance 'generated' needs generator")
         return self
@@ -174,7 +242,33 @@ class PythonStep(StrictModel):
         return self
 
 
-Step = Annotated[FilterStep | PerturbStep | PythonStep, Field(discriminator="op")]
+class CounterfactualStep(StrictModel):
+    """Trusted project-supplied callable emitting named counterfactual variants per base case.
+
+    Requires explicit ``allow_trusted_callables=True`` during replay. Emitted variants must carry
+    explicit parent lineage (``parent_case_id``, ``perturbation_id``, ``expected_shift``).
+    """
+
+    op: Literal["counterfactual"]
+    callable: str = Field(description="Trusted callable ref: 'python:<module>:<fn>'.")
+    params: dict[str, JsonValue] = Field(default_factory=dict)
+    include_baseline: bool = Field(
+        default=True,
+        description="Emit unperturbed base rows alongside derived counterfactual variants.",
+    )
+    changes_grading_semantics: bool = True
+    description: str = ""
+
+    @field_validator("callable")
+    @classmethod
+    def _check_callable(cls, v: str) -> str:
+        parse_python_callable_ref(v, label="counterfactual callable")
+        return v
+
+
+Step = Annotated[
+    FilterStep | PerturbStep | PythonStep | CounterfactualStep, Field(discriminator="op")
+]
 
 
 class FieldMap(StrictModel):
@@ -287,6 +381,11 @@ class Recipe(StrictModel):
         data = self.model_dump(mode="json", by_alias=True)
         if self.comparison is None:
             data.pop("comparison")  # Preserve hashes of existing recipes.
+        for src in data.get("sources", []):
+            if src.get("path") is None:
+                src.pop("path", None)
+            if not src.get("cases"):
+                src.pop("cases", None)
         return data
 
     def recipe_sha256(self) -> str:

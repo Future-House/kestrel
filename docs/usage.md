@@ -462,6 +462,100 @@ recipe replay and grading without a model client.
    `kestrel bench run --suite <suite> --designer recipe-import --imports-dir <imports-dir>
    --hf-cache <cache>`. The cache flag enables the offline replay metric, not a mandatory gate.
 
+### Paired counterfactual perturbations over local cases and bundles [built]
+
+Use `kind: local` in a `kestrel.recipe/v1` source to pin flat local files (`jsonl`, `csv`,
+`parquet`) or multi-file case directories (`format: bundle_dir`) under `--local-root` (defaulting
+to the recipe file's directory). `kestrel recipe lock` discovers case subdirectories (or uses the
+declared `cases` list), records SHA-256 digests for every file under each case directory in
+`file_sha256` and `content_sha256`, and refuses replay if any pinned file changes or any unpinned
+file is added. Map bundle files into prompts, context, or references using bracketed paths such as
+`{files[record.yaml].text}` and `files[label.txt].text`. Content hashes establish file identity,
+not data reuse authority or OS filesystem isolation.
+
+Add a `CounterfactualStep` (`op: counterfactual`) to emit deterministic derived variants
+(`<case_id>__<perturbation_id>`) from each base case using a project-supplied
+`python:<module>:<fn>` callable with signature `(case: CaseInput, params: dict) ->
+list[CounterfactualVariant]`. Each variant declares `perturbation_id` and `expected_shift`
+(`invariance`, `abstain`, `flag_conflict`, `refuse`, or `custom`), and may supply non-mutating
+`file_edits` and `file_deletes` for `bundle_dir` cases or `row` field overrides for flat rows.
+Kestrel records `parent_item_id`, `perturbation_id`, and `expected_shift` on `EvalTask.source` and
+in `artifact.extra["counterfactual"]` (`kestrel.counterfactual_manifest/v1`) while hiding all
+lineage and shift metadata from `TaskInput`. Replay rejects any `invariance` variant that alters
+the resolved reference value and refuses to execute in-process counterfactual callables without
+explicit `--allow-trusted-callables` (trusted callables run in-process outside the recipe
+sandbox, so only invoke audited project code).
+
+```sh
+kestrel recipe lock draft.yaml --out locked.yaml
+kestrel recipe replay locked.yaml --offline --allow-trusted-callables \
+  --bundle-out derived-bundles --out artifact.json
+kestrel run-agent --artifact artifact.json \
+  --agent python:kestrel.examples.counterfactual_example:CompliantBundleAgent \
+  --out run.json
+kestrel counterfactual-report --artifact artifact.json --run run.json \
+  --out-dir cf-report
+```
+
+Pass `--perturbed-artifact` and `--perturbed-run` when baseline and perturbed tasks were built as
+separate artifacts, and optionally pass `--comparator python:<module>:<fn>` for domain-specific
+pair checks. `kestrel counterfactual-report` writes `counterfactual_report.json`
+(`kestrel.counterfactual_report/v1`, schema via `kestrel schema counterfactual-report`) and
+`counterfactual_report.md`, keeping unperturbed baseline accuracy strictly separate from
+invariance retention/breaks and expected-shift pass rates. Ungraded or errored tasks stay explicit
+as `incomplete_pair` rather than zero, and counterfactual pass rates do not establish held-out
+real-world accuracy. See `src/kestrel/examples/counterfactual_example.py` for a standalone offline
+bundle example.
+
+### Audited synthetic-fixture generation [built]
+
+Use the `spec -> generate -> verify -> review -> lock` workflow when a study needs synthetic edge
+cases without embedding domain generators in Kestrel. Pin the target matrix (ground-truth targets,
+edge-case labels, `map`, and `grader`) in a `kestrel.synthetic_spec/v1` YAML or JSON file (schema
+via `kestrel schema synthetic-spec`) and supply two project-owned callables:
+`generator_fn(target_case, ctx) -> GeneratedCandidate` and
+`checker_fn(target_case, candidate, bundle_dir) -> CheckVerdict`.
+
+```sh
+kestrel synthetic build spec.yaml \
+  --generator python:kestrel.examples.synthetic_example:generate_offline_fixture \
+  --checker python:kestrel.examples.synthetic_example:check_offline_fixture \
+  --out-dir synth-build
+kestrel review export-synthetic synth-build/build.json \
+  --out synth-review.zip --runs-dir local-reviews
+kestrel review import synth-review/review.xlsx --runs-dir local-reviews
+kestrel review import synth-review/review.xlsx --confirm "$CONFIRMATION" \
+  --runs-dir local-reviews
+kestrel synthetic lock synth-build/build.json \
+  --review-submission "$SUBMISSION_ID" --require-review --runs-dir local-reviews \
+  --out-recipe locked/synthetic.locked.yaml --out-artifact locked/synthetic.artifact.json
+kestrel recipe replay locked/synthetic.locked.yaml --offline --out replayed.artifact.json
+```
+
+`kestrel synthetic build` pins the specification by `spec_sha256` and `spec_file_sha256`, writes
+generated multi-file candidate bundles under `candidates/<item_id>/`, runs both the independent
+`checker_fn` and Kestrel's built-in leakage and ground-truth structural checks, warns if the
+checker model matches the generator model, and writes `build.json` (`kestrel.synthetic_build/v1`,
+schema via `kestrel schema synthetic-build`) with explicit counts for `spec_total`, `generated`,
+`generation_failed`, `not_generated`, `checked`, `passed`, `failed`, and `dropped_total` (never
+silently dropping failures). When `generator_fn` makes paid or live model calls, call
+`ctx.budget.require_paid_api(...)` before dispatch (returning remaining wall-time seconds) and
+report observed spend through `ctx.budget.record_usage(...)`, which refuses execution unless `--allow-paid-api`,
+a positive `--max-usd`, and a positive `--max-wall-s` are supplied; caller-reported USD and local
+monotonic wall-time checks halt further item generation cleanly but cannot act as a hard provider
+billing stop on an in-flight call.
+
+`kestrel review export-synthetic` packages surviving fixtures (or a seeded `--sample-size` subset)
+and their candidate files into a standard `kestrel review` workbook ZIP pinned to the build
+digest. `kestrel synthetic lock` freezes surviving items (or only human-accepted items when
+`--review-submission` is provided) into a self-contained, model-free `kestrel.recipe/v1` and a
+versioned `EvaluationArtifact` with `provenance: generated` and `extra.synthetic_audit`. Replay
+via `kestrel recipe replay --offline` never calls the generator or any live model. Synthetic
+artifacts without expert review remain `needs_review` under the review gate, and generated fixture
+scores must be reported separately from real held-out benchmarks because passing audited synthetic
+controls does not establish real-world validity. See `src/kestrel/examples/synthetic_example.py`
+for a standalone offline example.
+
 ## Run an agent
 
 For a local run, supply a runnable artifact. Use `--agent toy` for the
