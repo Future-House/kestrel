@@ -74,7 +74,10 @@ kosmos_app = typer.Typer(
 )
 app.add_typer(kosmos_app, name="kosmos")
 pipeline_app = typer.Typer(
-    help="Pipeline packages: inspect, import, new, validate, pin, export, stage-task.",
+    help=(
+        "Pipeline packages: inspect, import, new, validate, pin, export, "
+        "stage-task, run-stage, run."
+    ),
     no_args_is_help=True,
 )
 app.add_typer(pipeline_app, name="pipeline")
@@ -2310,6 +2313,10 @@ def pipeline_stage_task(
         list[str] | None,
         typer.Option("--handoff", help="STAGE_ID=DIR with handoff.json. Repeatable."),
     ] = None,
+    runtime_input: Annotated[
+        list[str] | None,
+        typer.Option("--input", help="NAME=PATH runtime input file. Repeatable."),
+    ] = None,
     out: Annotated[Path | None, typer.Option(help="Write JSON to this new file.")] = None,
 ) -> None:
     """Print the fresh-context task (prompt, attachments, checksums). No network call."""
@@ -2321,6 +2328,9 @@ def pipeline_stage_task(
             stage_id,
             params=_pairs(list(param or []), "--param"),
             handoffs={k: Path(v) for k, v in _pairs(list(handoff or []), "--handoff").items()},
+            extra_inputs={
+                k: Path(v) for k, v in _pairs(list(runtime_input or []), "--input").items()
+            },
         )
         text = st.model_dump_json(indent=2)
         if out:
@@ -2328,6 +2338,273 @@ def pipeline_stage_task(
         else:
             typer.echo(text)
     except (PipelineError, ValueError, OSError) as exc:
+        _pipeline_fail(exc)
+
+
+def _build_cli_stage_executor(
+    spec: str,
+    *,
+    allow_paid_api: bool,
+    max_usd: float | None,
+    max_wall_s: float | None,
+    job_name: str | None,
+    deployment_suffix: str | None,
+    api_stage: str | None,
+    service_uri: str | None,
+    deployment_revision: str | None,
+    branch: str | None,
+    upload_addendum: bool,
+):
+    from kestrel.pipelines import PythonStageExecutor
+
+    if spec.startswith("python:"):
+        return PythonStageExecutor.from_spec(spec)
+    if spec in {"kosmos", "edison-chat"}:
+        if not allow_paid_api:
+            raise RuntimeError(
+                "Kosmos stage execution requires --allow-paid-api and explicit "
+                "--max-usd / --max-wall-s"
+            )
+        if max_usd is None or max_wall_s is None:
+            raise RuntimeError(
+                "Live Kosmos stage execution requires explicit --max-usd and --max-wall-s"
+            )
+        from kestrel.integrations.kosmos import KosmosAgentUnderTest
+
+        def _factory(_stage_task, log_dir: Path, handoff_spec):
+            kw: dict = {
+                "complete_log_dir": log_dir,
+                "usd_cap": max_usd,
+                "timeout_s": max_wall_s,
+                "required_handoff": handoff_spec,
+                "upload_addendum": upload_addendum,
+            }
+            if job_name:
+                kw["job_name"] = job_name
+            if deployment_suffix:
+                kw["deployment_suffix"] = deployment_suffix
+            if api_stage:
+                kw["api_stage"] = api_stage
+            if service_uri:
+                kw["service_uri"] = service_uri
+            if deployment_revision:
+                kw["deployment_revision"] = deployment_revision
+            if branch:
+                kw["branch"] = branch
+            return KosmosAgentUnderTest.from_env(**kw)
+
+        return _factory
+    raise ValueError(
+        f"unsupported stage executor {spec!r}; use 'python:<module>:<attr>' or 'kosmos'"
+    )
+
+
+@pipeline_app.command("run-stage")
+def pipeline_run_stage(
+    package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+    stage_id: Annotated[str, typer.Argument(help="Stage to execute.")],
+    output_dir: Annotated[Path, typer.Option("--output-dir", help="Run output directory.")],
+    executor: Annotated[
+        str, typer.Option("--executor", help="'python:<module>:<attr>' or 'kosmos'.")
+    ],
+    param: Annotated[
+        list[str] | None, typer.Option("--param", help="NAME=VALUE. Repeatable.")
+    ] = None,
+    handoff: Annotated[
+        list[str] | None,
+        typer.Option("--handoff", help="STAGE_ID=DIR with handoff.json. Repeatable."),
+    ] = None,
+    runtime_input: Annotated[
+        list[str] | None,
+        typer.Option("--input", help="NAME=PATH runtime input file. Repeatable."),
+    ] = None,
+    handoff_source: Annotated[
+        str | None,
+        typer.Option("--handoff-source", help="JSON manifest filename produced by the stage."),
+    ] = None,
+    freeze_dir: Annotated[
+        Path | None, typer.Option("--freeze-dir", help="Handoff freeze root.")
+    ] = None,
+    allow_paid_api: Annotated[
+        bool, typer.Option("--allow-paid-api", help="Authorize live paid Kosmos API calls.")
+    ] = False,
+    max_usd: Annotated[float | None, typer.Option("--max-usd", help="Per-stage USD cap.")] = None,
+    max_wall_s: Annotated[
+        float | None, typer.Option("--max-wall-s", help="Per-stage wall-clock cap (seconds).")
+    ] = None,
+    job_name: Annotated[
+        str | None, typer.Option("--job-name", help="Custom Kosmos job name.")
+    ] = None,
+    deployment_suffix: Annotated[
+        str | None, typer.Option("--deployment-suffix", help="Dev-branch deployment suffix.")
+    ] = None,
+    api_stage: Annotated[
+        str | None, typer.Option("--api-stage", help="Edison API stage (dev, staging, prod).")
+    ] = None,
+    service_uri: Annotated[
+        str | None, typer.Option("--service-uri", help="Custom Edison API base URL (no secrets).")
+    ] = None,
+    deployment_revision: Annotated[
+        str | None, typer.Option("--deployment-revision", help="Deployed branch commit SHA.")
+    ] = None,
+    branch: Annotated[
+        str | None, typer.Option("--branch", help="Deployed Kosmos git branch name.")
+    ] = None,
+    upload_addendum: Annotated[
+        bool,
+        typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
+    ] = True,
+) -> None:
+    """Execute one package stage and freeze its verified handoff."""
+    from kestrel.pipelines import PipelineError, run_pipeline_stage
+
+    try:
+        built_exec = _build_cli_stage_executor(
+            executor,
+            allow_paid_api=allow_paid_api,
+            max_usd=max_usd,
+            max_wall_s=max_wall_s,
+            job_name=job_name,
+            deployment_suffix=deployment_suffix,
+            api_stage=api_stage,
+            service_uri=service_uri,
+            deployment_revision=deployment_revision,
+            branch=branch,
+            upload_addendum=upload_addendum,
+        )
+        record = run_pipeline_stage(
+            package,
+            stage_id,
+            executor=built_exec,
+            output_dir=output_dir,
+            params=_pairs(list(param or []), "--param"),
+            handoffs={k: Path(v) for k, v in _pairs(list(handoff or []), "--handoff").items()},
+            extra_inputs={
+                k: Path(v) for k, v in _pairs(list(runtime_input or []), "--input").items()
+            },
+            handoff_source_name=handoff_source,
+            freeze_dir=freeze_dir,
+        )
+        typer.echo(record.model_dump_json(indent=2))
+        if record.status != "completed":
+            raise typer.Exit(1)
+    except (PipelineError, ValueError, RuntimeError, OSError) as exc:
+        _pipeline_fail(exc)
+
+
+@pipeline_app.command("run")
+def pipeline_run(
+    package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+    output_dir: Annotated[Path, typer.Option("--output-dir", help="Run output directory.")],
+    default_executor: Annotated[
+        str | None,
+        typer.Option("--default-executor", help="Default executor ('python:...' or 'kosmos')."),
+    ] = None,
+    stage_executor: Annotated[
+        list[str] | None,
+        typer.Option("--stage-executor", help="STAGE_ID=EXECUTOR override. Repeatable."),
+    ] = None,
+    stage: Annotated[
+        list[str] | None,
+        typer.Option("--stage", help="Stage id subset (in manifest order). Repeatable."),
+    ] = None,
+    param: Annotated[
+        list[str] | None, typer.Option("--param", help="NAME=VALUE. Repeatable.")
+    ] = None,
+    handoff: Annotated[
+        list[str] | None,
+        typer.Option("--handoff", help="Initial frozen STAGE_ID=DIR. Repeatable."),
+    ] = None,
+    runtime_input: Annotated[
+        list[str] | None,
+        typer.Option("--input", help="NAME=PATH runtime input file. Repeatable."),
+    ] = None,
+    handoff_source: Annotated[
+        str | None,
+        typer.Option("--handoff-source", help="JSON manifest filename produced by stages."),
+    ] = None,
+    freeze_dir: Annotated[
+        Path | None, typer.Option("--freeze-dir", help="Handoff freeze root.")
+    ] = None,
+    allow_paid_api: Annotated[
+        bool, typer.Option("--allow-paid-api", help="Authorize live paid Kosmos API calls.")
+    ] = False,
+    max_usd: Annotated[float | None, typer.Option("--max-usd", help="Per-stage USD cap.")] = None,
+    max_wall_s: Annotated[
+        float | None, typer.Option("--max-wall-s", help="Per-stage wall-clock cap (seconds).")
+    ] = None,
+    max_batch_usd: Annotated[
+        float | None, typer.Option("--max-batch-usd", help="Cumulative pipeline USD cap.")
+    ] = None,
+    job_name: Annotated[
+        str | None, typer.Option("--job-name", help="Custom Kosmos job name.")
+    ] = None,
+    deployment_suffix: Annotated[
+        str | None, typer.Option("--deployment-suffix", help="Dev-branch deployment suffix.")
+    ] = None,
+    api_stage: Annotated[
+        str | None, typer.Option("--api-stage", help="Edison API stage (dev, staging, prod).")
+    ] = None,
+    service_uri: Annotated[
+        str | None, typer.Option("--service-uri", help="Custom Edison API base URL (no secrets).")
+    ] = None,
+    deployment_revision: Annotated[
+        str | None, typer.Option("--deployment-revision", help="Deployed branch commit SHA.")
+    ] = None,
+    branch: Annotated[
+        str | None, typer.Option("--branch", help="Deployed Kosmos git branch name.")
+    ] = None,
+    upload_addendum: Annotated[
+        bool,
+        typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
+    ] = True,
+) -> None:
+    """Run pipeline stages in order, chaining verified handoffs across stages."""
+    from kestrel.pipelines import PipelineError, run_pipeline
+
+    try:
+        common = dict(
+            allow_paid_api=allow_paid_api,
+            max_usd=max_usd,
+            max_wall_s=max_wall_s,
+            job_name=job_name,
+            deployment_suffix=deployment_suffix,
+            api_stage=api_stage,
+            service_uri=service_uri,
+            deployment_revision=deployment_revision,
+            branch=branch,
+            upload_addendum=upload_addendum,
+        )
+        built_default = (
+            _build_cli_stage_executor(default_executor, **common)
+            if default_executor is not None
+            else None
+        )
+        built_map = {
+            sid: _build_cli_stage_executor(spec, **common)
+            for sid, spec in _pairs(list(stage_executor or []), "--stage-executor").items()
+        }
+        record = run_pipeline(
+            package,
+            output_dir=output_dir,
+            executors=built_map,
+            default_executor=built_default,
+            stages=list(stage) if stage else None,
+            params=_pairs(list(param or []), "--param"),
+            extra_inputs={
+                k: Path(v) for k, v in _pairs(list(runtime_input or []), "--input").items()
+            },
+            initial_handoffs={
+                k: Path(v) for k, v in _pairs(list(handoff or []), "--handoff").items()
+            },
+            handoff_source_name=handoff_source,
+            freeze_dir=freeze_dir,
+            max_batch_usd=max_batch_usd,
+        )
+        typer.echo(record.model_dump_json(indent=2))
+        if record.status != "completed":
+            raise typer.Exit(1)
+    except (PipelineError, ValueError, RuntimeError, OSError) as exc:
         _pipeline_fail(exc)
 
 

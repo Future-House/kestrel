@@ -707,7 +707,7 @@ Versioned artifacts, pinned sources, replayable recipes, and recorded comparison
 | `metrics/` | `Metric` base, built-in metrics, acceptance criteria, `profile.py` (`MetricProfile`), `AggregationPolicy` |
 | `prereg.py` | pre-registration lock and run check |
 | `models/evidence.py` | post-run evidence interchange and opt-in pairwise decision policy; no changes to grading or metric aggregation |
-| `pipelines/` | `kestrel.pipeline_package/v1`: inspect and import a local project without executing it, create, validate, pin, export, and compile a stage to a `TaskInput` ([pipelines](pipelines.md)) |
+| `pipelines/` | `kestrel.pipeline_package/v1`: inspect and import a local project without executing it, create, validate, pin, export, compile a stage to a `TaskInput`, and run/freeze agent or deterministic Python stages ([pipelines](pipelines.md)) |
 | `integrations/` | Aviary env/dataset, LDP agent adapter, Edison named-job AUT, Kosmos chat AUT + raw log harvest (lazy `[edison]` extra; fake client in tests), read-only Edison usage mapper |
 | `reports/`, `bench.py`, `cli.py` | rendering (caveats from `run.json`), orchestration (writes `run.json` via `BenchRun`, `inputs/`, agent-runs manifests), CLI |
 | `api/` | local API (`[api]` extra): runs (read), workspace files, write plumbing, SSE events, jobs, chat (`kestrel.chat/v1` replay + optional Pi RPC adapter). `paths.py`/`schemas.py`/`store.py` have no web deps. `app.py` + `__main__.py` (FastAPI/uvicorn, lazy). Empty `[chat]` extra documents Pi as npm, not pip |

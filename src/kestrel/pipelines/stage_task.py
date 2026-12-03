@@ -1,13 +1,14 @@
 """Compile one package stage into a fresh-context ``TaskInput``.
 
 The task carries the stage instructions (parameters substituted) as the prompt and the
-stage's bundled inputs plus checksum-verified upstream handoff files as
+stage's bundled inputs, runtime inputs, and checksum-verified upstream handoff files as
 ``context.attachments``. ``KosmosAgentUnderTest.run`` uploads those attachments and sends
 the prompt as the opening message of a new session; it carries no earlier conversation.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from pydantic import Field
@@ -15,7 +16,7 @@ from pydantic import Field
 from kestrel.models import TaskInput
 from kestrel.models.common import StrictModel
 from kestrel.models.handoff import load_handoff
-from kestrel.pipelines.package import FILES_DIR, PipelineError, require_valid
+from kestrel.pipelines.package import FILES_DIR, PipelineError, _safe_name, require_valid
 from kestrel.stages.promote import HANDOFF_FILENAME, sha256_file
 
 
@@ -49,12 +50,24 @@ def _handoff_file(stage: str, directory: Path, name: str) -> tuple[Path, str]:
     return path, actual
 
 
+def _runtime_input_file(name: str, raw_path: Path) -> tuple[str, Path, str]:
+    try:
+        safe = _safe_name(name, "runtime input name")
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from None
+    path = Path(raw_path).expanduser().resolve()
+    if not path.is_file():
+        raise PipelineError(f"runtime input {safe!r} not found at {raw_path}")
+    return safe, path, sha256_file(path)
+
+
 def build_stage_task(
     pkg: Path,
     stage_id: str,
     *,
     params: dict[str, str] | None = None,
     handoffs: dict[str, Path] | None = None,
+    extra_inputs: Mapping[str, Path | str] | None = None,
 ) -> StageTask:
     """Validate the package, then resolve one stage from the owned copy only."""
     pkg = Path(pkg).resolve()
@@ -62,6 +75,7 @@ def build_stage_task(
     stage = manifest.stage(stage_id)
     params = dict(params or {})
     handoffs = dict(handoffs or {})
+    runtime = {str(k): Path(v) for k, v in (extra_inputs or {}).items()}
 
     declared = {p.name for p in stage.parameters}
     if set(params) != declared:
@@ -74,6 +88,13 @@ def build_stage_task(
         raise PipelineError(
             f"stage {stage_id!r} handoffs: missing {sorted(needed - set(handoffs))}, "
             f"unused {sorted(set(handoffs) - needed)}"
+        )
+    declared_runtime = set(stage.runtime_inputs)
+    if declared_runtime and set(runtime) != declared_runtime:
+        raise PipelineError(
+            f"stage {stage_id!r} runtime inputs: "
+            f"missing {sorted(declared_runtime - set(runtime))}, "
+            f"unknown {sorted(set(runtime) - declared_runtime)}"
         )
 
     parts = []
@@ -97,7 +118,19 @@ def build_stage_task(
     for item in stage.inputs:
         attachments.append({"path": str(pkg / FILES_DIR / item.path), "name": item.name})
         checksums[item.name] = pins[item.path]
+    for name in sorted(runtime):
+        safe, path, digest = _runtime_input_file(name, runtime[name])
+        if safe in checksums:
+            raise PipelineError(
+                f"stage {stage_id!r}: runtime input {safe!r} collides with a bundled input"
+            )
+        attachments.append({"path": str(path), "name": safe})
+        checksums[safe] = digest
     for c in stage.consumes:
+        if c.name in checksums:
+            raise PipelineError(
+                f"stage {stage_id!r}: consumed output {c.name!r} collides with an input"
+            )
         path, digest = _handoff_file(c.stage, handoffs[c.stage], c.name)
         attachments.append({"path": str(path), "name": c.name})
         checksums[c.name] = digest

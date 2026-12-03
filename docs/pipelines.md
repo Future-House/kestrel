@@ -7,10 +7,11 @@ is `kestrel.pipeline_package/v1`. It covers a linear sequence of stages, each st
 fresh context. It is narrower than the open `kestrel.pipeline/v1` proposal in
 [architecture §12.2](architecture.md#122-pipeline-declaration-open), which remains open.
 
-Status: import, creation, validation, pinning, export, and stage-task compilation are
-**[built, offline tests]**. The Kosmos path uploads a stage's files and sends its
-instructions only in offline tests with a fake client. Live Kestrel-run stages are
-**[planned]**.
+Status: import, creation, validation, pinning, export, stage-task compilation, and the
+stage/pipeline runner (`run_pipeline_stage`, `run_pipeline`, `kestrel pipeline run-stage`,
+`kestrel pipeline run`, including deterministic Python stages and Kosmos dev-branch
+provenance) are **[built, offline tests]**. Live Kosmos stage runs remain unverified until
+executed under an approved budget.
 
 ## Layout
 
@@ -163,7 +164,11 @@ have no pending items, and pin a sha256 that matches the file bytes. The output 
 
 `KosmosAgentUnderTest.run` uploads those attachments and opens a new session with the prompt;
 an offline test with a fake client checks this after the source directory has been deleted.
-Not built: a CLI command that runs a package stage on Kosmos, freezing its outputs into a
-handoff, and live verification. Until then, uploading a package folder to Kosmos by hand runs
-whatever the session does with it; Kestrel does not enforce stage order, fresh contexts, or
-checksums in that case. Other harnesses (Pi, Claude Code, Codex) have no Kestrel stage adapter.
+`kestrel pipeline run-stage` and `kestrel pipeline run` (and `run_pipeline_stage` /
+`run_pipeline`) execute one or more stages using either an agent executor (including
+`KosmosAgentUnderTest.from_env` with `--job-name`, `--deployment-suffix`, `--api-stage`,
+`--service-uri`, `--deployment-revision`, and `--branch`) or a deterministic Python stage
+(`python:<module>:<attr>`), freezing declared outputs into `kestrel.handoff/v1` and recording
+per-stage USD, tokens, elapsed time, and provenance (`kestrel.pipeline_stage_run/v1`). Live
+Kosmos verification is still pending an approved paid run. Other harnesses (Pi, Claude Code,
+Codex) have no Kestrel stage adapter.

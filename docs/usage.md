@@ -784,7 +784,7 @@ provider work can continue after a stop request.
 | Child-span envelope + unique-id join + `spans.jsonl` | **[built]** (offline fakes; Kosmos `emit_span` / auto-`unknown` on this-project child ids) |
 | Live stage-level span instrumentation and scientific grading of file outputs | **[planned]** |
 | Live promote from `data/kosmos_logs/` into the next task attachments | **[planned]** (offline freeze/promote is **[built, toy]**) |
-| Run a pipeline package stage on Kosmos from the CLI | **[planned]** (`kestrel pipeline stage-task` compiles the `TaskInput`; upload and send tested with a fake client only; see [pipelines](pipelines.md#kosmos-stage-tasks)) |
+| Run a pipeline package stage from the CLI (`kestrel pipeline run-stage`, `kestrel pipeline run`) | **[built, offline tests]** (agent and deterministic Python stages with handoff freeze and dev-branch Kosmos provenance; live Kosmos execution not yet verified; see [pipelines](pipelines.md#kosmos-stage-tasks)) |
 | Trace diagnostics (repeated searches, retry loops, duplicate ownership, growing context) | **[planned]** as `AgentResponse.trace`. Heron `get_task(history=True, verbose=True)` **does** return `agent_state` step lists on this account; Kestrel stores **length + ids only** on `AgentResponse` and the **full JSON** under `data/kosmos_logs/`. Application ZIP artifacts are not a trace source. |
 | Claim-text matching vs an expert-reviewed archive | **not implemented** (structural `FileJsonScore` / `extra.score_fn` is the current path; `citation_verified` is a pipeline flag) |
 | Resource use per independently validated claim | **[planned]** once a quality denominator exists |

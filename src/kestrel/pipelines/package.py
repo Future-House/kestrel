@@ -28,7 +28,14 @@ from pathlib import Path, PurePosixPath
 from typing import Literal, TypeVar
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from kestrel import __version__
 from kestrel.api.paths import SAFE_ID
@@ -180,6 +187,10 @@ class PipelineStage(StrictModel):
     )
     parameters: list[StageParameter] = Field(default_factory=list)
     inputs: list[StageInput] = Field(default_factory=list)
+    runtime_inputs: list[str] = Field(
+        default_factory=list,
+        description="Per-run input filenames supplied at execution time (not bundled in files/).",
+    )
     consumes: list[StageConsume] = Field(default_factory=list)
     produces: list[str] = Field(default_factory=list)
 
@@ -193,6 +204,14 @@ class PipelineStage(StrictModel):
     def _instructions(cls, v: list[str]) -> list[str]:
         return [safe_relpath(p, "instruction") for p in v]
 
+    @field_validator("runtime_inputs")
+    @classmethod
+    def _runtime_inputs(cls, v: list[str]) -> list[str]:
+        names = [_safe_name(n, "runtime input name") for n in v]
+        if len(names) != len(set(names)):
+            raise ValueError("runtime_inputs names must be unique")
+        return names
+
     @field_validator("produces")
     @classmethod
     def _produces(cls, v: list[str]) -> list[str]:
@@ -201,9 +220,20 @@ class PipelineStage(StrictModel):
             raise ValueError("produces names must be unique")
         return names
 
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if not self.runtime_inputs:
+            data.pop("runtime_inputs", None)
+        return data
+
     @model_validator(mode="after")
     def _names(self) -> PipelineStage:
-        names = [i.name for i in self.inputs] + [c.name for c in self.consumes]
+        names = (
+            [i.name for i in self.inputs]
+            + list(self.runtime_inputs)
+            + [c.name for c in self.consumes]
+        )
         dupes = sorted({n for n in names if names.count(n) > 1})
         if dupes:
             raise ValueError(f"stage {self.stage_id!r}: duplicate input names {dupes}")
@@ -433,6 +463,8 @@ def render_readme(m: PipelineManifest) -> str:
             lines.append(f"- Parameter `{p.name}`: replace every `{p.placeholder}`{note}")
         for i in s.inputs:
             lines.append(f"- Input `{i.name}`: `{FILES_DIR}/{i.path}`")
+        for r in s.runtime_inputs:
+            lines.append(f"- Runtime input `{r}`: supplied per run (not bundled)")
         for c in s.consumes:
             lines.append(f"- Input `{c.name}`: output of stage `{c.stage}`")
         produced = ", ".join(f"`{p}`" for p in s.produces) or "not declared"

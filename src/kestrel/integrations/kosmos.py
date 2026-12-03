@@ -17,6 +17,7 @@ import signal
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from kestrel.execution.attachments import (
@@ -193,8 +194,62 @@ def default_kosmos_log_root() -> Path:
     return Path(raw) if raw else DEFAULT_KOSMOS_LOG_ROOT
 
 
+_DEPLOYMENT_SUFFIX_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
 def _drop_empty(meta: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in meta.items() if v is not None and v != ""}
+
+
+def _validate_deployment_suffix(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not _DEPLOYMENT_SUFFIX_RE.fullmatch(text):
+        raise ValueError(
+            f"invalid deployment_suffix {value!r}: use lowercase letters, "
+            "digits, and internal hyphens"
+        )
+    return text
+
+
+def _sanitize_service_uri(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"invalid service_uri {value!r}: expected http(s) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("service_uri must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("service_uri must not include query parameters or fragments")
+    return text.rstrip("/")
+
+
+def _client_base_url(client: Any) -> str | None:
+    raw = getattr(client, "base_url", None)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return _sanitize_service_uri(raw)
+    except ValueError:
+        return None
+
+
+def _kosmos_upload_addendum(names: tuple[str, ...]) -> str:
+    joined = ", ".join(names)
+    return (
+        "Runtime delivery instructions: this session is unattended; do not wait for a human "
+        "reply or call send_message with channel=app and wait=true. After writing the declared "
+        f"output files ({joined}) on disk, upload each with e14c.data_storage.upload using that "
+        "exact filename as name=. A write that stays only in the local working directory is an "
+        "incomplete handoff."
+    )
 
 
 def _persona_rows(payload: Any) -> list[dict[str, Any]]:
@@ -208,7 +263,7 @@ def _persona_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-def find_persona(client: Any, *, name: str) -> str | None:
+def find_persona(client: Any, *, name: str, job_name: str | None = None) -> str | None:
     """GET this user's ``/v0.1/personas`` and return a matching enabled id. Not org-wide tasks."""
     lister = getattr(client, "list_personas", None)
     payload: Any = None
@@ -235,6 +290,8 @@ def find_persona(client: Any, *, name: str) -> str | None:
     for row in _persona_rows(payload):
         if str(row.get("name") or "") != name:
             continue
+        if job_name is not None and row.get("job_name") and str(row.get("job_name")) != job_name:
+            continue
         if row.get("enabled") is False:
             continue
         pid = as_id(row.get("id") or row.get("persona_id"))
@@ -244,7 +301,7 @@ def find_persona(client: Any, *, name: str) -> str | None:
 
 
 def ensure_persona(client: Any, *, name: str, job_name: str) -> str:
-    found = find_persona(client, name=name)
+    found = find_persona(client, name=name, job_name=job_name)
     if found:
         return found
     return create_persona(client, name=name, job_name=job_name)
@@ -304,7 +361,7 @@ class KosmosAgentUnderTest:
         min_stable_polls: int = 2,
         persona_id: str | None = None,
         project_id: str | None = None,
-        persona_name: str = "kestrel-kosmos-watchdog",
+        persona_name: str | None = None,
         execution_type: Any = SESSION_USAGE_TYPE,
         complete_log_dir: Path | str | None = None,
         usd_cap: float | None = DEFAULT_TEST_USD_CAP,
@@ -321,6 +378,14 @@ class KosmosAgentUnderTest:
         span_vocab: SpanVocab | list[str] | None = None,
         span_addendum: bool = False,
         required_handoff: HandoffSpec | None = None,
+        api_stage: str | None = None,
+        service_uri: str | None = None,
+        deployment_suffix: str | None = None,
+        deployment_revision: str | None = None,
+        branch: str | None = None,
+        resolved_models: dict[str, str] | None = None,
+        harness_addendum: str | None = None,
+        upload_addendum: bool = False,
         sleep: Any = None,
         monotonic: Any = None,
     ):
@@ -338,9 +403,38 @@ class KosmosAgentUnderTest:
         self.poll_interval_s = poll_interval_s
         self.min_runtime_s = min_runtime_s
         # Retain min_stable_polls for callers; message stability is not a completion signal.
+        self.deployment_suffix = _validate_deployment_suffix(deployment_suffix)
+        stage_text = str(api_stage).strip().lower() if api_stage else ""
+        self.api_stage = stage_text or None
+        self.service_uri = _sanitize_service_uri(service_uri)
+        self.api_base_url = self.service_uri or _client_base_url(client)
+        self.deployment_revision = (
+            str(deployment_revision).strip()
+            if deployment_revision and str(deployment_revision).strip()
+            else None
+        )
+        self.branch = str(branch).strip() if branch and str(branch).strip() else None
+        self.resolved_models = (
+            {str(k): str(v) for k, v in resolved_models.items() if str(v).strip()}
+            if resolved_models
+            else {}
+        )
+        self.harness_addendum = (
+            str(harness_addendum).strip()
+            if harness_addendum and str(harness_addendum).strip()
+            else None
+        )
+        self.upload_addendum = bool(upload_addendum)
         self.persona_id = persona_id
         self.project_id = str(project_id) if project_id else None
-        self.persona_name = persona_name
+        if persona_name is not None and str(persona_name).strip():
+            self.persona_name = str(persona_name).strip()
+        elif self.deployment_suffix:
+            self.persona_name = f"kestrel-kosmos-{self.deployment_suffix}"
+        elif self.job_name != ARIES_JOB_NAME:
+            self.persona_name = f"kestrel-{self.job_name}"
+        else:
+            self.persona_name = "kestrel-kosmos-watchdog"
         self.execution_type = execution_type
         self.complete_log_dir = Path(complete_log_dir) if complete_log_dir else None
         self.usd_cap = usd_cap
@@ -393,6 +487,32 @@ class KosmosAgentUnderTest:
         if self.complete_log_dir is not None:
             self._span_log = SpanLog.in_log_dir(self.complete_log_dir, vocab=self.span_vocab)
 
+    def deployment_provenance(self) -> dict[str, Any]:
+        """Secret-free deployment and target provenance for run records."""
+        configured_arm = any(
+            [
+                self.deployment_suffix,
+                self.deployment_revision,
+                self.branch,
+                self.service_uri,
+                self.api_stage and self.api_stage != "prod",
+                self.job_name != ARIES_JOB_NAME,
+            ]
+        )
+        return _drop_empty(
+            {
+                "job_name": self.job_name,
+                "api_stage": self.api_stage,
+                "service_uri": self.service_uri,
+                "api_base_url": self.api_base_url,
+                "deployment_suffix": self.deployment_suffix,
+                "deployment_revision": self.deployment_revision,
+                "branch": self.branch,
+                "resolved_models": dict(self.resolved_models) if self.resolved_models else None,
+                "configured_system_arm": True if configured_arm else None,
+            }
+        )
+
     @classmethod
     def from_env(cls, **kwargs: Any) -> KosmosAgentUnderTest:
         from kestrel.envfile import load_kestrel_env
@@ -407,10 +527,56 @@ class KosmosAgentUnderTest:
             ) from exc
         kwargs.pop("client", None)
         kwargs.setdefault("execution_type", ExecutionType.SESSION)
+
+        deployment_suffix = _validate_deployment_suffix(
+            kwargs.get("deployment_suffix") or os.environ.get("KESTREL_KOSMOS_DEPLOYMENT_SUFFIX")
+        )
+        if deployment_suffix is not None:
+            kwargs["deployment_suffix"] = deployment_suffix
+
+        explicit_job = kwargs.get("job_name") or os.environ.get("KESTREL_KOSMOS_JOB_NAME")
+        if explicit_job and str(explicit_job).strip():
+            kwargs["job_name"] = str(explicit_job).strip()
+        elif deployment_suffix is not None:
+            kwargs["job_name"] = f"job-futurehouse-aries-{deployment_suffix}"
+
+        api_stage = (
+            kwargs.get("api_stage")
+            or os.environ.get("KESTREL_EDISON_STAGE")
+            or os.environ.get("EDISON_PLATFORM_STAGE")
+        )
+        if api_stage and str(api_stage).strip():
+            kwargs["api_stage"] = str(api_stage).strip()
+
+        service_uri = _sanitize_service_uri(
+            kwargs.get("service_uri")
+            or os.environ.get("KESTREL_EDISON_SERVICE_URI")
+            or os.environ.get("EDISON_SERVICE_URI")
+        )
+        if service_uri is not None:
+            kwargs["service_uri"] = service_uri
+
+        deployment_revision = (
+            kwargs.get("deployment_revision")
+            or os.environ.get("KESTREL_KOSMOS_DEPLOYMENT_REVISION")
+        )
+        if deployment_revision and str(deployment_revision).strip():
+            kwargs["deployment_revision"] = str(deployment_revision).strip()
+
+        branch = kwargs.get("branch") or os.environ.get("KESTREL_KOSMOS_BRANCH")
+        if branch and str(branch).strip():
+            kwargs["branch"] = str(branch).strip()
+
         env_persona = os.environ.get("KESTREL_KOSMOS_PERSONA_ID") or None
         if env_persona:
             kwargs.setdefault("persona_id", env_persona)
-        return cls(client=EdisonClient(), **kwargs)
+
+        client_kw: dict[str, Any] = {}
+        if kwargs.get("api_stage"):
+            client_kw["stage"] = str(kwargs["api_stage"]).upper()
+        if service_uri is not None:
+            client_kw["service_uri"] = service_uri
+        return cls(client=EdisonClient(**client_kw), **kwargs)
 
     def emit_span(
         self,
@@ -772,6 +938,7 @@ class KosmosAgentUnderTest:
                     "send": dict(self._send_meta),
                     "span_addendum_sent": self._span_addendum_sent,
                     "continue_sent": self._continue_sent,
+                    "deployment_provenance": self.deployment_provenance(),
                 }
             ),
         )
@@ -803,6 +970,12 @@ class KosmosAgentUnderTest:
                 or self._send_meta.get("n_attachments"),
                 "span_addendum_sent": self._span_addendum_sent,
                 "continue_sent": self._continue_sent,
+                "deployment_provenance": self.deployment_provenance(),
+                "api_stage": self.api_stage,
+                "service_uri": self.service_uri,
+                "deployment_suffix": self.deployment_suffix,
+                "deployment_revision": self.deployment_revision,
+                "branch": self.branch,
             }
         )
 
@@ -1149,6 +1322,13 @@ class KosmosAgentUnderTest:
             if dsid:
                 storage_ids.append(str(dsid))
         query = render_edison_query(task)
+        addenda: list[str] = []
+        if self.upload_addendum and self.required_handoff is not None:
+            addenda.append(_kosmos_upload_addendum(self.required_handoff.names))
+        if self.harness_addendum:
+            addenda.append(self.harness_addendum)
+        if addenda:
+            query = query + "\n\n" + "\n\n".join(addenda)
         path_in_query = any(
             str(path) in query or path.name in query for _, path in files if path.name
         )
@@ -1184,6 +1364,7 @@ class KosmosAgentUnderTest:
             "project_id": project_id,
             "persona_id": self.persona_id,
             "job_name": self.job_name,
+            "deployment_provenance": self.deployment_provenance(),
             "complete_log_dir": str(dest.resolve()),
             "max_usd": cap,
             "max_wall_s": self.timeout_s,
@@ -1217,6 +1398,7 @@ class KosmosAgentUnderTest:
             "n_attachments": len(self._uploaded),
             "attachment_names": [r.get("name") for r in self._uploaded if r.get("name")],
             "data_storage_ids": [r.get("data_storage_id") for r in self._uploaded],
+            "deployment_provenance": self.deployment_provenance(),
         }
         if self._chat_failed(send_status):
             self._finish_harvest()
