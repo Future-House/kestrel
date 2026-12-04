@@ -10,6 +10,7 @@ from kestrel.integrations.session_inputs import (
     ClaudeInput,
     CodexInput,
     GeminiInput,
+    OpenCodeInput,
     read_saved_sessions,
 )
 from kestrel.reports.provenance import build_research_record, write_research_export
@@ -28,11 +29,12 @@ def findings_command(
     claude: ClaudeInput = False,
     codex: CodexInput = False,
     gemini: GeminiInput = False,
+    opencode: OpenCodeInput = False,
 ) -> None:
     """Review historical findings saved by Kestrel, including corrected findings."""
     try:
         selected = read_saved_sessions(
-            sessions, claude=claude, codex=codex, gemini=gemini, separate=True
+            sessions, claude=claude, codex=codex, gemini=gemini, opencode=opencode, separate=True
         )
         findings = build_research_record(selected)["findings"]
     except (OSError, ValueError) as exc:
@@ -55,11 +57,12 @@ def report_command(
     codex: CodexInput = False,
     claude: ClaudeInput = False,
     gemini: GeminiInput = False,
+    opencode: OpenCodeInput = False,
 ) -> None:
     """Export recorded research and a methods disclosure draft for review."""
     try:
         selected = read_saved_sessions(
-            sessions, claude=claude, codex=codex, gemini=gemini, separate=True
+            sessions, claude=claude, codex=codex, gemini=gemini, opencode=opencode, separate=True
         )
         write_research_export(selected, out, private=private)
     except (OSError, ValueError) as exc:

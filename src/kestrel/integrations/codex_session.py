@@ -1,14 +1,23 @@
-"""Read the local records of a Codex 0.174.0 paginated rollout."""
+"""Read pinned Codex paginated rollouts and their linked audit receipts."""
 
 import hashlib
 import json
+import os
+import re
+import tempfile
 from pathlib import Path
 
 from kestrel.models.observation import Observation, ObservedSession, RecordRef
 from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
+from kestrel.verification import Audit
 
 SOURCE_FORMAT = "codex_rollout/v1"
-_VERSION = "0.174.0"
+_AUDIT_VERSION = "0.176.0-alpha.11"
+_VERSIONS = {"0.174.0", _AUDIT_VERSION}
+_PATCH = re.compile(
+    r"\*\*\* Begin Patch\n\*\*\* (Add|Update) File: ([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\n"
+    r"((?:[^\n]*\n)+)\*\*\* End Patch\n?"
+)
 _COUNTERS = {
     "input": "input_tokens",
     "output": "output_tokens",
@@ -26,11 +35,155 @@ def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _record(raw: bytes) -> tuple[object, dict, str | None]:
+    record = json.loads(raw)
+    if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+        raise ValueError("expected a Codex rollout record")
+    return record.get("type"), record["payload"], _text(record.get("timestamp"))
+
+
+def _paginated(kind: object, payload: dict, session_id: str | None) -> bool:
+    return (
+        kind == "session_meta"
+        and session_id is not None
+        and payload.get("id") == payload.get("session_id") == session_id
+        and payload.get("history_mode") == "paginated"
+    )
+
+
+def _file_completion(kind: object, payload: dict, session_id: str) -> dict | None:
+    if (
+        kind != "event_msg"
+        or payload.get("type") != "item_completed"
+        or payload.get("thread_id") != session_id
+    ):
+        return None
+    item = payload.get("item")
+    return item if isinstance(item, dict) and item.get("type") == "FileChange" else None
+
+
+def codex_patch_target(event: dict, project: Path) -> tuple[Path, Path]:
+    """Return the approved write and receipt paths, or reject before project reads."""
+    if (
+        event.get("tool_target_is_remote") is not False
+        or event.get("parent_tool_use_id") is not None
+    ):
+        raise ValueError("expected a native local patch")
+    tool_input = event.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    match = _PATCH.fullmatch(command) if isinstance(command, str) else None
+    if match is None:
+        raise ValueError("expected a single root-level add or update")
+    action, name, body = match.groups()
+    prefixes = ("+",) if action == "Add" else ("@@", " ", "+", "-")
+    if not all(line.startswith(prefixes) for line in body.splitlines()):
+        raise ValueError("unsupported patch body")
+    root = project.parent
+    target = root / name
+    if (
+        not project.is_absolute()
+        or project.resolve() != project
+        or event.get("cwd") != str(root)
+        or target == project
+        or target.resolve() != target
+        or not target.is_file()
+    ):
+        raise ValueError("patch is outside the approved study scope")
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+    rollout = Path(event["transcript_path"])
+    if (
+        not rollout.is_absolute()
+        or not rollout.is_relative_to(home / "sessions")
+        or rollout.resolve() != rollout
+        or not rollout.name.startswith("rollout-")
+        or rollout.suffix != ".jsonl"
+        or not rollout.is_file()
+    ):
+        raise ValueError("expected an active local Codex rollout")
+    session_id, turn_id, call_id = map(
+        _text, (event.get("session_id"), event.get("turn_id"), event.get("tool_use_id"))
+    )
+    if session_id is None or turn_id is None or call_id is None:
+        raise ValueError("missing native patch identity")
+    letter = "A" if action == "Add" else "M"
+    stdout = f"Success. Updated the following files:\n{letter} {name}\n"
+    response = event.get("tool_response")
+    if not isinstance(response, str) or not re.fullmatch(
+        r"Exit code: 0\nWall time: [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n" + re.escape(stdout),
+        response,
+    ):
+        raise ValueError("patch did not report a matching native success")
+    receipt = None
+    with rollout.open("rb") as stream:
+        kind, meta, _ = _record(stream.readline())
+        if not _paginated(kind, meta, session_id) or meta.get("cli_version") != _AUDIT_VERSION:
+            raise ValueError("unsupported Codex hook rollout")
+        for raw in stream:
+            if not raw.endswith(b"\n"):
+                break
+            kind, payload, _ = _record(raw)
+            item = _file_completion(kind, payload, session_id)
+            if item is None or payload.get("turn_id") != turn_id or item.get("id") != call_id:
+                continue
+            changes = item.get("changes")
+            change = changes.get(str(target)) if isinstance(changes, dict) else None
+            if (
+                receipt is not None
+                or item.get("status") != "completed"
+                or item.get("stdout") != stdout
+                or item.get("stderr") != ""
+                or not isinstance(change, dict)
+                or len(changes) != 1
+                or change.get("type") != action.lower()
+                or change.get("move_path") is not None
+            ):
+                raise ValueError("native completion does not uniquely match the approved write")
+            receipt = _receipt_path(rollout, hashlib.sha256(raw).hexdigest())
+    if receipt is None:
+        raise ValueError("missing completed native patch record")
+    return target, receipt
+
+
+def _receipt_path(rollout: Path, completion: str) -> Path:
+    return rollout.with_suffix(".kestrel") / f"{completion}.json"
+
+
+def read_codex_audit(path: Path) -> Audit | None:
+    if path.resolve() != path:
+        raise ValueError("expected a local Codex audit receipt")
+    if not path.is_file():
+        return None
+    return Audit.model_validate_json(path.read_bytes())
+
+
+def save_codex_audit(path: Path, audit: Audit) -> Audit:
+    """Publish at most one complete receipt per native completion; first write wins."""
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if path.resolve() != path:
+        raise ValueError("expected a local Codex audit receipt")
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(audit.model_dump_json())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            saved = read_codex_audit(path)
+            if saved is None:
+                raise ValueError("missing Codex audit receipt") from None
+            return saved
+    finally:
+        os.unlink(tmp)
+    return audit
+
+
 def read_codex_session(path: Path) -> ObservedSession:
     """Project saved response usage and tool records without fetching ancestor history."""
     digest = hashlib.sha256()
     session_id = None
     has_parent = False
+    read_receipts = False
+    receipt_ids: set[str] = set()
     count = 0
     tail = False
     observations: list[Observation] = []
@@ -42,24 +195,17 @@ def read_codex_session(path: Path) -> ObservedSession:
                 tail = True
                 break
             try:
-                record = json.loads(raw)
-                if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
-                    raise ValueError
+                kind, payload, timestamp = _record(raw)
             except (ValueError, UnicodeError) as exc:
                 raise ValueError(f"invalid Codex record at complete line {line}") from exc
             digest.update(raw)
             count += 1
-            kind, payload = record.get("type"), record["payload"]
             if line == 1:
                 session_id = _text(payload.get("id"))
-                if (
-                    kind != "session_meta"
-                    or session_id is None
-                    or session_id != payload.get("session_id")
-                    or payload.get("cli_version") != _VERSION
-                    or payload.get("history_mode") != "paginated"
-                ):
-                    raise ValueError(f"expected a Codex {_VERSION} paginated rollout header")
+                version = _text(payload.get("cli_version"))
+                if not _paginated(kind, payload, session_id) or version not in _VERSIONS:
+                    raise ValueError("expected a supported Codex paginated rollout header")
+                read_receipts = version == _AUDIT_VERSION
                 has_parent = (
                     payload.get("forked_from_id") is not None
                     or payload.get("history_base") is not None
@@ -67,7 +213,6 @@ def read_codex_session(path: Path) -> ObservedSession:
                 continue
             if kind == "session_meta":
                 raise ValueError(f"unexpected Codex rollout header at line {line}")
-            timestamp = _text(record.get("timestamp"))
             checksum = hashlib.sha256(raw).hexdigest()
             ref = RecordRef(line=line, sha256=checksum)
             if kind == "token_usage_record" and payload.get("thread_id") == session_id:
@@ -160,6 +305,29 @@ def read_codex_session(path: Path) -> ObservedSession:
                         else (True if status in ("failed", "declined") else None),
                     )
                 )
+                if (
+                    read_receipts
+                    and status == "completed"
+                    and item.get("type") == "FileChange"
+                    and checksum not in receipt_ids
+                    and (saved := read_codex_audit(_receipt_path(path.resolve(), checksum)))
+                    is not None
+                ):
+                    receipt_ids.add(checksum)
+                    observations.append(
+                        Observation(
+                            id=f"audit:{checksum}",
+                            parent_id=f"line:{line}",
+                            record=ref,
+                            kind="verification",
+                            origin="kestrel_reported",
+                            recorded_at=timestamp,
+                            tool_call_id=call_id,
+                            tool_name="apply_patch",
+                            audit=saved,
+                            monitor_outcome="checked",
+                        )
+                    )
     if session_id is None:
         raise ValueError("missing complete Codex rollout header")
     return ObservedSession(

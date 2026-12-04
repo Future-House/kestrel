@@ -14,8 +14,11 @@ export default function (pi: ExtensionAPI) {
       input: ["text"], contextWindow: 32768, maxTokens: 1024,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     }],
-    streamSimple(model) {
+    streamSimple(model, context) {
       const stream = createAssistantMessageEventStream();
+      // RPC session/load starts a fresh process with the native transcript restored.
+      turn = Math.max(turn, context.messages.filter((message) =>
+        message.role === "assistant" && message.provider === model.provider).length);
       const index = turn++;
       const action = actions[index];
       const message = {

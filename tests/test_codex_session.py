@@ -59,7 +59,7 @@ def test_codex_complete_prefix_and_missing_measurements(tmp_path):
 def test_codex_rejects_unsupported_corrupt_and_conflicting_records(tmp_path):
     path = tmp_path / "a.jsonl"
     path.write_bytes(HEADER.replace(b"0.174.0", b"0.173.0"))
-    with pytest.raises(ValueError, match=r"0\.174\.0 paginated"):
+    with pytest.raises(ValueError, match="supported Codex paginated rollout header"):
         read_codex_session(path)
     path.write_bytes(HEADER + b"{}\n")
     with pytest.raises(ValueError, match="complete line 2"):

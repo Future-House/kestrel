@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+import json
+import os
+import queue
+import signal
+import subprocess
+import threading
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
@@ -34,6 +41,58 @@ def items(pool):
 
 def case(suite: Suite, case_id: str):
     return suite.select(case_ids=[case_id])[0]
+
+
+@pytest.fixture
+def acp_client():
+    @contextmanager
+    def launch(args, *, cwd, env, answer=None):
+        with subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        ) as process:
+            messages = queue.Queue()
+            updates = []
+
+            def receive():
+                for line in process.stdout:
+                    messages.put(json.loads(line))
+                messages.put(None)
+
+            threading.Thread(target=receive, daemon=True).start()
+
+            def send(message):
+                process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+                process.stdin.flush()
+
+            def request(number, method, **params):
+                send({"id": number, "method": method, "params": params})
+                while True:
+                    message = messages.get(timeout=25)
+                    assert message is not None, f"ACP server exited during {method}"
+                    if "id" in message and "method" in message:
+                        assert answer is not None, message
+                        send({"id": message["id"], "result": answer(message)})
+                    elif message.get("id") == number:
+                        assert "error" not in message, message
+                        return message["result"]
+                    else:
+                        updates.append(message)
+
+            try:
+                yield request, updates
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=10)
+
+    return launch
 
 
 @pytest.fixture(autouse=True)

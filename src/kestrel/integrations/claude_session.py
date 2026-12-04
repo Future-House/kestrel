@@ -8,6 +8,7 @@ from pathlib import Path
 
 from kestrel.models.observation import Observation, ObservedSession, RecordRef
 from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
+from kestrel.verification import Audit
 
 
 def _text(value: object) -> str | None:
@@ -54,6 +55,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     assistants: dict[str, Observation] = {}
     observations: list[Observation] = []
     tools: dict[str, set[str]] = {}
+    audits: dict[str, tuple[Audit, RecordRef]] = {}
     count = 0
     tail = False
     session = None
@@ -71,7 +73,33 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
             digest.update(raw)
             count += 1
             kind = row.get("type")
-            if kind not in ("user", "assistant") or row.get("isSidechain") is not False:
+            if row.get("isSidechain") is not False:
+                continue
+            if kind == "attachment" and session is not None and row.get("sessionId") == session:
+                attachment = row.get("attachment")
+                if (
+                    isinstance(attachment, dict)
+                    and attachment.get("type") == "hook_success"
+                    and attachment.get("hookEvent") == "PostToolUse"
+                    and attachment.get("exitCode") == 0
+                    and (call := _text(attachment.get("toolUseID")))
+                    and (stdout := _text(attachment.get("stdout")))
+                ):
+                    try:
+                        payload = json.loads(stdout)
+                    except ValueError:
+                        continue  # Other successful hooks need not return JSON.
+                    if isinstance(payload, dict) and "kestrel.audit/v1" in payload:
+                        audit = Audit.model_validate(payload["kestrel.audit/v1"])
+                        if call in audits and audits[call][0] != audit:
+                            raise ValueError(
+                                f"conflicting Claude audit for one tool call at line {line}"
+                            )
+                        audits.setdefault(
+                            call,
+                            (audit, RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest())),
+                        )
+            if kind not in ("user", "assistant"):
                 continue
             row_session, uuid = _text(row.get("sessionId")), _text(row.get("uuid"))
             message = row.get("message")
@@ -158,7 +186,34 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                 )
     if session is None:
         raise ValueError("expected a Claude Code transcript with main-thread messages")
-    observations.extend(assistants.values())
+    checks = []
+    for result in observations:
+        saved = (
+            audits.pop(result.tool_call_id, None)
+            if (
+                result.kind == "tool_result"
+                and result.failed is not True
+                and result.tool_name in {"Write", "Edit", "MultiEdit"}
+            )
+            else None
+        )
+        if saved is not None:
+            audit, ref = saved
+            checks.append(
+                Observation(
+                    id=f"{result.id}:verification",
+                    parent_id=None,
+                    kind="verification",
+                    origin="kestrel_reported",
+                    record=ref,
+                    tool_name=result.tool_name,
+                    tool_call_id=result.tool_call_id,
+                    tool_result_id=result.id,
+                    audit=audit,
+                    monitor_outcome="checked",
+                )
+            )
+    observations.extend((*assistants.values(), *checks))
     observations.sort(key=lambda o: (o.record.line, o.id))
     return ObservedSession(
         source_format="claude_jsonl/v1",

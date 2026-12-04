@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,6 +13,9 @@ import pytest
 from typer.testing import CliRunner
 
 from kestrel.cli import app
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "examples" / "verification"
 
 
 def test_open_code_step_totals_are_not_duplicated_or_inferred(tmp_path):
@@ -51,12 +55,16 @@ def test_open_code_step_totals_are_not_duplicated_or_inferred(tmp_path):
 @pytest.mark.skipif(
     not os.environ.get("KESTREL_TEST_OPENCODE_BIN"), reason="requires OpenCode 1.19.6"
 )
-def test_open_code_process_exports_usage_from_local_provider(tmp_path):
+@pytest.mark.parametrize("launch", ["cli", "acp"])
+def test_open_code_native_write_feedback_and_resume(tmp_path, launch, acp_client):
     opencode = os.environ["KESTREL_TEST_OPENCODE_BIN"]
     assert subprocess.check_output([opencode, "--version"], text=True).strip() == "1.19.6"
-    root = tmp_path / "project"
-    root.mkdir()
+    root = shutil.copytree(EXAMPLE, tmp_path / "study").resolve()
+    citation = root / "citation.json"
+    corrected = citation.read_text()
+    outside = root.parent / "outside.json"
     requests = []
+    plugin = ROOT / "src/kestrel/integrations/opencode.ts"
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -64,8 +72,13 @@ def test_open_code_process_exports_usage_from_local_provider(tmp_path):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append((self.path, body.get("model")))
-            if self.path != "/v1/chat/completions" or len(requests) > 3:
+            is_turn = any(
+                t.get("function", {}).get("name") == "write" for t in body.get("tools", [])
+            )
+            if is_turn:
+                requests.append(body)
+            n = len(requests) if is_turn else 0
+            if self.path != "/v1/chat/completions" or n > 6:
                 self.send_error(400, "unexpected offline request")
                 return
             metadata = {
@@ -74,18 +87,35 @@ def test_open_code_process_exports_usage_from_local_provider(tmp_path):
                 "created": 12345678,
                 "model": "fixture",
             }
-            chunks = [
-                dict(
-                    metadata,
-                    choices=[
+            change = {
+                1: (citation, '{"quote":"fabricated"}'),
+                2: (outside, '{"quote":"outside"}'),
+                3: (citation, corrected),
+            }.get(n)
+            delta = {"role": "assistant", "content": "Offline fixture complete."}
+            finish = "stop"
+            if change and (n == 1 or "Check the source version" in json.dumps(body)):
+                path, content = change
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [
                         {
                             "index": 0,
-                            "delta": {"role": "assistant", "content": "Offline fixture complete."},
-                            "finish_reason": None,
+                            "id": f"fixture-write-{n}",
+                            "type": "function",
+                            "function": {
+                                "name": "write",
+                                "arguments": json.dumps(
+                                    {"filePath": str(path), "content": content}
+                                ),
+                            },
                         }
                     ],
-                ),
-                dict(metadata, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                }
+                finish = "tool_calls"
+            chunks = [
+                dict(metadata, choices=[{"index": 0, "delta": delta, "finish_reason": None}]),
+                dict(metadata, choices=[{"index": 0, "delta": {}, "finish_reason": finish}]),
                 dict(
                     metadata,
                     choices=[],
@@ -106,7 +136,13 @@ def test_open_code_process_exports_usage_from_local_provider(tmp_path):
         "PATH": os.environ["PATH"],
         "OPENCODE_DISABLE_MODELS_FETCH": "true",
         "OPENCODE_DISABLE_AUTOUPDATE": "true",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD": "true",
         "OFFLINE_API_KEY": "offline-fixture",
+        "npm_config_audit": "false",
+        "npm_config_fund": "false",
+        "KESTREL_PYTHON": sys.executable,
+        "KESTREL_PROJECT": str(root / "kestrel.verify.json"),
+        "KESTREL_SKIP_DOTENV": "1",
     }
     for key in ("CONFIG", "DATA", "CACHE", "STATE"):
         env[f"XDG_{key}_HOME"] = str(tmp_path / key.lower())
@@ -131,6 +167,10 @@ def test_open_code_process_exports_usage_from_local_provider(tmp_path):
         (root / "opencode.json").write_text(
             json.dumps(
                 {
+                    "model": "offline/fixture",
+                    "plugin": [plugin.as_uri()],
+                    "permission": {"edit": "allow", "external_directory": "allow"},
+                    "lsp": False,
                     "provider": {
                         "offline": {
                             "env": ["OFFLINE_API_KEY"],
@@ -139,31 +179,86 @@ def test_open_code_process_exports_usage_from_local_provider(tmp_path):
                             "options": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1"},
                             "models": {"fixture": {"name": "Fixture"}},
                         }
-                    }
+                    },
                 }
             )
         )
-        output = invoke(
-            opencode,
-            "run",
-            "--pure",
-            "-m",
-            "offline/fixture",
-            "--format",
-            "json",
-            "Run offline fixture.",
-        )
-        steps = [
-            r for line in output.splitlines() if (r := json.loads(line))["type"] == "step_finish"
-        ]
-        assert len(steps) == 1 and steps[0]["part"]["tokens"]["total"] == 20
-        assert requests and set(requests) == {("/v1/chat/completions", "fixture")}
-        session_id = steps[0]["sessionID"]
-        exported = invoke(opencode, "export", "--pure", "--sanitize", session_id)
-        export = tmp_path / "export.json"
-        export.write_text(json.dumps(json.loads(exported), separators=(",", ":")) + "\n")
-        result = json.loads(invoke(kestrel, "usage", "--opencode", "--json", export))
-        assert result["sessions"] == 1 and result["totals"]["tokens"]["total"] == 20
+
+        def export_session(session_id, *, sanitize=False):
+            args = ["--sanitize"] if sanitize else []
+            exported = invoke(opencode, "export", "--pure", *args, session_id)
+            path = tmp_path / ("sanitized.json" if sanitize else "export.json")
+            path.write_text(json.dumps(json.loads(exported), separators=(",", ":")) + "\n")
+            return path
+
+        def cli(*args):
+            output = invoke(opencode, "run", "--format", "json", *args)
+            return [json.loads(line) for line in output.splitlines()]
+
+        def status(path):
+            findings = json.loads(invoke(kestrel, "findings", "--opencode", "--json", path))
+            return [finding["status"] for finding in findings]
+
+        def verify_writes(session_id):
+            assert len(requests) == 4, [body.get("model") for body in requests]
+            path = export_session(session_id)
+            assert (
+                citation.read_text() == corrected and outside.read_text() == '{"quote":"outside"}'
+            )
+            assert "Kestrel verification (advisory)" in json.dumps(requests[1])
+            writes = [
+                part["state"]
+                for entry in json.loads(path.read_text())["messages"]
+                for part in entry["parts"]
+                if part["type"] == "tool" and part["tool"] == "write"
+            ]
+            assert len(writes) == 3 and all(write["status"] == "completed" for write in writes)
+            assert all(write["output"].startswith("Wrote file successfully.") for write in writes)
+            assert "kestrel.audit/v1" not in writes[1]["metadata"]
+            assert "Kestrel verification" not in writes[1]["output"]
+            assert status(path) == ["failed", "passed"]
+
+        if launch == "cli":
+            session_id = cli("Run offline fixture.")[-1]["sessionID"]
+            verify_writes(session_id)
+            assert (
+                cli("--session", session_id, "Resume offline fixture.")[-1]["sessionID"]
+                == session_id
+            )
+        else:
+            with acp_client([opencode, "acp", "--cwd", str(root)], cwd=root, env=env) as (
+                request,
+                updates,
+            ):
+
+                def prompt(number, text):
+                    result = request(
+                        number,
+                        "session/prompt",
+                        sessionId=session_id,
+                        prompt=[{"type": "text", "text": text}],
+                    )
+                    assert result["stopReason"] == "end_turn"
+
+                request(1, "initialize", protocolVersion=1, clientCapabilities={})
+                session_id = request(2, "session/new", cwd=str(root), mcpServers=[])["sessionId"]
+                prompt(3, "Run offline fixture.")
+                assert "Kestrel verification (advisory)" in json.dumps(updates)
+                verify_writes(session_id)
+                request(4, "session/load", sessionId=session_id, cwd=str(root), mcpServers=[])
+                prompt(5, "Resume offline fixture.")
+        assert len(requests) == 5 and all(body["model"] == "fixture" for body in requests)
+        export = export_session(session_id)
+        assert status(export) == ["failed", "passed"]
+        report = tmp_path / "report"
+        invoke(kestrel, "report", "--opencode", "--private", "--out", report, export)
+        record = json.loads((report / "research.json").read_text())
+        assert [f["status"] for f in record["findings"]] == ["failed", "passed"]
+        assert "fabricated" not in json.dumps(record)
+        sanitized = export_session(session_id, sanitize=True)
+        assert status(sanitized) == []
+        result = json.loads(invoke(kestrel, "usage", "--opencode", "--json", sanitized))
+        assert result["sessions"] == 1 and result["totals"]["tokens"]["total"] == 100
         assert result["totals"]["tokens"]["cached"] is None and result["totals"]["costs"] == []
         assert result["records"][0]["source_format"] == "opencode_export/v1"
     finally:

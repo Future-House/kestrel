@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from kestrel.integrations.claude_session import read_claude_session
 from kestrel.integrations.codex_session import read_codex_session
 from kestrel.integrations.command_hooks import feedback_hook, observe_hook
 from kestrel.integrations.pi_session import read_pi_session
@@ -106,8 +107,23 @@ def test_hook_routing_and_codex_remote_filesystems(tmp_path, monkeypatch):
         hook(root, tool_input={"file_path": project.name}), project, harness="claude-code"
     )
     assert len(obs.audit.findings) == 2
+    (root / "redirected").symlink_to(tmp_path / "outside")
     with monkeypatch.context() as guard:
         guard.setattr(Path, "read_bytes", lambda path: pytest.fail(f"unexpected read: {path}"))
+        for harness, event in (
+            ("claude-code", {"tool_input": {"file_path": "redirected"}}),
+            (
+                "gemini",
+                {
+                    "hook_event_name": "AfterTool",
+                    "tool_name": "write_file",
+                    "tool_response": {"returnDisplay": {"filePath": str(root / "different")}},
+                },
+            ),
+            ("opencode", {"tool_name": "write", "completed_path": str(root / "different")}),
+        ):
+            obs, response = feedback_hook(hook(root, **event), project, harness=harness)
+            assert obs.kind == "tool_result" and obs.audit is None and response == {}
         for remote in (None, True, False):
             obs, response = feedback_hook(
                 hook(root, tool_name="apply_patch", tool_target_is_remote=remote),
@@ -126,6 +142,113 @@ def test_hook_routing_and_codex_remote_filesystems(tmp_path, monkeypatch):
     assert obs.kind == "tool_result"
     obs, response = feedback_hook(hook(root, tool_name="Bash"), project, harness="codex")
     assert obs.audit is None and response == {}
+
+
+def test_codex_requires_completed_local_target_before_reading_evidence(tmp_path, monkeypatch):
+    root = shutil.copytree(EXAMPLE, tmp_path / "study").resolve()
+    project = root / "kestrel.verify.json"
+    citation = root / "citation.json"
+    citation.write_text('{"quote":"fabricated"}')
+    home = tmp_path.resolve() / "codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    rollout = home / "sessions" / "rollout-fixture.jsonl"
+    rollout.parent.mkdir(parents=True)
+    header = {"id": "session-a", "session_id": "session-a", "history_mode": "paginated"}
+    completion = {
+        "id": "tool-a",
+        "type": "FileChange",
+        "status": "completed",
+        "stdout": "Success. Updated the following files:\nA citation.json\n",
+        "stderr": "",
+    }
+
+    def record(*targets, version="0.176.0-alpha.11", **item):
+        rollout.write_text(
+            json.dumps({"type": "session_meta", "payload": {**header, "cli_version": version}})
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "thread_id": "session-a",
+                        "turn_id": "turn-a",
+                        "item": {
+                            **completion,
+                            "changes": {str(p): {"type": "add"} for p in targets},
+                            **item,
+                        },
+                    },
+                }
+            )
+            + "\n"
+        )
+
+    event = {
+        "tool_name": "apply_patch",
+        "tool_target_is_remote": False,
+        "turn_id": "turn-a",
+        "transcript_path": str(rollout),
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Add File: citation.json\n+x\n*** End Patch"
+        },
+        "tool_response": "Exit code: 0\nWall time: 0 seconds\nOutput:\n" + completion["stdout"],
+    }
+    path_open = Path.open
+
+    def guard_evidence(path, *args, **kwargs):
+        assert not path.is_relative_to(root), f"unexpected project read: {path}"
+        return path_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "open", guard_evidence)
+        for targets, changes, overrides in (
+            ((citation,), {}, {"tool_target_is_remote": True}),
+            ((citation,), {}, {"tool_target_is_remote": None}),
+            ((citation,), {}, {"tool_target_is_remote": 0}),
+            ((citation,), {"version": "0.174.0"}, {}),
+            ((citation,), {"status": "failed"}, {}),
+            ((citation,), {"id": "another-call"}, {}),
+            ((citation,), {}, {"turn_id": "another-turn"}),
+            ((citation,), {}, {"tool_response": "Exit code: 1"}),
+            ((citation,), {}, {"parent_tool_use_id": "shell"}),
+            ((citation,), {}, {"cwd": str(root.parent)}),
+            ((citation,), {"changes": {str(citation): []}}, {}),
+            ((root / "different.json",), {}, {}),
+            ((root.parent / "citation.json",), {}, {}),
+            ((citation, root / "second.json"), {}, {}),
+        ):
+            record(*targets, **changes)
+            obs, response = feedback_hook(
+                hook(root, **{**event, **overrides}), project, harness="codex"
+            )
+            assert obs.audit is None and obs.monitor_outcome == "unavailable" and response
+        record(citation)
+        last = rollout.read_bytes().splitlines(keepends=True)[-1]
+        with rollout.open("ab") as stream:
+            stream.write(last)
+        obs, _ = feedback_hook(hook(root, **event), project, harness="codex")
+        assert obs.audit is None and obs.monitor_outcome == "unavailable"
+        citation.unlink()
+        citation.symlink_to(root.parent / "citation.json")
+        record(citation)
+        obs, _ = feedback_hook(hook(root, **event), project, harness="codex")
+        assert obs.audit is None and obs.monitor_outcome == "unavailable"
+    citation.unlink()
+    citation.write_text('{"quote":"fabricated"}')
+    raw = hook(root, **event)
+    obs, response = feedback_hook(raw, project, harness="codex")
+    assert obs.audit.findings[0].status == "failed"
+    assert "Check the source" in response["hookSpecificOutput"]["additionalContext"]
+    saved = read_codex_session(rollout).observations
+    assert [o.kind for o in saved] == ["tool_result", "verification"]
+    assert saved[-1].audit == obs.audit
+    shutil.copyfile(EXAMPLE / "citation.json", citation)
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "open", guard_evidence)
+        replay, _ = feedback_hook(raw, project, harness="codex")
+    assert replay.audit == obs.audit
+    assert read_codex_session(rollout).observations == saved
 
 
 @pytest.mark.parametrize("raw", [b"{", b"[]", b"{}", b"x" * 1_048_577])
@@ -197,6 +320,7 @@ def pi_environment(tmp_path, actions, *, managed=False):
         "HOME": str(tmp_path),
         "PI_CODING_AGENT_DIR": str(agent_dir),
         "PI_CODING_AGENT_SESSION_DIR": str(tmp_path / "sessions"),
+        "PI_OFFLINE": "1",
         **({} if managed else {"KESTREL_PROJECT": "kestrel.verify.json"}),
         "KESTREL_SKIP_DOTENV": "1",
         "KESTREL_FIXTURE_ACTIONS": json.dumps(actions),
@@ -455,28 +579,44 @@ def test_pi_rpc_cancellation_keeps_failed_result_and_settled_state(tmp_path):
     not os.environ.get("KESTREL_TEST_PI_ACP"), reason="requires installed pi-acp and Pi 1.8"
 )
 def test_pi_acp_client_path_not_zed_ui(tmp_path):
+    assert subprocess.check_output(["pi", "--version"], text=True).strip() == "1.8.0"
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
+    citation = root / "citation.json"
+    corrected = citation.read_text()
+    outside = tmp_path / "outside.json"
+    outside.write_text(corrected)
     env = pi_environment(
         tmp_path,
         [
             {
                 "name": "write",
-                "input": {
-                    "path": "citation.json",
-                    "content": '{"quote":"fabricated"}',
-                },
-            }
+                "input": {"path": citation.name, "content": '{"quote":"fabricated"}'},
+            },
+            {"name": "write", "input": {"path": str(outside), "content": '{"quote":"outside"}'}},
+            {"name": "write", "input": {"path": citation.name, "content": corrected}},
         ],
         managed=True,
     )
-    subprocess.run(
-        ["kestrel", "init", "--apply", "--project"],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        check=True,
-        timeout=15,
-    )
+    settings = Path(env["PI_CODING_AGENT_DIR"]) / "settings.json"
+    before = settings.read_bytes()
+    extension = settings.parent / "extensions" / "futurehouse-kestrel.ts"
+
+    def run(*args):
+        result = subprocess.run(
+            args, cwd=root, env=env, capture_output=True, text=True, check=True, timeout=30
+        )
+        return result.stdout
+
+    run("kestrel", "init", "--project")
+    assert not extension.exists()
+    run("kestrel", "init", "--project", "--apply")
+    # Exercise both launch paths with the exact same managed extension and approval.
+    run("pi", "--offline", "--mode", "json", "Run CLI fixture.")
+    sessions = Path(env["PI_CODING_AGENT_SESSION_DIR"])
+    [cli_path] = sessions.rglob("*.jsonl")
+    assert [
+        o.audit.findings[0].status for o in read_pi_session(cli_path).observations if o.audit
+    ] == ["failed", "passed"]
     process = subprocess.Popen(
         [shutil.which("pi-acp")],
         cwd=root,
@@ -521,25 +661,72 @@ def test_pi_acp_client_path_not_zed_ui(tmp_path):
         )
         assert result["stopReason"] == "end_turn"
         assert "Kestrel verification" in json.dumps(notifications)
-        paths = list((tmp_path / "sessions").rglob("*.jsonl"))
-        assert len(paths) == 1
-        observations = read_pi_session(paths[0]).observations
-        assert any(o.audit and o.audit.findings[0].status == "failed" for o in observations)
-        assert any(o.kind == "agent_settled" for o in observations)
+        [path] = set(sessions.rglob("*.jsonl")) - {cli_path}
+        before_resume = read_pi_session(path).observations
+        checks = [o for o in before_resume if o.kind == "verification"]
+        assert [o.audit.findings[0].status for o in checks if o.audit] == ["failed", "passed"]
+        assert citation.read_text() == corrected and outside.read_text() == '{"quote":"outside"}'
+        source = [json.loads(line) for line in path.read_text().splitlines()]
+        results = [e["message"] for e in source if e.get("message", {}).get("role") == "toolResult"]
+        assert len(results) == 3 and all(not tool["isError"] for tool in results)
+        assert all("Successfully wrote" in tool["content"][0]["text"] for tool in results)
+        assert "Kestrel verification" in results[0]["content"][1]["text"]
+        assert len(results[1]["content"]) == 1
+        assert [o.tool_call_id for o in checks if o.audit] == [
+            results[i]["toolCallId"] for i in (0, 2)
+        ]
+        assert any(o.kind == "agent_settled" for o in before_resume)
+
+        request(
+            4,
+            "session/load",
+            {"sessionId": session["sessionId"], "cwd": str(root), "mcpServers": []},
+        )
+        result = request(
+            5,
+            "session/prompt",
+            {
+                "sessionId": session["sessionId"],
+                "prompt": [{"type": "text", "text": "Resume fixture."}],
+            },
+        )
+        assert result["stopReason"] == "end_turn"
+        resumed = read_pi_session(path).observations
+        assert [o.id for o in resumed if o.audit] == [o.id for o in checks if o.audit]
+        previous_ids = {o.id for o in before_resume}
+        assert previous_ids < {o.id for o in resumed}
+        assert {"user", "assistant"} <= {o.kind for o in resumed if o.id not in previous_ids}
+        assert set(sessions.rglob("*.jsonl")) == {cli_path, path}
     finally:
         # Terminate the complete isolated adapter/Pi process group on failure too.
         import signal
 
         os.killpg(process.pid, signal.SIGTERM)
         process.communicate(timeout=10)
+    run("kestrel", "uninstall", "--apply")
+    assert not extension.exists() and settings.read_bytes() == before
 
 
-@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_CLAUDE"), reason="requires Claude Code")
-def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
+@pytest.mark.parametrize("launch", ["cli", "acp"])
+def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path, launch, acp_client):
+    if launch == "cli":
+        if not os.environ.get("KESTREL_TEST_CLAUDE"):
+            pytest.skip("requires Claude Code 2.1.321")
+        backend = shutil.which("claude")
+        expected = "2.1.321"
+    else:
+        adapter = os.environ.get("KESTREL_TEST_CLAUDE_ACP_BIN")
+        backend = os.environ.get("KESTREL_TEST_CLAUDE_ACP_BACKEND")
+        if not adapter or not backend:
+            pytest.skip("requires Claude Agent ACP 0.114.0 and its Claude Code 2.1.333 backend")
+        assert subprocess.check_output([adapter, "--version"], text=True).strip() == "0.114.0"
+        expected = "2.1.333"
+    assert subprocess.check_output([backend, "--version"], text=True).split()[0] == expected
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
     citation = root / "citation.json"
     corrected = citation.read_text()
     citation.unlink()
+    outside = tmp_path / "outside.json"
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -554,8 +741,11 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
                 return
             feedback = "Check the source version" in json.dumps(body)
             first_write = not citation.exists()
-            repair = not first_write and citation.read_text() != corrected and feedback
-            write = (first_write or repair) and any(
+            rejected = not first_write and not outside.exists() and feedback
+            repair = (
+                not first_write and not rejected and citation.read_text() != corrected and feedback
+            )
+            write = (first_write or rejected or repair) and any(
                 t.get("name") == "Write" for t in body.get("tools", [])
             )
             block = (
@@ -588,7 +778,7 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
                     "type": "input_json_delta",
                     "partial_json": json.dumps(
                         {
-                            "file_path": str(citation),
+                            "file_path": str(outside if rejected else citation),
                             "content": corrected if repair else '{"quote":"fabricated"}',
                         }
                     ),
@@ -650,7 +840,7 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
         def claude(*arguments):
             result = subprocess.run(
                 [
-                    shutil.which("claude"),
+                    backend,
                     "-p",
                     "Run offline fixture.",
                     "--model",
@@ -672,11 +862,46 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
             assert result.returncode == 0, result.stderr or result.stdout
             return json.loads(result.stdout)["session_id"]
 
+        base = tmp_path / "claude-config"
+        if launch == "acp":
+            env["CLAUDE_CODE_EXECUTABLE"] = backend
+            env["ANTHROPIC_MODEL"] = "claude-sonnet-4-5"
+
+            def answer(message):
+                assert message["method"] == "session/request_permission", message
+                options = message["params"]["options"]
+                option = next(o for o in options if o["kind"] == "allow_once")
+                return {"outcome": {"outcome": "selected", "optionId": option["optionId"]}}
+
+            with acp_client([adapter], cwd=root, env=env, answer=answer) as (request, _):
+                request(1, "initialize", protocolVersion=1, clientCapabilities={})
+                session = request(2, "session/new", cwd=str(root), mcpServers=[])["sessionId"]
+                prompt = [{"type": "text", "text": "Run offline fixture."}]
+                response = request(3, "session/prompt", sessionId=session, prompt=prompt)
+                assert response["stopReason"] == "end_turn"
+                assert citation.read_text() == corrected and outside.exists()
+                assert "Check the source version" in json.dumps(requests)
+                assert "kestrel.audit/v1" not in json.dumps(requests)
+                assert "File created successfully" in json.dumps(requests)
+                [transcript] = base.glob(f"projects/*/{session}.jsonl")
+                before = read_claude_session(transcript).observations
+                statuses = [o.audit.findings[0].status for o in before if o.audit]
+                assert statuses == ["failed", "passed"]
+                request(4, "session/load", sessionId=session, cwd=str(root), mcpServers=[])
+                response = request(5, "session/prompt", sessionId=session, prompt=prompt)
+                assert response["stopReason"] == "end_turn"
+                after = read_claude_session(transcript).observations
+                assert set(o.id for o in before) < set(o.id for o in after)
+                assert [o.audit.findings[0].status for o in after if o.audit] == statuses
+            return
+
         session = claude()
         assert 3 <= len(requests) <= 6
-        assert citation.read_text() == corrected
+        assert citation.read_text() == corrected and outside.exists()
         assert "Kestrel verification (advisory)" in json.dumps(requests[1:])
         assert "Check the source version" in json.dumps(requests[1:])
+        assert "kestrel.audit/v1" not in json.dumps(requests)
+        assert "File created successfully" in json.dumps(requests[1:])
         assert all(
             f.status == "passed"
             for f in audit(
@@ -688,7 +913,6 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
         assert claude("--resume", session) == session
         fork = claude("--resume", session, "--fork-session")
         assert fork != session
-        base = tmp_path / "claude-config"
         [original] = base.glob(f"projects/*/{session}.jsonl")
         [forked] = base.glob(f"projects/*/{fork}.jsonl")
         alias = tmp_path / "copy.jsonl"
@@ -706,22 +930,29 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path):
 
         rejected = kestrel("usage", "--claude")
         assert rejected.returncode != 0 and "share native records" in rejected.stderr
-        for paths, count in (([original, alias], 4), ([forked], 5)):
+        for paths, count in (([original, alias], 5), ([forked], 6)):
             result = kestrel("usage", "--claude", "--json", *paths)
             assert result.returncode == 0, result.stderr
             usage = json.loads(result.stdout)
             assert usage["sessions"] == 1 and usage["totals"]["assistant_messages"] == count
             assert usage["totals"]["tokens"]["total"] == 11 * count
-            assert usage["totals"]["tool_results"] == 2 and usage["totals"]["costs"] == []
-        findings = kestrel("findings", "--claude", "--json")
-        assert findings.returncode == 0 and json.loads(findings.stdout) == []
+            assert usage["totals"]["tool_results"] == 3 and usage["totals"]["costs"] == []
+        findings = kestrel("findings", "--claude", "--json", original, alias)
+        assert findings.returncode == 0, findings.stderr
+        assert [f["status"] for f in json.loads(findings.stdout)] == ["failed", "passed"]
         out = tmp_path / "report"
         export = kestrel("report", "--claude", "--private", "--out", out)
         assert export.returncode == 0, export.stderr
         saved = (out / "research.json").read_text()
-        assert "fabricated" not in saved and "Check the source version" not in saved
+        assert "fabricated" not in saved
         record = json.loads(saved)
-        assert len(record["sources"]) == 2 and record["findings"] == []
+        assert len(record["sources"]) == 2
+        assert sorted(f["status"] for f in record["findings"]) == [
+            "failed",
+            "failed",
+            "passed",
+            "passed",
+        ]
         record.pop("artifacts")
         assert reproduce_research_record(record) == record
     finally:
@@ -775,16 +1006,31 @@ def codex_rpc(codex, root, env, method, params):
             reader.join(timeout=5)
 
 
-@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_CODEX_BIN"), reason="requires Codex 0.174.0")
-def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
-    codex = os.environ["KESTREL_TEST_CODEX_BIN"]
-    assert subprocess.check_output([codex, "--version"], text=True).strip() == "codex-cli 0.174.0"
-    root = shutil.copytree(EXAMPLE, tmp_path / "study")
+@pytest.mark.parametrize("launch", ["cli", "acp"])
+@pytest.mark.parametrize("alpha", [False, True], ids=["stable", "alpha"])
+def test_codex_hook_delivery_and_saved_usage(tmp_path, launch, alpha, acp_client, monkeypatch):
+    version = "0.176.0-alpha.11" if alpha else "0.174.0"
+    codex = os.environ.get("KESTREL_TEST_CODEX_ALPHA_BIN" if alpha else "KESTREL_TEST_CODEX_BIN")
+    if not codex:
+        pytest.skip(f"requires Codex {version}")
+    adapter = os.environ.get("KESTREL_TEST_CODEX_ACP_BIN")
+    if launch == "acp":
+        if not adapter:
+            pytest.skip("requires Codex ACP 2.13.0")
+        assert subprocess.check_output([adapter, "--version"], text=True).split()[-1] == "2.13.0"
+    assert (
+        subprocess.check_output([codex, "--version"], text=True).strip() == f"codex-cli {version}"
+    )
+    root = shutil.copytree(EXAMPLE, tmp_path / "study").resolve()
     citation = root / "citation.json"
+    correct = citation.read_text().rstrip("\n")
     citation.unlink()
-    home = tmp_path / "codex"
+    if alpha:
+        (root / "nested").mkdir()
+    home = tmp_path.resolve() / "codex"
     home.mkdir()
     requests = []
+    title_requests = []
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -792,12 +1038,20 @@ def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append(body)
-            if len(requests) > 4:
+            # The alpha ACP launch also generates a title on a separate, tool-less request.
+            title = alpha and launch == "acp" and not body.get("tools")
+            (title_requests if title else requests).append(body)
+            if len(requests) + len(title_requests) > (8 if launch == "acp" or alpha else 4):
                 self.send_error(500, "offline fixture request limit")
                 return
             step = len(requests)
-            if step == 1:
+            if title:
+                item = {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Offline fixture"}],
+                }
+            elif step == 1:
                 item = {
                     "type": "custom_tool_call",
                     "call_id": "offline-patch",
@@ -805,7 +1059,24 @@ def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
                     "input": "*** Begin Patch\n*** Add File: citation.json\n"
                     '+{"quote":"fabricated"}\n*** End Patch',
                 }
-            elif step == 2:
+            elif alpha and step in (2, 3):
+                if step == 2 and "Check the source version" not in json.dumps(body):
+                    self.send_error(500, "offline fixture did not receive the repair advisory")
+                    return
+                item = {
+                    "type": "custom_tool_call",
+                    "call_id": "offline-repair" if step == 2 else "offline-nested",
+                    "name": "apply_patch",
+                    "input": (
+                        "*** Begin Patch\n*** Update File: citation.json\n@@\n"
+                        '-{"quote":"fabricated"}\n'
+                        f"+{correct}\n*** End Patch"
+                        if step == 2
+                        else "*** Begin Patch\n*** Add File: nested/citation.json\n"
+                        "+x\n*** End Patch"
+                    ),
+                }
+            elif step == (4 if alpha else 2):
                 item = {
                     "type": "function_call",
                     "call_id": "offline-shell",
@@ -818,7 +1089,7 @@ def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": "Offline fixture complete."}],
                 }
-            response_id = f"resp_offline_{step}"
+            response_id = f"resp_title_{len(title_requests)}" if title else f"resp_offline_{step}"
             events = [
                 {"type": "response.created", "response": {"id": response_id}},
                 {"type": "response.output_item.done", "item": item},
@@ -868,7 +1139,13 @@ def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
                             "hooks": [
                                 {
                                     "type": "command",
-                                    "command": f"tee {shlex.quote(str(capture))} | {command}",
+                                    "command": (
+                                        f"{{ tee -a {shlex.quote(str(capture))}; "
+                                        f"printf '\\n' >> {shlex.quote(str(capture))}; }} "
+                                        f"| {command}"
+                                        if alpha
+                                        else f"tee {shlex.quote(str(capture))} | {command}"
+                                    ),
                                 }
                             ],
                         }
@@ -940,6 +1217,116 @@ def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
         trusted = codex_rpc(codex, root, env, "hooks/list", params)["data"]
         assert {h["trustStatus"] for h in trusted[0]["hooks"]} == {"trusted"}
 
+        def alpha_write_observations():
+            patches = [
+                json.loads(line) for line in captures["apply_patch"].read_bytes().splitlines()
+            ]
+            assert [p["tool_use_id"] for p in patches] == [
+                "offline-patch",
+                "offline-repair",
+                "offline-nested",
+            ]
+            assert all(p["tool_target_is_remote"] is False for p in patches)
+            assert citation.read_text() == correct + "\n"
+            assert (root / "nested/citation.json").read_text() == "x\n"
+            assert len(requests) == 5
+            for idx, changed in enumerate(
+                ("A citation.json", "M citation.json", "A nested/citation.json"), 1
+            ):
+                assert "Success. Updated the following files:\\n" + changed in json.dumps(
+                    requests[idx]
+                )
+            assert "Check the source version" in json.dumps(requests[1])
+            assert "Kestrel audit unavailable" not in json.dumps(requests[2])
+            assert (
+                "Kestrel audit unavailable: Codex did not establish a local patch target"
+                in json.dumps(requests[3])
+            )
+            assert "offline shell control" in json.dumps(requests[4])
+
+            # Revisit the authentic out-of-scope delivery with project reads prohibited.
+            with monkeypatch.context() as guard:
+                guard.setenv("CODEX_HOME", str(home))
+                guard.setattr(
+                    Path, "open", lambda path, *a, **kw: pytest.fail(f"unexpected read: {path}")
+                )
+                obs, _ = feedback_hook(
+                    json.dumps(patches[-1]).encode(), root / "kestrel.verify.json", harness="codex"
+                )
+                assert obs.audit is None
+
+            rollout = Path(patches[0]["transcript_path"])
+            before = read_codex_session(rollout).observations
+            findings = [o for o in before if o.audit is not None]
+            assert [(o.tool_call_id, [f.status for f in o.audit.findings]) for o in findings] == [
+                ("offline-patch", ["failed"]),
+                ("offline-repair", ["passed"]),
+            ]
+            assert len(list(rollout.with_suffix(".kestrel").glob("*.json"))) == 2
+            return rollout, before
+
+        def assert_alpha_resume(rollout, before):
+            after = read_codex_session(rollout).observations
+            assert after[: len(before)] == before
+            assert len(after) > len(before) and len({o.id for o in after}) == len(after)
+            assert all(o.kind == "assistant" for o in after[len(before) :])
+            receipts = rollout.with_suffix(".kestrel")
+            assert len(list(receipts.glob("*.json"))) == 2
+            findings = subprocess.check_output(
+                ["kestrel", "findings", "--codex", "--json", str(rollout)],
+                cwd=root,
+                env=env,
+                text=True,
+                timeout=10,
+            )
+            assert [f["status"] for f in json.loads(findings)] == ["failed", "passed"]
+
+        if launch == "acp":
+            env.update(CODEX_PATH=codex, NO_BROWSER="1")
+            with acp_client([adapter], cwd=root, env=env) as (request, _):
+                request(1, "initialize", protocolVersion=1, clientCapabilities={})
+                cwd = str(root.resolve())
+                session = request(2, "session/new", cwd=cwd, mcpServers=[])["sessionId"]
+
+                def prompt(number):
+                    response = request(
+                        number,
+                        "session/prompt",
+                        sessionId=session,
+                        prompt=[
+                            {"type": "text", "text": "Run offline fixture."},
+                        ],
+                    )
+                    assert response["stopReason"] == "end_turn"
+
+                prompt(3)
+                if alpha:
+                    rollout, before = alpha_write_observations()
+                    request(4, "session/load", sessionId=session, cwd=cwd, mcpServers=[])
+                    prompt(5)
+                    assert_alpha_resume(rollout, before)
+                    return
+                patch = json.loads(captures["apply_patch"].read_text())
+                assert (
+                    patch["tool_use_id"] == "offline-patch" and "tool_target_is_remote" not in patch
+                )
+                assert citation.read_text() == '{"quote":"fabricated"}\n'
+                assert "Kestrel audit unavailable" in json.dumps(requests)
+                rollout = Path(patch["transcript_path"])
+                before = read_codex_session(rollout).observations
+                assert any(o.kind == "tool_result" for o in before) and not any(
+                    o.audit for o in before
+                )
+                request(4, "session/load", sessionId=session, cwd=cwd, mcpServers=[])
+                prompt(5)
+                after = read_codex_session(rollout).observations
+                assert set(o.id for o in before) < set(o.id for o in after)
+                assert sum(o.kind == "tool_result" for o in after) == sum(
+                    o.kind == "tool_result" for o in before
+                )
+                assert not any(o.audit for o in after)
+            return
+
         def execute(*arguments):
             result = subprocess.run(
                 [codex, "exec", "--sandbox", "workspace-write", "--json", *arguments],
@@ -954,6 +1341,12 @@ def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
             return [json.loads(line) for line in result.stdout.splitlines()]
 
         events = execute("Run offline fixture.")
+        if alpha:
+            rollout, before = alpha_write_observations()
+            session = next(e["thread_id"] for e in events if e["type"] == "thread.started")
+            execute("resume", session, "Resume the offline fixture.")
+            assert_alpha_resume(rollout, before)
+            return
         assert len(requests) == 3
         assert any(
             t.get("type") == "custom" and t.get("name") == "apply_patch"

@@ -1,7 +1,7 @@
-"""Advisory command hooks for Claude Code, Codex and Gemini CLI.
+"""Advisory command hooks for Claude Code, Codex, Gemini CLI and OpenCode.
 
 Run ``python -m kestrel.integrations.command_hooks --help`` for the hook command.
-This module never installs hooks, persists transcripts, or changes tool results.
+This module never installs hooks or replaces tool results.
 """
 
 from __future__ import annotations
@@ -15,11 +15,17 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from kestrel.integrations.codex_session import (
+    codex_patch_target,
+    read_codex_audit,
+    save_codex_audit,
+)
+from kestrel.integrations.gemini_session import save_gemini_audit
 from kestrel.models.observation import Observation, RecordRef
 from kestrel.verification import Project, audit
 from kestrel.verification.builtins import BUILTINS
 
-Harness = Literal["claude-code", "codex", "gemini"]
+Harness = Literal["claude-code", "codex", "gemini", "opencode"]
 _EVENTS = {
     "SessionStart": "session_start",
     "SessionEnd": "session_shutdown",
@@ -50,7 +56,7 @@ def observe_hook(raw: bytes, *, harness: Harness) -> Observation:
         raise ValueError("expected a hook object")
     session_id = event.get("session_id")
     kind = event.get("hook_event_name")
-    if harness not in ("claude-code", "codex", "gemini"):
+    if harness not in ("claude-code", "codex", "gemini", "opencode"):
         raise ValueError("unsupported harness")
     if (
         not isinstance(session_id, str)
@@ -82,8 +88,8 @@ def feedback_hook(
 ) -> tuple[Observation, dict]:
     """Return a common observation and the harness's advisory JSON response.
 
-    Only successful structured file changes are scoped by path. Codex's hook
-    contract does not establish a local target, so it does not audit patches.
+    Only successful structured file changes are scoped by path. Codex requires
+    explicit locality and a matching native completion in the live rollout.
     No shell command is parsed to guess which artifacts it changed.
     """
     observation = observe_hook(raw, harness=harness)
@@ -96,7 +102,9 @@ def feedback_hook(
         return observation, {}
     if harness == "codex" and tool != "apply_patch":
         return observation, {}
-    if harness == "gemini" and tool != "write_file":
+    if (harness == "gemini" and tool != "write_file") or (
+        harness == "opencode" and tool != "write"
+    ):
         return observation, {}
     native = observation
     observation = native.model_copy(
@@ -109,48 +117,62 @@ def feedback_hook(
     )
     start = time.perf_counter()
     try:
+        receipt = None
         if harness == "codex":
-            observation.monitor_outcome = "unavailable"
-            return observation, {
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": (
-                        "Kestrel audit unavailable: Codex did not establish a local patch target."
-                    ),
+            try:
+                target, receipt = codex_patch_target(event, project_path)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                observation.monitor_outcome = "unavailable"
+                return observation, {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PostToolUse",
+                        "additionalContext": (
+                            "Kestrel audit unavailable: "
+                            "Codex did not establish a local patch target. "
+                            "Run `kestrel audit` on the local project."
+                        ),
+                    }
                 }
-            }
         # The project is selected by the operator, never by model/tool payloads.
-        resolved = project_path.resolve()
+        resolved = project_path if harness == "codex" else project_path.resolve()
         root = resolved.parent
-        tool_input = event.get("tool_input")
-        if not isinstance(tool_input, dict) or not isinstance(tool_input.get("file_path"), str):
-            raise ValueError("missing changed path")
-        cwd = Path(event["cwd"])
-        if not cwd.is_absolute():
-            raise ValueError("hook cwd must be absolute")
-        if (require_project_cwd or harness == "gemini") and (
-            resolved != project_path or not cwd.resolve().is_relative_to(root)
-        ):
-            return native, {}
-        # Match audit's lexical routing; evidence capture separately resolves
-        # symlinks and rejects paths outside the authorized project.
-        target = Path(os.path.abspath(cwd / tool_input["file_path"]))
-        if not target.is_relative_to(root):
-            return native, {}
-        if harness == "gemini":
-            display = event["tool_response"].get("returnDisplay")
-            reported_path = display.get("filePath") if isinstance(display, dict) else None
+        if harness != "codex":
+            tool_input = event.get("tool_input")
+            if not isinstance(tool_input, dict) or not isinstance(tool_input.get("file_path"), str):
+                raise ValueError("missing changed path")
+            cwd = Path(event["cwd"])
+            if not cwd.is_absolute():
+                raise ValueError("hook cwd must be absolute")
+            if (require_project_cwd or harness in {"gemini", "opencode"}) and (
+                resolved != project_path or not cwd.resolve().is_relative_to(root)
+            ):
+                return native, {}
+            # Match audit's lexical routing; evidence capture separately resolves
+            # symlinks and rejects paths outside the authorized project.
+            target = Path(os.path.abspath(cwd / tool_input["file_path"]))
+            if not target.is_relative_to(root) or not target.resolve().is_relative_to(root):
+                return native, {}
+        if harness in {"gemini", "opencode"}:
+            if harness == "gemini":
+                response = event.get("tool_response")
+                display = response.get("returnDisplay") if isinstance(response, dict) else None
+                reported_path = display.get("filePath") if isinstance(display, dict) else None
+            else:
+                reported_path = event.get("completed_path")
             if (
                 not isinstance(reported_path, str)
                 or not Path(reported_path).is_absolute()
                 or Path(os.path.abspath(reported_path)) != target
-                or not target.resolve().is_relative_to(root)
             ):
                 return native, {}
-        changed = None if target == resolved else target.relative_to(root)
-        project_path = resolved
-        project = Project.model_validate_json(project_path.read_bytes())
-        observation.audit = audit(project, root, BUILTINS, changed_path=changed)
+        result = read_codex_audit(receipt) if receipt is not None else None
+        if result is None:
+            changed = None if target == resolved else target.relative_to(root)
+            project = Project.model_validate_json(resolved.read_bytes())
+            result = audit(project, root, BUILTINS, changed_path=changed)
+            if receipt is not None and result.findings:
+                result = save_codex_audit(receipt, result)
+        observation.audit = result
         observation.monitor_outcome = (
             "checked" if observation.audit.findings else "no_matching_subject"
         )
@@ -181,7 +203,9 @@ def feedback_hook(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--harness", choices=("claude-code", "codex", "gemini"), required=True)
+    parser.add_argument(
+        "--harness", choices=("claude-code", "codex", "gemini", "opencode"), required=True
+    )
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--require-project-cwd", action="store_true")
     args = parser.parse_args()
@@ -189,9 +213,26 @@ def main() -> None:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
             raise ValueError("hook input exceeds limit")
-        _, response = feedback_hook(
+        if args.harness == "gemini" and os.environ.get("KESTREL_GEMINI_LOCAL") != "1":
+            # The hook event is identical when ACP delegates the write to the client.
+            raise ValueError("Gemini requires an explicitly local launch")
+        observation, response = feedback_hook(
             raw, args.project, harness=args.harness, require_project_cwd=args.require_project_cwd
         )
+        if observation.monitor_outcome == "checked":
+            if args.harness in {"claude-code", "opencode"}:
+                response["kestrel.audit/v1"] = observation.audit.model_dump(mode="json")
+            elif args.harness == "gemini":
+                try:
+                    marker = save_gemini_audit(
+                        json.loads(raw), hashlib.sha256(raw).hexdigest(), observation.audit
+                    )
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                    pass  # The native write and the live advisory are still valid.
+                else:
+                    specific = response.setdefault("hookSpecificOutput", {})
+                    advice = specific.get("additionalContext")
+                    specific["additionalContext"] = f"{advice}\n{marker}" if advice else marker
     except (ValueError, TypeError):
         # Exit zero without exposing malformed source payloads or blocking work.
         response = {}

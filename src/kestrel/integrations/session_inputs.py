@@ -14,7 +14,9 @@ from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.observation import ObservedSession
 
 ClaudeInput = Annotated[bool, typer.Option(help="Read local Claude Code transcripts.")]
-CodexInput = Annotated[bool, typer.Option(help="Read explicitly selected Codex 0.174.0 rollouts.")]
+CodexInput = Annotated[
+    bool, typer.Option(help="Read explicitly selected Codex paginated rollouts.")
+]
 GeminiInput = Annotated[bool, typer.Option(help="Read local Gemini CLI main-session JSONL.")]
 OpenCodeInput = Annotated[bool, typer.Option(help="Read one compact OpenCode 1.19.6 export.")]
 

@@ -14,7 +14,11 @@ class PublicationSummary(StrictModel):
         "kestrel.trajectory_publication/v1"
     )
     source_format: Literal[
-        "pi_session/v3", "codex_rollout/v1", "claude_jsonl/v1", "gemini_jsonl/v1"
+        "pi_session/v3",
+        "codex_rollout/v1",
+        "claude_jsonl/v1",
+        "gemini_jsonl/v1",
+        "opencode_export/v1",
     ] = "pi_session/v3"
     source_prefix_sha256: str
     complete_lines: int

@@ -1,4 +1,4 @@
-"""Import directly recorded step token totals from one OpenCode 1.19.6 export."""
+"""Import saved step token totals and Kestrel audits from an OpenCode 1.19.6 export."""
 
 import hashlib
 import json
@@ -6,6 +6,7 @@ from pathlib import Path
 
 from kestrel.models.observation import Observation, ObservedSession, RecordRef
 from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
+from kestrel.verification import Audit
 
 
 def _object(value: object) -> dict:
@@ -18,6 +19,18 @@ def _text(value: object) -> str | None:
 
 def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
+
+
+def _saved_audit(part: object) -> object:
+    tool = _object(part)
+    state = _object(tool.get("state"))
+    if (
+        tool.get("type") == "tool"
+        and tool.get("tool") == "write"
+        and state.get("status") == "completed"
+    ):
+        return _object(state.get("metadata")).get("kestrel.audit/v1")
+    return None
 
 
 def read_opencode_session(path: Path) -> ObservedSession:
@@ -48,20 +61,42 @@ def read_opencode_session(path: Path) -> ObservedSession:
         parts = entry.get("parts")
         if not isinstance(parts, list):
             raise ValueError("OpenCode assistant message lacks its saved parts")
-        steps = [part for part in parts if _object(part).get("type") == "step-finish"]
-        step_ids = set()
-        for part in steps:
+        recorded = [
+            part
+            for part in parts
+            if _object(part).get("type") == "step-finish" or _saved_audit(part) is not None
+        ]
+        part_ids = set()
+        for part in recorded:
             step_id = _text(part.get("id"))
             if (
                 step_id is None
-                or step_id in step_ids
+                or step_id in part_ids
                 or part.get("messageID") != message
                 or part.get("sessionID") != session
             ):
-                raise ValueError("OpenCode export has an invalid or duplicate step identity")
-            step_ids.add(step_id)
-            total = _count(_object(part.get("tokens")).get("total"))
+                raise ValueError("OpenCode export has an invalid or duplicate part identity")
+            part_ids.add(step_id)
             obs_id = f"{message}:{step_id}"
+            if part.get("type") == "tool":
+                call_id = _text(part.get("callID"))
+                if call_id is None:
+                    raise ValueError("OpenCode audit lacks its write call identity")
+                observations.append(
+                    Observation(
+                        id=obs_id + ":verification",
+                        parent_id=None,
+                        kind="verification",
+                        origin="kestrel_reported",
+                        record=ref,
+                        tool_name="write",
+                        tool_call_id=call_id,
+                        audit=Audit.model_validate(_saved_audit(part)),
+                        monitor_outcome="checked",
+                    )
+                )
+                continue
+            total = _count(_object(part.get("tokens")).get("total"))
             # Message tokens can describe only the last step. The other token
             # counters and catalog cost can default to zero when not measured.
             observations.append(
@@ -83,7 +118,7 @@ def read_opencode_session(path: Path) -> ObservedSession:
                     ),
                 )
             )
-        if not steps:
+        if not any(part.get("type") == "step-finish" for part in recorded):
             observations.append(
                 Observation(
                     id=message,

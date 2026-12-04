@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -77,7 +78,8 @@ def test_gemini_neither_failed_nor_unapproved_writes_read_evidence(tmp_path, mon
 @pytest.mark.skipif(
     not os.environ.get("KESTREL_TEST_GEMINI_BIN"), reason="requires Gemini CLI 0.72.0"
 )
-def test_gemini_native_write_feedback_and_session_import(tmp_path):
+@pytest.mark.parametrize("launch", ["cli", "acp"])
+def test_gemini_native_write_feedback_and_session_import(tmp_path, launch, acp_client):
     gemini = os.environ["KESTREL_TEST_GEMINI_BIN"]
     assert subprocess.check_output([gemini, "--version"], text=True).strip() == "0.72.0"
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
@@ -198,6 +200,7 @@ def test_gemini_native_write_feedback_and_session_import(tmp_path):
         "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{server.server_port}",
         "PATH": os.environ["PATH"],
         "KESTREL_SKIP_DOTENV": "1",
+        "KESTREL_GEMINI_LOCAL": "1",
     }
     kestrel = shutil.which("kestrel")
     assert kestrel, "Install the Kestrel wheel and place its executable on PATH."
@@ -228,18 +231,72 @@ def test_gemini_native_write_feedback_and_session_import(tmp_path):
             )
         )["session_id"]
 
+    stack = ExitStack()
     try:
-        session = gemini_run()
+        if launch == "cli":
+            session = gemini_run()
+        else:
+            request, _ = stack.enter_context(
+                acp_client([gemini, "--acp", "--model", "gemini-2.5-flash"], cwd=root, env=env)
+            )
+            request(1, "initialize", protocolVersion=1, clientCapabilities={})
+            session = request(2, "session/new", cwd=str(root.resolve()), mcpServers=[])["sessionId"]
+
+            def prompt(number):
+                response = request(
+                    number,
+                    "session/prompt",
+                    sessionId=session,
+                    prompt=[{"type": "text", "text": "Run offline fixture."}],
+                )
+                assert response["stopReason"] == "end_turn"
+
+            prompt(3)
+            # ACP invokes tools directly instead of the CLI scheduler that dispatches AfterTool.
+            assert citation.read_text() == '{"quote":"fabricated"}' and not capture.exists()
+            assert "Successfully created and wrote" in json.dumps(requests[1])
+            [rollout] = [
+                p
+                for p in config.glob("tmp/*/chats/session-*.jsonl")
+                if json.loads(p.read_text().splitlines()[0]).get("sessionId") == session
+            ]
+            before = json.loads(run(kestrel, "usage", "--gemini", "--json", rollout))
+            assert before["totals"]["tokens"]["total"] == 40
+            request(4, "session/load", sessionId=session, cwd=str(root.resolve()), mcpServers=[])
+            prompt(5)
+            after = json.loads(run(kestrel, "usage", "--gemini", "--json", rollout))
+            assert after["totals"]["tokens"]["total"] == 60
+            assert after["totals"]["tool_results"] == 1
+            assert json.loads(run(kestrel, "findings", "--gemini", "--json", rollout)) == []
+            return
         assert len(requests) == 3 and citation.read_text() == corrected
         assert "Kestrel verification (advisory)" in json.dumps(requests[1])
+        assert "Successfully created and wrote" in json.dumps(requests[1])
+        assert "kestrel.scientific_audit/v1" not in json.dumps(requests)
         assert delivery[0]["hook_event_name"] == "AfterTool"
         assert delivery[0]["tool_response"]["returnDisplay"]["filePath"] == str(citation.resolve())
         findings = audit(
             Project.model_validate_json(manifest.read_bytes()), root, BUILTINS
         ).findings
         assert findings and all(f.status == "passed" for f in findings)
-        assert gemini_run("--resume", "latest") == session
         [rollout] = config.glob("tmp/*/chats/session-*.jsonl")
+        receipts = rollout.with_suffix(".kestrel")
+        before = {p.name: p.read_bytes() for p in receipts.iterdir()}
+        assert len(before) == 2
+        raw = capture.read_bytes()
+        for local in ("0", "1"):
+            replay = subprocess.run(
+                shlex.split(command),
+                cwd=root,
+                env={**env, "KESTREL_GEMINI_LOCAL": local},
+                input=raw,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            assert (b"[kestrel.audit/v1:" in replay.stdout) == (local == "1")
+        assert gemini_run("--resume", "latest") == session
+        assert {p.name: p.read_bytes() for p in receipts.iterdir()} == before
         foreign = rollout.parent / "session-foreign.jsonl"
         foreign.write_text(
             json.dumps({"sessionId": "foreign", "projectHash": "foreign", "kind": "main"})
@@ -247,19 +304,26 @@ def test_gemini_native_write_feedback_and_session_import(tmp_path):
         )
         alias = tmp_path / "copy.jsonl"
         shutil.copyfile(rollout, alias)
+        shutil.copytree(receipts, alias.with_suffix(".kestrel"))
         default = json.loads(run(kestrel, "usage", "--gemini", "--json"))
         copy = json.loads(run(kestrel, "usage", "--gemini", "--json", rollout, alias))
         assert default["totals"] == copy["totals"]
         assert default["totals"]["tokens"]["total"] == 80
         assert default["totals"]["tool_results"] == 2 and default["totals"]["costs"] == []
-        assert json.loads(run(kestrel, "findings", "--gemini", "--json")) == []
+        (receipts / "interrupted.tmp").write_text('{"audit":')
+        findings = json.loads(run(kestrel, "findings", "--gemini", "--json"))
+        assert [f["status"] for f in findings] == ["failed", "passed"]
+        assert (
+            json.loads(run(kestrel, "findings", "--gemini", "--json", rollout, alias)) == findings
+        )
         out = tmp_path / "report"
         run(kestrel, "report", "--gemini", "--private", "--out", out)
         saved = (out / "research.json").read_text()
-        assert "fabricated" not in saved and "Check the source version" not in saved
+        assert "fabricated" not in saved
         record = json.loads(saved)
         record.pop("artifacts")
         assert reproduce_research_record(record) == record
     finally:
+        stack.close()
         server.shutdown()
         server.server_close()
