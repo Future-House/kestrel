@@ -8,6 +8,7 @@ from pydantic import Field
 
 from kestrel.models.common import StrictModel
 from kestrel.verification import Result, Status, Text, Verifier
+from kestrel.verification.scientific import SCIENTIFIC
 
 
 class Quotation(StrictModel):
@@ -47,6 +48,7 @@ def _splits(inputs: Mapping[str, bytes]) -> Result:
 
 BUILTINS: Mapping[str, Verifier] = MappingProxyType(
     {
+        **SCIENTIFIC,
         "exact_quote/v1": Verifier(
             "deterministic",
             ("citation", "source"),
