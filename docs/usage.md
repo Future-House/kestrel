@@ -856,9 +856,10 @@ Edison returns a session ID leaves no launch receipt.
 Reattach to the printed state path after the submitter exits, or use explicit IDs and a log
 destination. Kestrel does not select a session from the newest harvest. The monitor uses the
 saved caps unless overridden and writes back to the same state file. Its wall limit is measured
-from the first monitor invocation and persists across restarts; after that limit, it can still
-collect an observation on reattachment. Live access requires `.[edison]`,
-`EDISON_PLATFORM_API_KEY`, and `--allow-paid-api`. With explicit IDs, supply both limits.
+from the first monitor invocation and persists across restarts. If that limit has already elapsed,
+reattachment makes no provider calls unless you supply a larger total `--max-wall-s`.
+The deadline requires a POSIX main thread with an unused `ITIMER_REAL` timer. Live access requires
+`.[edison]`, `EDISON_PLATFORM_API_KEY`, and `--allow-paid-api`. With explicit IDs, supply both limits.
 
 ```bash
 kestrel kosmos monitor --state /exact/path/to/monitor.json --allow-paid-api
@@ -869,9 +870,12 @@ kestrel kosmos monitor --session-id SESSION --project-id PROJECT \
 ```
 
 Monitor polls usage, conversation, project sandbox claim, and project-scoped `get_tasks`.
-It harvests on each iteration, including the last one. It interrupts on a posted USD cap
-crossing and keeps collecting usage; its own wall timeout ends observation without sending a
-stop. The requested Aries `cost_usd` plus unique usage rows for children returned by
+`--max-wall-s` bounds polling, harvest, and posted-USD stop requests. The monitor saves the
+observations it has when the deadline expires and records `deadline_phase` and `harvest_partial`.
+An interrupted harvest leaves the files collected so far at the destination and is not published
+by the CLI. Final state writes and local catalog publication may take additional time. A posted
+USD cap crossing can request a provider stop; a local wall timeout does not send one or establish
+that the provider stopped. The requested Aries `cost_usd` plus unique usage rows for children returned by
 `get_tasks(project_id=...)` is a **lower bound**; `subagent_*` and sibling, foreign, and
 unlinked executions do not count. **Kestrel cannot guarantee a hard USD ceiling** without
 incremental provider usage or provider-enforced request budgets.
@@ -973,7 +977,23 @@ and repeatable `--artifact` run sequentially. Without a scientific project and e
 copy of the per-replicate `AgentRunResult` JSON and `batch.json`
 (`kestrel.batch_run/v1`): mean, sample stdev, min, max, and range for `file.json_score`,
 grader mean score, cost, token subtotal, and wall time, plus whether pass/fail agrees.
-Report those resource statistics with their coverage. `--max-usd` and `--max-wall-s`
+Set `extra.score_fn` (or the first task's `grader.params.score_fn`) to a trusted `module:attr`
+callable. If the callable exposes `preflight(reference_path, meta)`, `run-agent` resolves the
+configured `reference_path` and runs the check before dispatching any artifact in the batch.
+The metadata includes scalar artifact `extra`, grader parameters, and task reference fields.
+Raise `ValueError` from the check for invalid bindings. `batch.json` records `file_json_status`;
+`missing_label` and `error` have null scores and pass decisions, unlike a computed failing grade.
+
+Published Kosmos evaluations point `kosmos_log_dir` and local `handoff_path` at the published
+capture. To replay with the public Python API, load the pinned `EvaluationArtifact` and saved
+`AgentRunResult`, then call `kestrel.metrics.file_json.score_files(artifact, result)` with the
+scorer and reference inputs available. Pass `path_bases` if a reference path is relative to the
+original artifact directory rather than the current working directory. For legacy batch records
+with stale staging paths, pass `complete_log_dir=Path(item.complete_log)` to use the configured
+`handoff_file` in the archive. This does not supply missing reference bindings or change the original
+batch score.
+
+Report resource statistics with their coverage. `--max-usd` and `--max-wall-s`
 apply to each session as watchdog thresholds.
 `--max-batch-usd` caps the sum of observed provider USD for the command; remaining
 replicates are skipped (`skipped_*` rows). Default `--stop-on-incomplete` skips the rest
@@ -1333,6 +1353,14 @@ document schema (`kestrel schema usage`). Child spans are `kestrel schema child-
 Handoffs are `kestrel schema handoff`; stage graphs are `kestrel schema stage-graph`.
 
 ## Review results
+
+`kestrel bench run --split dev` and `--split heldout` apply the split to both cases and
+approved variants. The selected variant definitions are recorded in `run.json` under
+`suite.variants`; per-case detections are recorded separately. Split-specific runs do not copy the raw variant approval file and log,
+which may also describe out-of-split variants. To retain those files for a study, use
+`--split all` on a suite containing only materials authorized for that run. The split
+flag does not hide shared manifests, pools, or files from the runner. Keep confirmation
+assets in a separately permissioned workspace.
 
 Use the [CLI or Python](#inspect-local-runs-and-usage) to inspect grades and resource use.
 Use [expert review](#expert-review-and-trace-annotation) for rubric scores and trace comments,

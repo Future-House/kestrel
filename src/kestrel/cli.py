@@ -1067,8 +1067,8 @@ def run_agent(
         skipped_item,
     )
     from kestrel.execution.splice_freeze import HandoffSpec, prepare_log_for_promote
-    from kestrel.metrics.file_json import score_files
-    from kestrel.models.results import AgentRunStatus
+    from kestrel.metrics.file_json import preflight_score_files, score_files
+    from kestrel.models.results import AgentRunResult, AgentRunStatus, MetricStatus
     from kestrel.models.validate import validate_artifact_file
     from kestrel.mutations import resolve_agent, resolve_mutation
     from kestrel.recipes.verifier import review_gate
@@ -1154,6 +1154,12 @@ def run_agent(
         if not gate_ok:
             typer.echo(f"Refusing to run: {why}. See `kestrel review show {art_path}`.", err=True)
             raise typer.Exit(1)
+        try:
+            preflight_score_files(art, path_bases=(art_path.resolve().parent, Path.cwd()))
+        except (ImportError, AttributeError, OSError, ValueError) as exc:
+            raise typer.BadParameter(
+                f"Invalid file score configuration in {art_path}: {exc}"
+            ) from exc
         extra = art.extra if isinstance(art.extra, dict) else {}
         handoff = None
         if extra.get("handoff_file") and extra.get("freeze_files"):
@@ -1271,6 +1277,7 @@ def run_agent(
             log_dest = getattr(a, "complete_log_dir", None)
             file_score = None
             file_passed = None
+            file_status = None
             prepared = {"complete": False, "status": "missing_log"}
             if log_dest is not None and handoff is not None:
                 prepared = prepare_log_for_promote(
@@ -1292,9 +1299,11 @@ def run_agent(
                     )
                 if res.status == AgentRunStatus.COMPLETE:
                     successful += 1
-            last = res
             if not require_handoff or res.status == AgentRunStatus.COMPLETE:
                 scored = score_files(art, res, path_bases=(art_path.resolve().parent, Path.cwd()))
+                file_status = scored.status
+                if scored.status == MetricStatus.ERROR:
+                    typer.echo(f"file_json_error={scored.detail}", err=True)
                 if scored.value is not None:
                     file_score = float(scored.value)
                     file_passed = bool(scored.evidence.get("passed")) if scored.evidence else None
@@ -1320,6 +1329,10 @@ def run_agent(
                     move=harvest_root is not None
                     and Path(log_dest).resolve().is_relative_to(harvest_root.resolve()),
                 )
+                res = AgentRunResult.model_validate_json(
+                    (log_dest.parent / "evaluation.json").read_bytes()
+                )
+            last = res
             result_path = None
             if write_dirs:
                 payload = res.model_dump_json(indent=2)
@@ -1341,6 +1354,7 @@ def run_agent(
                     result_path=str(result_path) if result_path is not None else None,
                     file_json_score=file_score,
                     file_json_passed=file_passed,
+                    file_json_status=file_status,
                 )
             )
             if log_dest is not None:
@@ -2346,7 +2360,7 @@ def kosmos_monitor(
     ] = None,
     max_wall_s: Annotated[
         float | None,
-        typer.Option("--max-wall-s", help="Monitor wall-clock seconds; timeout is incomplete."),
+        typer.Option("--max-wall-s", help="Local poll and harvest deadline in seconds."),
     ] = None,
     persona_id: Annotated[
         str | None, typer.Option("--persona-id", help="Persona id when known.")
@@ -2412,7 +2426,7 @@ def kosmos_monitor(
             poll_interval_s=poll_interval_s,
         )
         result = monitor.run()
-        if (complete_log_dir / "manifest.json").is_file():
+        if not result.get("harvest_partial") and (complete_log_dir / "manifest.json").is_file():
             root = Path(RUNS_DIR)
             scope = grouped_harvest_attempts(root, complete_log_dir) or root
             published = publish_run(scope, complete_log_dir, mode="posthoc")

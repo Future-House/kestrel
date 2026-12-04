@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import signal
+import time
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -143,6 +145,10 @@ def interrupt_turn_observation(attempts: list[dict[str, Any]]) -> str | None:
     return None
 
 
+class _MonitorDeadline(BaseException):
+    """Escape provider error handling and retries without stopping remote work."""
+
+
 class KosmosMonitor:
     """Watch an existing Aries session. Does not ``send_chat_message`` or create a project."""
 
@@ -162,8 +168,6 @@ class KosmosMonitor:
         sleep: Any = None,
         now: Any = None,
     ):
-        import time
-
         if not session_id or not project_id:
             raise ValueError("session_id and project_id are required")
         require_monitor_caps(max_usd, max_wall_s)
@@ -181,6 +185,8 @@ class KosmosMonitor:
         self.execution_type = execution_type
         self._sleep = sleep or time.sleep
         self._now = now or _utc_now
+        self._clock = time.monotonic if now is None else lambda: self._now().timestamp()
+        self._poll_snapshot: dict[str, Any] = {}
         self.wall_started_at: datetime | None = None
         self.stop_requested = False
         self.stop_confirmed = False
@@ -208,28 +214,81 @@ class KosmosMonitor:
         return cls(client=EdisonClient(), **kwargs)
 
     def run(self) -> dict[str, Any]:
+        """Observe until the local wall deadline, including poll and harvest I/O."""
+        started = self._clock()
         self._load_state()
+        now = self._now()
         if self.wall_started_at is None:
-            self.wall_started_at = self._now()
-        if self.last_state is None:
-            self._persist({}, elapsed_s=0)
-        while True:
-            snapshot = self.poll()
-            elapsed = (self._now() - self.wall_started_at).total_seconds()
-            self._maybe_cap_stop(snapshot, elapsed)
-            self._persist(snapshot, elapsed_s=elapsed)
-            self.harvest()
-            elapsed = (self._now() - self.wall_started_at).total_seconds()
-            if elapsed >= self.max_wall_s:
-                return self._persist(snapshot, elapsed_s=elapsed, final=True)
-            self._sleep(min(self.poll_interval_s, self.max_wall_s - elapsed))
+            self.wall_started_at = now
+        already_elapsed = max(0.0, (now - self.wall_started_at).total_seconds())
+        self._poll_snapshot = {}
+        phase = "wait"
+        harvest_partial = bool((self.last_state or {}).get("harvest_partial"))
+
+        def elapsed() -> float:
+            return already_elapsed + (self._clock() - started)
+
+        def remaining() -> float:
+            left = self.max_wall_s - elapsed()
+            if left <= 0:
+                raise _MonitorDeadline
+            return left
+
+        def expired(*_: Any) -> None:
+            raise _MonitorDeadline
+
+        if not hasattr(signal, "setitimer"):
+            raise ValueError("Kosmos monitor deadline requires a POSIX main thread")
+        if any(signal.getitimer(signal.ITIMER_REAL)):
+            raise ValueError("Kosmos monitor requires an unused ITIMER_REAL timer")
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining())
+            if self.last_state is None:
+                self._persist({}, elapsed_s=elapsed())
+            while True:
+                remaining()
+                phase = "poll"
+                snapshot = self.poll()
+                self._persist(snapshot, elapsed_s=elapsed())
+                remaining()
+                phase = "budget_stop"
+                self._maybe_cap_stop(snapshot, elapsed())
+                remaining()
+                phase = "harvest"
+                harvest_partial = True
+                self.harvest()
+                harvest_partial = False
+                phase = "wait"
+                self._sleep(min(self.poll_interval_s, remaining()))
+        except _MonitorDeadline:
+            pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        return self._persist(
+            {**(self.last_state or {}), **self._poll_snapshot},
+            elapsed_s=elapsed(),
+            final=True,
+            deadline_phase=phase,
+            harvest_partial=harvest_partial or phase == "harvest",
+        )
 
     def poll(self) -> dict[str, Any]:
         """Session + this-project GETs only. No org-wide ``get_tasks``."""
         self._poll_log.clear()
+        snapshot = self._poll_snapshot = {}
         usage = self._usage()
+        snapshot.update(
+            tokens=_session_tokens(usage),
+            spend=posted_session_and_project_usd(
+                usage, session_id=self.session_id, project_child_ids=[]
+            ),
+        )
         conv = self._conversation()
+        snapshot["n_messages"] = len(_messages(conv))
         claimed, claim_detail = self._sandbox_claim()
+        snapshot["sandbox_claimed"] = claimed
         tasks, task_err = self._project_tasks()
         tasks = [t for t in tasks if _payload_project_id(t) in (None, self.project_id)]
         child_ids = [
@@ -245,9 +304,7 @@ class KosmosMonitor:
         spend = posted_session_and_project_usd(
             usage, session_id=self.session_id, project_child_ids=child_ids
         )
-        n_messages = len(_messages(conv))
-        tokens = _session_tokens(usage)
-        return {
+        snapshot.update({
             "usage": usage,
             "conversation": conv,
             "sandbox_claimed": claimed,
@@ -256,11 +313,10 @@ class KosmosMonitor:
             "project_task_error": task_err,
             "project_child_ids": child_ids,
             "project_task_statuses": statuses,
-            "n_messages": n_messages,
-            "tokens": tokens,
             "spend": spend,
             "poll_ops": list(self._poll_log),
-        }
+        })
+        return snapshot
 
     def harvest(self) -> dict[str, Any]:
         previous = self.last_manifest or {}
@@ -333,13 +389,14 @@ class KosmosMonitor:
             persist()
 
     def _persist(
-        self, snapshot: dict[str, Any], *, elapsed_s: float, final: bool = False
+        self, snapshot: dict[str, Any], *, elapsed_s: float, final: bool = False,
+        deadline_phase: str | None = None, harvest_partial: bool | None = None,
     ) -> dict[str, Any]:
         claimed = snapshot.get("sandbox_claimed")
         spend = snapshot.get("spend") or posted_session_and_project_usd(
             None, session_id=self.session_id, project_child_ids=[]
         )
-        wall_hit = elapsed_s >= self.max_wall_s
+        wall_hit = final or elapsed_s >= self.max_wall_s
         if wall_hit:
             monitor_status = "incomplete"
         elif claimed is True:
@@ -386,6 +443,11 @@ class KosmosMonitor:
                 "A sandbox claim belongs to the project and does not establish session activity."
             ),
             "final": final,
+            "deadline_phase": deadline_phase,
+            "harvest_partial": (
+                bool((self.last_state or {}).get("harvest_partial"))
+                if harvest_partial is None else harvest_partial
+            ),
         }
         write_monitor_state(self.state_path, state)
         self.last_state = state

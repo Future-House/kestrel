@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field
 
 from kestrel.models.common import StrictModel
+from kestrel.models.results import MetricStatus
 
 BATCH_RUN_SCHEMA_VERSION = "kestrel.batch_run/v1"
 
@@ -32,6 +33,7 @@ class BatchItem(StrictModel):
     mean_score: float | None = None
     file_json_score: float | None = None
     file_json_passed: bool | None = None
+    file_json_status: MetricStatus | None = None
     cost_amount: float | None = None
     input_tokens: float | None = None
     output_tokens: float | None = None

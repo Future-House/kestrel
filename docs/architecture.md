@@ -308,6 +308,20 @@ Separate four responsibilities: (1) draft a reviewable specification of typed in
 
 Keep study data, permissions, environments, graders, constraints, and baselines in the consuming workspace. Separate reference policies and experimental adapters from graders. The consuming benchmark should retain its own entry point for execution and scoring; Kestrel owns the reusable evaluation contracts.
 
+### Scientific durability and execution recovery
+
+A durable runtime can resume work; a scientific record lets a reviewer reconstruct what was known, what changed, and why a result was accepted. Keep the Python API, CLI, and versioned Kestrel records authoritative for evidence and decisions. A Pi Durable extension can supply tools, waits, and a projected study view. Its registry, task state, transcript, and document database remain runner-owned; a study must still open without them. See the [pinned Pi Durable specification](https://github.com/earendil-works/pi/blob/v1.7.0/packages/durable/docs/spec.md) and [recovery probe](integration-experiments.md#pi-durable-recovery-probe).
+
+| Runtime abstraction | Scientific use and boundary |
+|---|---|
+| Versioned, extensible document | Store draft questions, review queues, or compact views of a study in the runner. Put authorized source IDs, versions, evidence digests, and reviewer decisions in Kestrel records, with typed project extensions and explicit migrations where needed. Allow drafts to change; retain locked snapshots and corrections as linked revisions. |
+| Atomic commit and checkpoint | A host can atomically link its receipt, task checkpoint, and pending review in one store. File writes, remote submissions, and Kestrel review actions cross that store's transaction boundary. Checkpoint intent, use a stable operation ID, verify the external receipt, then commit the outcome. If completion is unknown and no receipt or idempotent provider lookup is available, surface the uncertainty rather than retrying blindly. |
+| Durable task and signal | Park a stage while waiting for an authorized result or scientist review. A signal is a delivery mechanism; the host must authenticate the sender, and acceptance must bind the exact artifact, grader, comparison rule, and decision scope. Resuming a task does not authorize promotion or a change to the registered rule. |
+| Conversation fork and historical document view | Explore a new hypothesis, grader, or stage variant from a pinned parent. Record the parent artifact and split exposure, preserve the baseline, and authorize the child independently. A rewindable conversation is neither scientific rollback nor isolation: external files, permissions, provider outcomes, and previously seen evidence do not rewind. |
+| Minimal extension surface | Prefer a task wrapper that uses existing handoff, review, and reporting entry points to a new storage abstraction or workflow engine. Pin extension versions for runs that need replay; mutable tools and prompts are useful during design but must not alter a frozen comparison. |
+
+For a cross-runtime handoff, first reuse `kestrel.handoff/v1`, evaluation artifacts, and review decisions. Add a narrow operation-to-receipt binding only if an interrupted workflow cannot otherwise be reconciled. Keep only authorized references in runtime state; do not copy hidden grades or restricted evidence into transcripts, forkable documents, or telemetry. Full study branching and a new event store remain proposals until users need a decision that existing records cannot reconstruct.
+
 ## 2. Target data flow
 
 ```mermaid
@@ -560,7 +574,9 @@ After dispatch returns the authoritative session ID, `run-agent` atomically writ
 `kestrel kosmos monitor --state PATH` uses that exact receipt, or accepts explicit session and
 project IDs, a complete-log destination, and both caps. It persists observations to the same state
 file, polls only session and project endpoints, and harvests the conversation across Edison
-continuation pages in chronological order without duplicate message IDs. Posted USD is a lower
+continuation pages in chronological order without duplicate message IDs. The local monitor
+wall deadline covers both polling and harvest; it preserves observations already collected and
+does not imply remote termination. Posted USD is a lower
 bound: it counts the requested Aries `cost_usd` and unique execution rows for children returned
 by `get_tasks(project_id=...)`, excluding `subagent_*` and unlinked executions.
 
@@ -610,8 +626,10 @@ Python-only child spans are `role=unknown` until structured `send_message.role`
 or `kestrel_spans.jsonl` (prompt-addendum ingest).
 
 Paid Kosmos on a consuming suite needs `--allow-paid-api` and a named cap. File-based scoring uses
-`FileJsonScore` and `extra.score_fn`. No billing kill-switch: cancel cannot abort
-an in-flight token stream.
+`FileJsonScore` and `extra.score_fn`. A scorer's optional preflight validates the reference
+binding before dispatch. On publication, Kosmos capture paths in the saved evaluation are
+rebased to the archived directory so file scoring can replay after staging is removed.
+No billing kill-switch: cancel cannot abort an in-flight token stream.
 
 ### 5.2 Spliced stages and non-inferiority [built, toy]
 
@@ -720,8 +738,10 @@ Versioned artifacts, pinned sources, replayable recipes, and recorded comparison
 6. Synthetic fixtures stay labelled; real/generated data is never labelled synthetic.
 7. Data is pinned: local pools by content hash, HF by commit; unpinned HF loads refuse to run.
 8. Unsupported designers are recorded with reasons, never silently skipped or claimed.
-9. Held-out cases, variants and thresholds must not inform development. The current split
-   selector is not an access control; scope files, snapshots, reports and execution separately.
+9. Held-out cases, variants and thresholds must not inform development. Bench scopes cases
+   and executed variants together and omits raw approval files from split-specific results.
+   The suite loader and fingerprint still use shared files, and the manifest is snapshotted.
+   Use separate access-controlled workspaces for real confirmation.
 10. Live paid API calls require explicit opt-in and an approved budget; tests never use the network.
 11. Generator, judge, and AUT models are recorded and should differ.
 

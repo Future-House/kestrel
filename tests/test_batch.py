@@ -155,6 +155,155 @@ def _toy_artifact(path: Path, case_id: str) -> None:
     )
 
 
+def _fixture_score(handoff_path, reference_path, meta):
+    _fixture_preflight(reference_path, meta)
+    passed = Path(handoff_path).read_bytes() == Path(reference_path).read_bytes()
+    return {"score": float(passed), "passed": passed}
+
+
+def _fixture_preflight(reference_path, meta):
+    if meta.get("binding") != "fixture":
+        raise ValueError("missing-fixture-binding")
+
+
+_fixture_score.preflight = _fixture_preflight
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_file_score_preflight_before_dispatch(tmp_path, monkeypatch, bound):
+    monkeypatch.chdir(tmp_path)
+    art = Path("case.json")
+    _toy_artifact(art, "batch-case")
+    fixture = json.loads(art.read_bytes())
+    fixture["extra"] = {
+        "score_fn": "tests.test_batch:_fixture_score",
+        "reference_path": "reference.json",
+    }
+    if bound:
+        fixture["tasks"][0]["grader"]["params"]["binding"] = "fixture"
+    art.write_text(json.dumps(fixture))
+    Path("reference.json").write_text("{}")
+    Path("handoff.json").write_text("{}")
+    submitted = []
+
+    def execute(artifact, agent, **kwargs):
+        submitted.append(artifact.artifact_id)
+        result = _run(None, 0.01, 1, 1.0)
+        result.results[0].response = AgentResponse(
+            answer="", metadata={"handoff_path": "handoff.json"}
+        )
+        return result
+
+    monkeypatch.setattr("kestrel.execution.run_artifact", execute)
+    result = CliRunner().invoke(app, ["run-agent", "--artifact", str(art), "--out-dir", "out"])
+    if bound:
+        assert result.exit_code == 0, result.output
+        assert len(submitted) == 1
+        item = json.loads(Path("out/batch.json").read_bytes())["items"][0]
+        assert (item["file_json_status"], item["file_json_score"], item["file_json_passed"]) == (
+            "computed", 1.0, True
+        )
+    else:
+        assert not submitted
+        assert result.exit_code != 0
+        assert "missing-fixture-binding" in result.output
+
+
+@pytest.mark.parametrize(
+    ("binding", "handoff", "expected"),
+    [("fixture", False, "missing_label"), ("", True, "error"), ("fixture", True, "computed")],
+)
+def test_file_score_status_for_unavailable_and_failed_grades(tmp_path, binding, handoff, expected):
+    from kestrel.metrics.file_json import score_files
+    from kestrel.models import EvaluationArtifact
+
+    path = tmp_path / "case.json"
+    _toy_artifact(path, "case")
+    artifact = EvaluationArtifact.model_validate_json(path.read_bytes())
+    reference_path = tmp_path / "reference.json"
+    reference_path.write_text("{}")
+    handoff_path = tmp_path / "handoff.json"
+    if handoff:
+        handoff_path.write_text("[]")
+    artifact.extra.update(
+        score_fn="tests.test_batch:_fixture_score", reference_path=str(reference_path),
+        binding=binding,
+    )
+    result = _run(None, 0.01, 1, 1.0)
+    result.results[0].response = AgentResponse(
+        answer="", metadata={"handoff_path": str(handoff_path)}
+    )
+    metric = score_files(artifact, result)
+    assert metric.status == expected
+    assert (metric.value, metric.evidence.get("passed")) == (
+        (0.0, False) if expected == "computed" else (None, None)
+    )
+
+
+@pytest.mark.parametrize("explicit_handoff", [False, True])
+def test_published_file_score_replays_without_staging(tmp_path, monkeypatch, explicit_handoff):
+    from kestrel.metrics.file_json import score_files
+    from kestrel.models import EvaluationArtifact, MetricStatus
+
+    monkeypatch.chdir(tmp_path)
+    art = Path("case.json")
+    _toy_artifact(art, "batch-case")
+    fixture = json.loads(art.read_bytes())
+    fixture["extra"] = {
+        "score_fn": "tests.test_batch:_fixture_score",
+        "reference_path": str(tmp_path / "reference.json"),
+        "binding": "fixture",
+        "handoff_file": "handoff.json",
+    }
+    art.write_text(json.dumps(fixture))
+    Path("reference.json").write_text("{}")
+    staged = []
+
+    def execute(artifact, agent, *, complete_log_root, **kwargs):
+        agent.complete_log_dir = complete_log_root
+        agent.last_session_id = "session"
+        complete_log_root.mkdir(parents=True)
+        (complete_log_root / "manifest.json").write_text('{"session_id":"session"}')
+        (complete_log_root / "handoff.json").write_text("{}")
+        result = _run(None, 0.01, 1, 1.0)
+        metadata = {"kosmos_log_dir": str(complete_log_root)}
+        if explicit_handoff:
+            metadata["handoff_path"] = str(complete_log_root / "handoff.json")
+        result.results[0].response = AgentResponse(answer="", metadata=metadata)
+        result.usage.extra["kosmos_log_dir"] = str(complete_log_root)
+        staged.append((complete_log_root, result, score_files(artifact, result)))
+        return result
+
+    monkeypatch.setattr("kestrel.mutations.resolve_agent", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr("kestrel.execution.run_artifact", execute)
+    result = CliRunner().invoke(app, ["run-agent", "--agent", "kosmos", "--artifact", str(art)])
+    assert result.exit_code == 0, result.output
+    staging, original, before = staged[0]
+    assert not staging.exists()
+    expected = (MetricStatus.COMPUTED, 1, True)
+    assert (before.status, before.value, before.evidence["passed"]) == expected
+    batch_path = next(Path("results/batches").glob("*/batch.json"))
+    item = json.loads(batch_path.read_bytes())["items"][0]
+    assert (item["file_json_score"], item["file_json_passed"]) == (1.0, True)
+    artifact = EvaluationArtifact.model_validate_json(
+        (batch_path.parent / "inputs/batch-case_r01.json").read_bytes()
+    )
+    provider = Path(item["complete_log"])
+    assert score_files(artifact, original).status == MetricStatus.MISSING_LABEL
+    recovered = score_files(artifact, original, complete_log_dir=provider)
+    assert (recovered.status, recovered.value, recovered.evidence.get("passed")) == expected
+    assert score_files(artifact, original).status == MetricStatus.MISSING_LABEL
+    for path in (Path(item["result_path"]), provider.parent / "evaluation.json"):
+        saved = AgentRunResult.model_validate_json(path.read_bytes())
+        replay = score_files(artifact, saved)
+        assert (replay.status, replay.value, replay.evidence.get("passed")) == expected
+        assert saved.usage.extra["kosmos_log_dir"] == str(provider)
+        if explicit_handoff:
+            assert saved.results[0].response.metadata["handoff_path"] == str(
+                provider / "handoff.json"
+            )
+
+
 def test_default_single_and_batch_are_catalogued(tmp_path: Path, monkeypatch) -> None:
     from kestrel.api.run_review import batch_results, run_review
     from kestrel.api.store import RunStore

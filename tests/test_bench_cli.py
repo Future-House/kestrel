@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from typer.testing import CliRunner
 
 from kestrel.bench import run_bench
@@ -98,6 +99,31 @@ def test_cli_workflow(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     r = runner.invoke(app, ["run-agent", "--artifact", str(art), "--mutation", "trust_citations"])
     assert r.exit_code == 0 and "toy-science-agent+trust_citations" in r.output
+
+
+@pytest.mark.parametrize("split", ["dev", "heldout", "all"])
+def test_bench_variant_execution_and_approval_snapshots_follow_scope(tmp_path, split):
+    run_dir = run_bench(
+        SUITE_DIR, runs_dir=tmp_path, split=split, designers=["deterministic-template"]
+    )
+    run = json.loads((run_dir / "run.json").read_text())
+    expected_splits = {"dev", "heldout"} if split == "all" else {split}
+    assert {v["split"] for v in run["suite"]["variants"]} == expected_splits
+    detected_ids = {
+        d["variant_id"]
+        for case in run["detections"].values()
+        for detections in case.values()
+        for d in detections
+    }
+    assert detected_ids == {v["id"] for v in run["suite"]["variants"]}
+    has_snapshot = split in ("all", "dev")
+    assert (run["suite"]["variant_set"] is not None) == has_snapshot
+    assert (run["inputs"]["variant_set"] is not None) == has_snapshot
+    assert (run["inputs"]["variant_log"] is not None) == has_snapshot
+    assert (run_dir / "inputs" / "variants").exists() == has_snapshot
+    if split == "dev":
+        assert run["inputs"]["variant_set"]["source"].startswith("<dev projection")
+        assert run["inputs"]["variant_log"]["source"].startswith("<dev projection")
 
 
 def test_cli_inspect_rejects_invalid_artifact(tmp_path):

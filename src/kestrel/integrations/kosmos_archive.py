@@ -32,6 +32,28 @@ def new_run_dir(
     return path
 
 
+def _published_result(result: AgentRunResult, source: Path, target: Path) -> AgentRunResult:
+    def rebase(metadata: dict, keys: tuple[str, ...]) -> dict:
+        updated = dict(metadata)
+        for key in keys:
+            value = metadata.get(key)
+            if isinstance(value, str) and value:
+                path = Path(value).resolve()
+                if path.is_relative_to(source):
+                    updated[key] = str(target / path.relative_to(source))
+        return updated
+
+    saved = result.model_copy(deep=True)
+    for row in saved.results:
+        if row.response is not None:
+            row.response.metadata = rebase(
+                row.response.metadata, ("kosmos_log_dir", "handoff_path")
+            )
+    if saved.usage is not None:
+        saved.usage.extra = rebase(saved.usage.extra, ("kosmos_log_dir",))
+    return saved
+
+
 def publish_run(
     root: Path,
     source: Path,
@@ -69,7 +91,8 @@ def publish_run(
     try:
         if result is not None:
             (dest / "evaluation.json").write_text(
-                result.model_dump_json(indent=2), encoding="utf-8"
+                _published_result(result, source, target).model_dump_json(indent=2),
+                encoding="utf-8",
             )
         temp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
         if not in_place:

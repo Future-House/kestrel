@@ -18,7 +18,7 @@ Run directory layout::
       agent_runs/<case>/<designer>/{reference,variant__<safe id>}.json
       inputs/                           byte-for-byte copies of the run's inputs (see
                                         ``BenchRun.inputs``): suite.yaml, cases/, agent spec,
-                                        variant set + approval log, metric profile, prereg
+                                        unscoped variant set + approval log, metric profile, prereg
 """
 
 from __future__ import annotations
@@ -246,7 +246,7 @@ def snapshot_inputs(
     prereg_path: str | Path | None,
     split: str = "all",
 ) -> RunInputs:
-    """Copy everything the run read (besides pools/expert files) into ``run_dir/inputs``."""
+    """Copy selected source inputs into ``run_dir/inputs``."""
     from kestrel.variants.approval import log_path
 
     root = suite.root
@@ -259,7 +259,7 @@ def snapshot_inputs(
         f = suite.case_files[c.case_id]
         case_files[c.case_id] = snap(f, f"cases/{f.name}")  # file names are unique per dir
     agent = suite.manifest.agent
-    vpath = suite.variants_path
+    vpath = suite.variants_path if split in ("all", Split.DEV.value) else None
     vlog = log_path(vpath) if vpath else None
     if vpath and split == Split.DEV.value:
         vs_input, log_input, _ = _snapshot_dev_variants(vpath, vlog, run_dir, root)
@@ -340,8 +340,8 @@ def run_bench(
         raise KeyError(f"Unknown designers {unknown}; known: {sorted(registry)}")
     cases = suite.select(split, case_ids)
     variants = suite.variants() if run_variants else []
-    if split == Split.DEV.value:
-        variants = [v for v in variants if v.split == Split.DEV]
+    if split != "all":
+        variants = [v for v in variants if v.split == split]
 
     prereg_record = None
     if prereg_path is not None:
@@ -379,7 +379,7 @@ def run_bench(
     if (run_dir / "run.json").exists():
         raise FileExistsError(f"run {run_id!r} already exists; choose a new run ID")
     run_dir.mkdir(parents=True, exist_ok=True)
-    # Snapshot inputs before anything runs, so the copies are what was loaded and checked.
+    # Snapshot selected inputs before execution. Scoped runs record effective variants in run.json.
     inputs = snapshot_inputs(
         suite,
         cases,
@@ -477,7 +477,7 @@ def run_bench(
             val, info = aggregation.aggregate(results)
             aggregates.setdefault(case.case_id, {})[name] = {"value": val, **info}
 
-    vpath = suite.variants_path
+    vpath = suite.variants_path if split in ("all", Split.DEV.value) else None
     variant_set = None
     if vpath:
         if split == Split.DEV.value:

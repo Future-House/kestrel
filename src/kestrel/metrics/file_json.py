@@ -56,7 +56,10 @@ def _load_fn(spec: str) -> Any:
     module_name, _, attr = spec.rpartition(":")
     if not module_name or not attr:
         raise ImportError(f"score_fn must be module:attr, got {spec!r}")
-    return getattr(importlib.import_module(module_name), attr)
+    fn = getattr(importlib.import_module(module_name), attr)
+    if not callable(fn):
+        raise ValueError(f"score_fn is not callable: {spec!r}")
+    return fn
 
 
 def _score_meta(artifact: EvaluationArtifact | None, run: AgentRunResult | None) -> dict[str, Any]:
@@ -92,6 +95,23 @@ def _resolve_path(value: object, bases: tuple[Path, ...] = ()) -> Path | None:
     return None
 
 
+def preflight_score_files(
+    artifact: EvaluationArtifact, *, path_bases: tuple[Path, ...] = ()
+) -> None:
+    """Validate configured scorers before execution, without needing an agent response."""
+    meta = _score_meta(artifact, None)
+    spec = _score_fn_spec(artifact, meta)
+    if not spec:
+        return
+    fn = _load_fn(spec)
+    validate = getattr(fn, "preflight", None)
+    if validate is not None:
+        reference = _resolve_path(meta.get("reference_path"), path_bases)
+        if reference is None:
+            raise ValueError("file score preflight needs a readable reference_path")
+        validate(str(reference), meta)
+
+
 def _pair(
     artifact: EvaluationArtifact | None,
     meta: dict[str, Any],
@@ -120,22 +140,33 @@ def score_files(
     run: AgentRunResult | None,
     *,
     path_bases: tuple[Path, ...] | list[Path] | None = None,
+    complete_log_dir: Path | None = None,
 ):
-    """Grade files from a completed agent run. Does not read ``AgentResponse.answer``."""
+    """Grade a completed run, optionally using an archive's configured ``handoff_file``.
+
+    ``complete_log_dir`` overrides saved handoff locations for legacy results.
+    Does not read ``AgentResponse.answer`` or modify the run.
+    """
     metric = FileJsonScore()
     meta = _score_meta(artifact, run)
+    if complete_log_dir is not None:
+        meta.pop("handoff_path", None)
+        meta["kosmos_log_dir"] = str(complete_log_dir.resolve())
     spec = _score_fn_spec(artifact, meta)
     if not spec:
         return metric.result(MetricStatus.MISSING_LABEL, None, "no score_fn")
     try:
         fn = _load_fn(spec)
-    except (ImportError, AttributeError) as exc:
-        return metric.result(MetricStatus.ERROR, None, f"score_fn import failed: {exc}")
+    except (ImportError, AttributeError, ValueError) as exc:
+        return metric.result(MetricStatus.ERROR, None, f"score_fn configuration: {exc}")
     bases = tuple(Path(b) for b in path_bases or ())
     handoff, reference, why = _pair(artifact, meta, bases)
     if handoff is None or reference is None:
         return metric.result(MetricStatus.MISSING_LABEL, None, why)
-    report = fn(str(handoff), str(reference), meta)
+    try:
+        report = fn(str(handoff), str(reference), meta)
+    except (ValueError, OSError) as exc:
+        return metric.result(MetricStatus.ERROR, None, f"score_fn failed: {exc}")
     if not isinstance(report, dict):
         return metric.result(MetricStatus.ERROR, None, "score_fn did not return an object")
     score = report.get("score")

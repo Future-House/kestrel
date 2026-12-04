@@ -52,18 +52,16 @@ def dump_jsonable(obj: Any) -> Any:
 def write_json(path: Path, obj: Any) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(dump_jsonable(obj), indent=2, default=str)
-    if path.name.endswith(".history.json"):
-        # Readers map published history files; replace the inode rather than truncating it.
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
-            staged = Path(temp.name)
-            try:
-                temp.write(text)
-                temp.close()
-                staged.replace(path)
-            finally:
-                staged.unlink(missing_ok=True)
-    else:
-        path.write_text(text, encoding="utf-8")
+    # Keep the last complete file if a monitor deadline interrupts the write.
+    # Replacing the inode also preserves existing history readers' mappings.
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+        staged = Path(temp.name)
+        try:
+            temp.write(text)
+            temp.close()
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
     return path.stat().st_size
 
 

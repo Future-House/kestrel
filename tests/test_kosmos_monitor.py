@@ -393,7 +393,7 @@ def test_restart_from_persisted_monitor_state(tmp_path):
     fake2 = CapOnce()
     clock2 = Clock(clock1.t)
     second = _monitor(fake2, dest, clock2, max_usd=0.5, max_wall_s=1.0).run()
-    assert fake2.interrupts == []
+    assert not (fake2.usage_calls or fake2.interrupts or fake2.cancels)
     assert second["stop_requested"] is True
     assert second["wall_started_at"] == started
     assert second["kosmos_complete"] is False
@@ -413,6 +413,41 @@ def test_wall_timeout_is_incomplete_not_kosmos_complete(tmp_path):
     assert state["kosmos_complete"] is False
     assert state["final"] is True
     assert state["elapsed_s"] >= 1.0
+
+
+@pytest.mark.parametrize("phase", ["poll", "harvest"])
+def test_local_deadline_bounds_blocking_provider_calls(tmp_path, phase):
+    import time
+
+    class Slow(RecordingFake):
+        def get_conversation(self, *args, **kwargs):
+            if phase == "poll":
+                time.sleep(0.6)
+            return super().get_conversation(*args, **kwargs)
+
+        def get_project(self, *args, **kwargs):
+            if phase == "harvest":
+                time.sleep(0.6)
+            return super().get_project(*args, **kwargs)
+
+    fake = Slow()
+    mon = KosmosMonitor(
+        fake, session_id=SESSION, project_id=PROJECT, dest=tmp_path,
+        max_usd=5, max_wall_s=0.1,
+    )
+    started = time.monotonic()
+    state = mon.run()
+    assert time.monotonic() - started < 0.45
+    assert state["final"] and state["monitor_status"] == "incomplete"
+    assert state["deadline_phase"] == phase
+    assert state["harvest_partial"] is (phase == "harvest")
+    assert state["spend"]["posted_session_usd"] == 0.1
+    assert state["n_messages"] == (None if phase == "poll" else 4)
+    assert state["kosmos_complete"] is state["stop_requested"] is state["stop_confirmed"] is False
+    assert not (fake.interrupts or fake.cancels or fake.sends)
+    assert (tmp_path / "session.json").is_file() == (phase == "harvest")
+    assert not (tmp_path / "manifest.json").exists()
+    assert json.loads((tmp_path / MONITOR_STATE_NAME).read_bytes()) == state
 
 
 def test_cli_monitor_help_and_requires_paid_caps():

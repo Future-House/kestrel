@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kestrel.models.batch import BatchItem, BatchRun, GroupStats, ScalarStats
-from kestrel.models.results import AgentRunResult
+from kestrel.models.results import AgentRunResult, MetricStatus
 from kestrel.usage.aggregate import token_subtotal
 
 GROUPED_RUN_GLOB = "projects/*/experiments/*/runs/*"
@@ -141,6 +141,7 @@ def item_from_result(
     result_path: str | None = None,
     file_json_score: float | None = None,
     file_json_passed: bool | None = None,
+    file_json_status: MetricStatus | None = None,
 ) -> BatchItem:
     usage = result.usage
     tokens = usage.tokens if usage is not None else None
@@ -155,6 +156,7 @@ def item_from_result(
         mean_score=result.mean_score(),
         file_json_score=file_json_score,
         file_json_passed=file_json_passed,
+        file_json_status=file_json_status,
         cost_amount=cost,
         input_tokens=(
             float(tokens.input) if tokens is not None and tokens.input is not None else None
