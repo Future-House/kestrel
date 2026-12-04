@@ -63,7 +63,7 @@ assert reproduce_research_record(retained) == build_research_record([session], n
 
 Inspect `.kestrel/provenance-demo/private/research.json` for exact observation references, linked findings, protocol identity and hash, evidence states and hashes, the explicitly attributed annotation, and resource coverage. The preserved files under `private/artifacts/` are the exact assessed versions. `publication/methods.md` is a methods disclosure draft; `publication/summary.csv` is a supplementary table, and `publication/publication.json` contains the per-session accounting summary. `manifest.json` pins the exported file bytes, excluding itself.
 
-The example demonstrates software behavior on synthetic inputs. It does not demonstrate scientific validity, capture completeness, or DTO integration. Private DTO logs and scientific data require separate authorization.
+The example uses synthetic inputs and demonstrates the export format, not scientific validity or capture completeness.
 
 ## Scientific records and evidence
 
@@ -95,10 +95,6 @@ Use controlled storage under the existing gitignored `.kestrel/`, or an equivale
 
 Export uses the existing staged-directory helper and a final rename. Ordinary exceptions remove staging, leave no partial destination, and permit retry. Existing destinations are rejected. Use one writer per destination. Process termination may leave a temporary staging directory that needs manual removal; power-loss durability is not guaranteed. These APIs assume trusted local inputs and are not an isolation boundary against concurrent hostile filesystem changes.
 
-## Interoperability and integration boundaries
+## Export interfaces
 
-JSON is the inspectable provenance package, CSV is the supplementary table, and Markdown is the reviewable draft. Raw Pi JSONL stays with the harness. This workload needs neither a second SQLite database nor Parquet, a database server, or another trace collector. Artifact identity reuses `Finding.evidence` and `EvidenceRef`; export staging reuses `reports.study`.
-
-The existing [landscape review](../../docs/landscape.md#scientific-verification-design-references) provides the available comparison with Vibe Science, Pi Durable, Chord, OpenTelemetry, W3C PROV, Workflow Run RO-Crate, and experiment-tracking tools. It explicitly leaves Vibe Research Environment at metadata-level review. No new upstream implementation audit or standards-conformance validation is claimed here. PROV and RO-Crate exports remain deferred until a consumer requires their interchange contracts; this package does not claim conformance. OpenTelemetry remains a possible observation input rather than a source of scientific authority, and operational journals remain owned by their harnesses.
-
-The export interface is currently Python-only. Existing trajectory v1 CLI and Python interfaces remain unchanged. The new projections are versioned as `kestrel.research_record/v1` and `kestrel.research_publication/v1`; they do not change common observation or accounting schemas.
+Use `kestrel report` for a CLI export. Use `write_research_export()` in Python to attach notes or preserve selected artifact bytes. The private and aggregate JSON projections are versioned as `kestrel.research_record/v1` and `kestrel.research_publication/v1`, respectively.

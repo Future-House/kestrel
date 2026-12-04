@@ -10,8 +10,7 @@ harness::
       kestrel/pipeline.yaml   Kestrel metadata: stages, requirements, pinned sha256
       kestrel/provenance.json source, source checksums, and recorded changes
 
-This is a linear sequence of fresh-context stages. It is narrower than the open
-``kestrel.pipeline/v1`` proposal in ``docs/architecture.md``.
+See ``docs/pipelines.md`` for how to create, pin, and export the package.
 """
 
 from __future__ import annotations

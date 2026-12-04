@@ -91,7 +91,7 @@ def pending_ids(path: str | Path) -> list[str]:
 def design_view(vs: VariantSet) -> VariantSet:
     """Dev-only projection for design mode: held-out variants removed entirely.
 
-    Held-out variants must never reach whoever designs the evaluation (AGENTS.md invariant 1/9).
+    Held-out variants must not be included in the view used to design the evaluation.
     The projection also drops the approval-log-derived hints and says so in ``notes``.
     """
     dev = [v for v in vs.variants if v.split != Split.HELDOUT]

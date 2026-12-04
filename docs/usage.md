@@ -10,7 +10,7 @@ mkdir -p .kestrel
 kestrel audit --json > .kestrel/audit.json
 ```
 
-Change the example quotation's count from `32` to `33` for a failed finding. Remove the source file for `unverified`; restore both files to recover. Malformed or unavailable evidence can produce `error`. Exit code `0` means an audit was produced, even if findings failed; an invalid project exits with code `2`. Audit JSON includes local paths, identifiers, and hashes. Keep it and the assessed artifact versions in controlled storage.
+Change the example quotation's count from `32` to `33` for a failed finding. Remove the source file for `unverified`; restore both files to recover. Malformed or unavailable evidence can produce `error`. Exit code `0` means an audit was produced, even if findings failed; an invalid project exits with code `2`. Audit JSON includes local paths, identifiers, and hashes. Keep it and the assessed artifact versions in controlled storage. Kestrel reads files separately, so stop concurrent writers if the audit must describe one consistent version of the project.
 
 In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
@@ -63,9 +63,9 @@ kestrel report --out .kestrel/exports/revision-1
 
 Without paths, these commands use Pi's default session directory for the launch directory. For custom locations, supply the files explicitly. `usage` refuses to combine known forks with other sessions because copied ancestors can inflate the totals. A single fork includes its captured history. `report` writes separate per-session summaries and does not sum them.
 
-Complete totals require explicit token counts for all captured assistant messages. Cost subtotals retain their basis and currency. `usage --budget-usd` applies only to catalog-estimated assistant USD, and missing measurements can make the comparison indeterminate. This is not billing or enforcement. Audit and enclosing probe times are separate, overlapping measurements of recorded verification activity.
+Complete totals require explicit token counts for all captured assistant messages. Cost subtotals retain their basis and currency. `usage --budget-usd` applies only to catalog-estimated assistant USD, and missing measurements can make the comparison indeterminate. This is not billing or enforcement. Pi totals exclude usage attributed to tools and summaries because it can overlap assistant usage. Audit and enclosing probe times measure overlapping intervals; neither measures user-visible latency.
 
-The reader covers all branches saved in a Pi v3 file. Private outputs include paths, findings, and recorded model and tool labels, but omit raw messages and tool payloads. Observations link to source line numbers and digests. Re-run after an unterminated final line finishes. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
+The reader covers all branches saved in a Pi v3 file. Private outputs include paths, findings, and recorded model and tool labels, but omit raw messages and tool payloads. Observations link to source line numbers and digests, and the source-prefix digest covers complete lines only. Re-run after an unterminated final line finishes; a malformed complete line is rejected. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
 
 ### Claude Code and Gemini CLI session import
 
@@ -104,21 +104,6 @@ kestrel usage --opencode .kestrel/opencode.json
 ```
 
 The reader counts explicit token totals from saved `step-finish` parts and does not add the message or session totals. It accepts one session at a time because cross-session ancestry is outside its scope. Per-category counts and cost are unavailable because the export can contain default zeros. Kestrel does not install an OpenCode plugin or copy its session storage.
-
-## Testing the runtime adapters
-
-With the development install on `PATH`, run the genuine scripted-provider checks:
-
-```sh
-KESTREL_TEST_PI=1 KESTREL_TEST_PI_ACP=1 KESTREL_TEST_CLAUDE=1 \
-KESTREL_TEST_CODEX_BIN=/path/to/codex KESTREL_TEST_OPENCODE_BIN=/path/to/opencode \
-KESTREL_TEST_GEMINI_BIN=/path/to/gemini \
-  pytest tests/test_runtime_integrations.py tests/test_verification.py tests/test_trajectory.py \
-    tests/test_claude_session.py tests/test_codex_session.py tests/test_gemini_session.py \
-    tests/test_opencode_session.py
-```
-
-The checks use Pi 1.8, `pi-acp`, and Claude Code 2.1.321 on `PATH`, and the pinned Codex, Gemini CLI, and OpenCode versions above. The ACP test verifies a handshake, prompt, file write, and client feedback. Zed's discovery of `pi-acp` and `kestrel`, launch from the editor project, and UI rendering of feedback have not been verified. The Codex process check verifies hook delivery, the unavailable advisory for a patch without local target identity, and saved usage. Automatic audit and repair are unsupported until Codex establishes local target ownership.
 
 ## Reproduce and review an evaluation
 

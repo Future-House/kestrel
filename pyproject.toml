@@ -61,8 +61,6 @@ only-include = [
     "README.md",
     "LICENSE",
     "pyproject.toml",
-    "docs/architecture.md",
-    "docs/integrations.md",
     "docs/usage.md",
     "docs/pipelines.md",
     "examples/verification",

@@ -4,7 +4,7 @@ Kestrel checks scientific artifacts, accounts for recorded agent resources, and 
 
 ## Install and inspect a session
 
-Install a local release wheel with Python 3.11 or later. The `fhkestrel` distribution is not yet published.
+Kestrel requires Python 3.11 or later. The `fhkestrel` distribution is not yet published. To build a wheel from a checkout, run `uv build --wheel`; `uv` writes the wheel to `dist/`.
 
 ```sh
 uv tool install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl
@@ -49,16 +49,6 @@ The export contains per-session aggregates, a checksummed manifest, and a draft 
 
 Kestrel's built-in checks cover declared artifact properties, including quotation presence, split overlap, content identity, exact reported measurements, and expected responses to declared controls. Missing evidence is not a pass. Reports cover recorded activity only; they do not establish comprehensive scientific correctness, capture completeness, or billed expenditure. The runtime adapter does not upload records, but model-facing feedback may be sent to your agent's provider.
 
-See the [ranked integration matrix](docs/integrations.md), [usage and trust boundaries](docs/usage.md), [architecture and Python interfaces](docs/architecture.md), [scientific verification examples](examples/scientific_verification), and [provenance exports](examples/provenance). Existing [pipeline workflows](docs/pipelines.md) and evaluation commands remain available for existing projects.
+See [CLI and Python usage](docs/usage.md), [scientific verification examples](examples/scientific_verification), [provenance exports](examples/provenance), and [pipeline workflows](docs/pipelines.md).
 
-## Develop
-
-```sh
-uv venv
-uv pip install -e '.[dev,review]'
-. .venv/bin/activate
-ruff check src tests
-pytest
-```
-
-The CI workflow tests Python 3.11 and 3.12 and pulls the Docker image for isolation tests. The optional agent process checks use scripted providers; see [usage](docs/usage.md#testing-the-runtime-adapters). This repository contains an [Apache 2.0 license](LICENSE).
+Kestrel is distributed under the [Apache 2.0 license](LICENSE).
