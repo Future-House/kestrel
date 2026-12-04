@@ -1,72 +1,64 @@
 # Kestrel
 
-Kestrel helps researchers and agent developers check scientific work against explicit requirements. The Python library and CLI audit local artifacts, including those produced by other tools. An optional Pi extension observes supported file edits; a session reader summarizes recorded model usage, tool outcomes, and verification overhead. Findings name the evidence inspected and what the check can establish. An audit does not certify scientific correctness, and session usage does not establish billed spend.
+Kestrel checks scientific artifacts, accounts for recorded agent resources, and links findings to the observations that support them. It works alongside your coding agent; the agent still runs your tools and manages its own sessions.
 
-**[Usage](docs/usage.md)** · [Pipelines](docs/pipelines.md) · [Architecture](docs/architecture.md)
+## Install and inspect a session
 
-## Install
+Install a local release wheel with Python 3.11 or later. The `fhkestrel` distribution is not yet published.
 
-With Python 3.11 or later, install a locally built `fhkestrel` wheel in a fresh environment. Replace the wheel path below with the file you received or [built](#build-the-wheel).
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl
+```sh
+uv tool install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl
+kestrel init
+kestrel init --apply
 ```
 
-## Quick start
+`init` previews a user-wide Pi adapter install. `--apply` installs it without editing Pi settings. Start Pi 1.8 as usual from your research directory, then run:
 
-From a checkout, audit the synthetic citation and evaluation artifacts without an agent or credentials:
-
-```bash
-kestrel verify audit examples/verification/kestrel.verify.json
-kestrel verify audit examples/verification/kestrel.verify.json --json > audit.json
+```sh
+kestrel status
+kestrel usage
 ```
 
-The human report lists two passing checks: the quotation occurs in the supplied excerpt, and the declared development and confirmation IDs do not overlap. The JSON report records the protocol fingerprint and a SHA-256 digest for each file read. See [audit and monitoring usage](docs/usage.md#verify-scientific-work) to adapt the project or load the Pi extension, and [trajectory usage](docs/usage.md#summarize-a-saved-research-trajectory) to inspect a saved session.
+`usage` reads Pi's existing saved sessions for that launch directory. It needs no scientific protocol and can run without installing the adapter. It separates observed token counts, missing measurements, and estimated costs. Pass session paths explicitly for a custom session directory.
 
-## Replay an evaluation recipe
+## Check an artifact and review the record
 
-With the environment still active, open an empty project directory. The installed CLI copies a synthetic citation recipe from the wheel into `starter.yaml`. The example runs offline without API credentials.
+[Try the synthetic quotation example](examples/verification). From a writable copy of that directory, `kestrel audit` checks both the quotation and the declared evaluation split. Change `citation.json` to quote text absent from `source.txt`, then run it again. The quotation check fails; restoring the quotation resolves that check. Neither result establishes that the source supports a scientific conclusion.
 
-```bash
-export KESTREL_SKIP_DOTENV=1
-kestrel recipe starter
-kestrel recipe lock starter.yaml --offline --out locked.yaml
-kestrel recipe replay locked.yaml --offline --out artifact.json
-kestrel review show artifact.json
+To get that feedback during a Pi session, run `kestrel init --project --apply` from the example directory and restart Pi. Ask Pi to replace the quotation with `invented quote`, then to correct it using `source.txt`. On supported writes and edits, Kestrel records an audit and adds advice to the tool result without blocking the edit. After the session:
+
+```sh
+kestrel findings
+kestrel report --out .kestrel/exports/example
+kestrel uninstall --apply
 ```
 
-Proceed when the review reports `status: verified` and `runnable: yes`.
+The export contains per-session aggregates, a checksummed manifest, and a draft methods disclosure. Review these before sharing. Use `--private` only for a controlled local directory: that export also includes linked observations and individual findings. Removal leaves the agent's sessions and existing exports in place.
 
-```bash
-kestrel run-agent --artifact artifact.json --agent toy --out result.json
-```
+## Integrations and limits
 
-The CLI prints one `graded` task with `score=1.0` and `mean_score=1.0`. Open `result.json` in your project directory to see the answer (`contradicted`) and the task grade (`passed: true`).
+| Integration | What works | Limits |
+| --- | --- | --- |
+| Pi 1.8 | Saved v3 session import, resource accounting, linked audits, and advisory feedback on `write` and `edit`. | Genuine offline process tests. Shell-created changes need an explicit audit. |
+| Pi via `pi-acp` | Same runtime extension, with feedback sent as ACP client updates. | Genuine offline ACP exchange tested; the Zed UI and its executable environment are unverified. |
+| Claude Code 2.1.321 | Managed project-local `PostToolUse` feedback and main-thread transcript usage and provenance. | Genuine loopback repair, resume, and fork checks. Live advice is not a saved Kestrel finding. |
+| Codex 0.174.0 | Local paginated rollout import for usage and provenance, including resumed sessions. | Genuine loopback process tests. Native patch and Bash hooks fired, but the patch event did not establish a local target, so live audits and managed setup are unavailable. |
+| Gemini CLI 0.72.0 | Manually configured `AfterTool` advice for `write_file` and main-session JSONL import. | Genuine loopback repair and resume checks. Managed setup, legacy formats, and editor hosts are unverified. |
+| OpenCode 1.19.6 | Token totals from one explicitly selected session export. | Genuine loopback process and export test. No live hook, provenance export, or cost measurement. |
+| Cursor, Pi Durable, and other agents | An operator can audit local artifacts with the CLI. | No validated native integration or session import. |
 
-See [evaluation and review](docs/usage.md#reproduce-and-review-an-evaluation) to use an external designer or collect expert judgments.
+Kestrel's built-in checks cover declared artifact properties, including quotation presence, split overlap, content identity, exact reported measurements, and expected responses to declared controls. Missing evidence is not a pass. Reports cover recorded activity only; they do not establish comprehensive scientific correctness, capture completeness, or billed expenditure. The runtime adapter does not upload records, but model-facing feedback may be sent to your agent's provider.
 
-## Build the wheel
-
-Maintainers can build the installable wheel from a checkout with Python 3.11 or later. The build writes the wheel to `dist/`.
-
-```bash
-python -m pip wheel --no-deps --wheel-dir dist .
-```
+See the [ranked integration matrix](docs/integrations.md), [usage and trust boundaries](docs/usage.md), [architecture and Python interfaces](docs/architecture.md), [scientific verification examples](examples/scientific_verification), and [provenance exports](examples/provenance). Existing [pipeline workflows](docs/pipelines.md) and evaluation commands remain available for existing projects.
 
 ## Develop
 
-From a checkout, run:
-
-```bash
-python -m pip install -e ".[dev,review]"
-pytest
+```sh
+uv venv
+uv pip install -e '.[dev,review]'
+. .venv/bin/activate
 ruff check src tests
+pytest
 ```
 
-With Pi 1.8 installed, set `KESTREL_TEST_PI=1` and run `pytest tests/test_verification.py tests/test_trajectory.py` to exercise the real Pi process with a scripted local provider. These tests establish software behavior, not scientific effectiveness.
-
-## License
-
-Apache-2.0 is proposed (`LICENSE`), matching Aviary/LDP. Name, license, and authorship must be confirmed before a public release. Nothing is published automatically.
+The CI workflow tests Python 3.11 and 3.12 and pulls the Docker image for isolation tests. The optional agent process checks use scripted providers; see [usage](docs/usage.md#testing-the-runtime-adapters). This repository contains an [Apache 2.0 license](LICENSE).

@@ -1,5 +1,6 @@
 """Narrow checks over supplied local sources and declared evaluation splits."""
 
+import importlib
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Annotated
@@ -8,6 +9,7 @@ from pydantic import Field
 
 from kestrel.models.common import StrictModel
 from kestrel.verification import Result, Status, Text, Verifier
+from kestrel.verification.scientific import SCIENTIFIC
 
 
 class Quotation(StrictModel):
@@ -47,6 +49,7 @@ def _splits(inputs: Mapping[str, bytes]) -> Result:
 
 BUILTINS: Mapping[str, Verifier] = MappingProxyType(
     {
+        **SCIENTIFIC,
         "exact_quote/v1": Verifier(
             "deterministic",
             ("citation", "source"),
@@ -61,3 +64,21 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
         ),
     }
 )
+
+
+def project_registry(spec: str) -> dict[str, Verifier]:
+    """Extend built-ins from an explicitly authorized, trusted Python module."""
+    module, separator, attribute = spec.partition(":")
+    if not module or not separator or not attribute.isidentifier():
+        raise ValueError("registry must be an importable module:attribute")
+    supplied = getattr(importlib.import_module(module), attribute)
+    if not isinstance(supplied, Mapping):
+        raise ValueError("registry attribute must be a mapping")
+    registry = dict(BUILTINS)
+    for name, verifier in supplied.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(verifier, Verifier):
+            raise ValueError("registry entries must map nonempty IDs to Verifier instances")
+        if name in registry:
+            raise ValueError(f"registry cannot replace built-in verifier: {name}")
+        registry[name] = verifier
+    return registry

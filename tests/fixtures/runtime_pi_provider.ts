@@ -1,0 +1,36 @@
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+// Offline substitute drives the real Pi tool/session loop, including RPC/ACP.
+export default function (pi: ExtensionAPI) {
+  let turn = 0;
+  const actions = JSON.parse(process.env.KESTREL_FIXTURE_ACTIONS ?? "[]");
+  pi.registerProvider("kestrel-runtime-fixture", {
+    baseUrl: "http://127.0.0.1:1",
+    apiKey: "fixture",
+    api: "kestrel-runtime-fixture-api",
+    models: [{
+      id: "scripted", name: "Offline runtime fixture", reasoning: false,
+      input: ["text"], contextWindow: 32768, maxTokens: 1024,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }],
+    streamSimple(model) {
+      const stream = createAssistantMessageEventStream();
+      const index = turn++;
+      const action = actions[index];
+      const message = {
+        role: "assistant" as const, api: model.api, provider: model.provider,
+        model: model.id, timestamp: Date.now(),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        content: action ? [{ type: "toolCall" as const, id: `runtime-${index}`,
+          name: action.name, arguments: action.input }]
+          : [{ type: "text" as const, text: "Offline fixture complete." }],
+        stopReason: action ? "toolUse" as const : "stop" as const,
+      };
+      stream.push({ type: "done", reason: message.stopReason, message });
+      stream.end();
+      return stream;
+    },
+  });
+}

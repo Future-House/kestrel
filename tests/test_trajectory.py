@@ -4,6 +4,11 @@ import json
 from typer.testing import CliRunner
 
 from kestrel.cli import app
+from kestrel.integrations.pi_session import read_pi_session
+from kestrel.models.observation import Observation
+from kestrel.reports.trajectory import build_pi_trajectory
+from kestrel.usage.trajectory import summarize_pi_observations
+from kestrel.verification.trajectory import read_pi_trajectory
 
 
 def _line(entry):
@@ -32,6 +37,26 @@ def _report(session, *args):
     result = CliRunner().invoke(app, ["verify", "trajectory", str(session), *args])
     assert result.exit_code == 0, result.output
     return json.loads(result.stdout)
+
+
+def test_accounting_and_reporting_consume_same_ingested_observations(tmp_path):
+    path = _session(tmp_path, _message("a", "assistant", content="private-message"))
+    session = read_pi_session(path)
+    expected = read_pi_trajectory(path, budget_usd=0)
+    path.unlink()  # Neither consumer needs the raw session after ingestion.
+
+    assert (session.source_format, session.session_id) == ("pi_session/v3", "private-session")
+    (obs,) = session.observations
+    assert isinstance(obs, Observation)
+    assert obs.failed is None
+    assert obs.usage is not None and obs.usage.tokens.total is None
+    summary = summarize_pi_observations(session.observations, budget_usd=0)
+    report = build_pi_trajectory(session, budget_usd=0)
+    assert report == expected
+    assert report.publication.summary == summary
+    assert summary.assistant_messages == summary.assistant_messages_without_cost == 1
+    assert summary.budget_status == "indeterminate"
+    assert "private" not in report.publication.model_dump_json()
 
 
 def test_assistant_accounting_does_not_add_nested_records_or_token_subsets(tmp_path):

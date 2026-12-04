@@ -1,9 +1,9 @@
-"""Measurement controls for the synthetic DTO extraction stage."""
+"""Measurement controls for a synthetic evidence extraction stage."""
 
 import json
 
 import pytest
-from examples.dto_offline_pilot import FIXTURE_DIR, FixtureExtractor, run_fixture
+from examples.evidence_extraction import FIXTURE_DIR, FixtureExtractor, run_fixture
 
 from kestrel.execution.runner import task_input
 from kestrel.models import EvaluationArtifact, HandoffManifest, MetricStatus

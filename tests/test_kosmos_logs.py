@@ -69,7 +69,7 @@ def _usage(*, children=True):
             DumpNS(
                 execution_id=CHILD,
                 execution_type="trajectory",
-                agent="heron",
+                agent="fixture-worker",
                 cost_usd=0.2,
                 input_token_count=4,
                 completion_token_count=1,
@@ -80,7 +80,7 @@ def _usage(*, children=True):
             DumpNS(
                 execution_id=MISSING,
                 execution_type="trajectory",
-                agent="heron",
+                agent="fixture-worker",
                 cost_usd=0.0,
                 input_token_count=0,
                 completion_token_count=0,
@@ -228,7 +228,7 @@ class FakeKosmos:
         return DumpNS(
             status=status,
             task_id=tid,
-            job_name="job-futurehouse-data-analysis-heron",
+            job_name="job-fixture-extraction",
             task_summary="323",
             answer=None,
             formatted_answer=None,
@@ -398,7 +398,7 @@ def test_harvest_skips_foreign_project_usage_children(tmp_path):
                 DumpNS(
                     execution_id=FOREIGN,
                     execution_type="trajectory",
-                    agent="heron",
+                    agent="fixture-worker",
                     cost_usd=0.01,
                     input_token_count=1,
                     completion_token_count=1,
@@ -415,7 +415,7 @@ def test_harvest_skips_foreign_project_usage_children(tmp_path):
                 return DumpNS(
                     status="success",
                     task_id=tid,
-                    job_name="job-futurehouse-data-analysis-heron",
+                    job_name="job-fixture-extraction",
                     project_id="99999999-9999-9999-9999-999999999999",
                     agent_state=[],
                 )
@@ -970,7 +970,7 @@ def test_cancel_skips_usage_heron_from_other_project(tmp_path):
                 return DumpNS(
                     status="in progress",
                     task_id=tid,
-                    job_name="job-futurehouse-data-analysis-heron",
+                    job_name="job-fixture-extraction",
                     project_id="99999999-9999-9999-9999-999999999999",
                     agent_state=[],
                 )
@@ -1011,7 +1011,7 @@ def test_usd_cap_ignores_sibling_persona_usage(tmp_path):
                     DumpNS(
                         execution_id=FOREIGN,
                         execution_type="trajectory",
-                        agent="heron",
+                        agent="fixture-worker",
                         cost_usd=50.0,
                     ),
                 ],
@@ -1025,7 +1025,7 @@ def test_usd_cap_ignores_sibling_persona_usage(tmp_path):
                 return DumpNS(
                     status="success",
                     task_id=tid,
-                    job_name="job-futurehouse-data-analysis-heron",
+                    job_name="job-fixture-extraction",
                     project_id="99999999-9999-9999-9999-999999999999",
                     agent_state=[],
                 )

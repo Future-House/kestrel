@@ -99,7 +99,10 @@ def test_sibling_persona_sessions_do_not_count():
         subagent_cost_usd=50.0,
         executions=[
             DumpNS(execution_id=SESSION, execution_type="session", cost_usd=0.02, agent="aries"),
-            DumpNS(execution_id=FOREIGN, execution_type="trajectory", cost_usd=50.0, agent="heron"),
+            DumpNS(
+                execution_id=FOREIGN, execution_type="trajectory", cost_usd=50.0,
+                agent="fixture-worker",
+            ),
             DumpNS(execution_id=CHILD, execution_type="trajectory", cost_usd=0.1),
             DumpNS(execution_id=CHILD, execution_type="trajectory", cost_usd=0.1),
         ],
@@ -155,7 +158,7 @@ def test_this_project_children_count_cumulatively(tmp_path):
         execution_id=SESSION, execution_type="session", cost_usd=0.01, agent="aries"
     )
     child_rows = [
-        DumpNS(execution_id=kid, execution_type="trajectory", cost_usd=0.04, agent="heron")
+        DumpNS(execution_id=kid, execution_type="trajectory", cost_usd=0.04, agent="fixture-worker")
         for kid in KIDS
     ]
     rows = [session_row, *child_rows]
@@ -187,7 +190,7 @@ def test_this_project_children_count_cumulatively(tmp_path):
             return DumpNS(
                 status="in progress",
                 task_id=tid,
-                job_name="job-futurehouse-data-analysis-heron",
+                job_name="job-fixture-extraction",
                 project_id=PROJECT,
                 agent_state=[],
             )
@@ -326,7 +329,7 @@ def test_interrupt_http_200_is_not_stop_confirmed(tmp_path):
             return DumpNS(
                 status="in progress",
                 task_id=tid,
-                job_name="job-futurehouse-data-analysis-heron",
+                job_name="job-fixture-extraction",
                 project_id=PROJECT,
                 agent_state=[],
             )
@@ -543,8 +546,6 @@ def test_launch_is_saved_before_first_poll_and_resumes(tmp_path, monkeypatch, ex
 
 
 def test_run_agent_cli_prints_exact_receipt_before_polling(tmp_path, monkeypatch):
-    from kestrel.integrations.kosmos import kosmos_probe_artifact_path
-
     class ExitAtPoll(RecordingFake):
         def get_tasks(self, **kwargs):
             print("first poll")
@@ -555,9 +556,13 @@ def test_run_agent_cli_prints_exact_receipt_before_polling(tmp_path, monkeypatch
         KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(fake, **kw)
     )
     dest = tmp_path / "log"
+    artifact = tmp_path / "artifact.json"
+    fixture = Path(__file__).parent / "fixtures" / "kosmos_probe" / "artifact.json"
+    artifact.write_bytes(fixture.read_bytes())
+    (tmp_path / "probe.json").write_bytes(fixture.with_name("probe.json").read_bytes())
     result = CliRunner().invoke(app, [
         "run-agent", "--agent", "kosmos", "--allow-paid-api", "--max-usd", "5",
-        "--max-wall-s", "1", "--artifact", str(kosmos_probe_artifact_path()),
+        "--max-wall-s", "1", "--artifact", str(artifact),
         "--complete-log-dir", str(dest), "--out", str(tmp_path / "result.json"),
     ])
     assert result.exit_code == 9, result.output

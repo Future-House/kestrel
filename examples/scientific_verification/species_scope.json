@@ -1,0 +1,15 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Audit a fictional claim's quotation and declared species scope.",
+  "protocol": {
+    "id": "species-scope-example", "version": 1,
+    "requirements": [
+      {"id": "quotation", "obligation": "Quoted text must occur in the supplied source.", "applies_to": "relationship", "verifier": "exact_quote/v1"},
+      {"id": "species", "obligation": "Claim species must occur in the declared experimental scope.", "applies_to": "relationship", "verifier": "declared_species/v1"}
+    ]
+  },
+  "subjects": [{
+    "id": "fictional-relationship", "kind": "relationship",
+    "evidence": {"citation": "citation.json", "source": "source.txt", "claim": "claim.json", "source_context": "source_context.json"}
+  }]
+}

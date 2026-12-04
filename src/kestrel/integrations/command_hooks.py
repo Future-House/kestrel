@@ -1,0 +1,202 @@
+"""Advisory command hooks for Claude Code, Codex and Gemini CLI.
+
+Run ``python -m kestrel.integrations.command_hooks --help`` for the hook command.
+This module never installs hooks, persists transcripts, or changes tool results.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Literal
+
+from kestrel.models.observation import Observation, RecordRef
+from kestrel.verification import Project, audit
+from kestrel.verification.builtins import BUILTINS
+
+Harness = Literal["claude-code", "codex", "gemini"]
+_EVENTS = {
+    "SessionStart": "session_start",
+    "SessionEnd": "session_shutdown",
+    "PreToolUse": "tool_call",
+    "PostToolUse": "tool_result",
+    "PostToolUseFailure": "tool_result",
+    "AfterTool": "tool_result",
+    "UserPromptSubmit": "user",
+    "PreCompact": "before_compaction",
+    "PostCompact": "compaction",
+    "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop",
+    "Stop": "agent_stop",
+    "PermissionRequest": "permission_request",
+}
+_MAX_INPUT = 1_048_576
+
+
+def observe_hook(raw: bytes, *, harness: Harness) -> Observation:
+    """Project one hook delivery; the caller must retain its bytes for RecordRef.
+
+    The digest scopes identity to this exact delivery and source session. A Stop
+    hook is a completion boundary, not evidence that the session has closed.
+    Inputs, outputs, paths, and error text remain in the caller's source record.
+    """
+    event = json.loads(raw)
+    if not isinstance(event, dict):
+        raise ValueError("expected a hook object")
+    session_id = event.get("session_id")
+    kind = event.get("hook_event_name")
+    if harness not in ("claude-code", "codex", "gemini"):
+        raise ValueError("unsupported harness")
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or not isinstance(kind, str)
+        or kind not in _EVENTS
+    ):
+        raise ValueError("missing session identity or unsupported hook event")
+    digest = hashlib.sha256(raw).hexdigest()
+    tool_id = event.get("tool_use_id")
+    tool_name = event.get("tool_name")
+    failed = True if kind == "PostToolUseFailure" else False if kind == "PostToolUse" else None
+    if harness == "gemini" and kind == "AfterTool":
+        response = event.get("tool_response")
+        failed = bool(response.get("error")) if isinstance(response, dict) else None
+    return Observation(
+        id=f"{harness}:{session_id}:{digest}",
+        parent_id=None,
+        record=RecordRef(line=1, sha256=digest),
+        kind=_EVENTS[kind],
+        tool_call_id=tool_id if isinstance(tool_id, str) else None,
+        tool_name=tool_name if isinstance(tool_name, str) else None,
+        failed=failed,
+    )
+
+
+def feedback_hook(
+    raw: bytes, project_path: Path, *, harness: Harness, require_project_cwd: bool = False
+) -> tuple[Observation, dict]:
+    """Return a common observation and the harness's advisory JSON response.
+
+    Only successful structured file changes are scoped by path. Codex's hook
+    contract does not establish a local target, so it does not audit patches.
+    No shell command is parsed to guess which artifacts it changed.
+    """
+    observation = observe_hook(raw, harness=harness)
+    event = json.loads(raw)
+    post_event = "AfterTool" if harness == "gemini" else "PostToolUse"
+    if event["hook_event_name"] != post_event or observation.failed is not False:
+        return observation, {}
+    tool = observation.tool_name
+    if harness == "claude-code" and tool not in {"Write", "Edit", "MultiEdit"}:
+        return observation, {}
+    if harness == "codex" and tool != "apply_patch":
+        return observation, {}
+    if harness == "gemini" and tool != "write_file":
+        return observation, {}
+    native = observation
+    observation = native.model_copy(
+        update={
+            "kind": "verification",
+            "origin": "kestrel_reported",
+            "id": native.id + ":verification",
+            "failed": None,
+        }
+    )
+    start = time.perf_counter()
+    try:
+        if harness == "codex":
+            observation.monitor_outcome = "unavailable"
+            return observation, {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": (
+                        "Kestrel audit unavailable: Codex did not establish a local patch target."
+                    ),
+                }
+            }
+        # The project is selected by the operator, never by model/tool payloads.
+        resolved = project_path.resolve()
+        root = resolved.parent
+        tool_input = event.get("tool_input")
+        if not isinstance(tool_input, dict) or not isinstance(tool_input.get("file_path"), str):
+            raise ValueError("missing changed path")
+        cwd = Path(event["cwd"])
+        if not cwd.is_absolute():
+            raise ValueError("hook cwd must be absolute")
+        if (require_project_cwd or harness == "gemini") and (
+            resolved != project_path or not cwd.resolve().is_relative_to(root)
+        ):
+            return native, {}
+        # Match audit's lexical routing; evidence capture separately resolves
+        # symlinks and rejects paths outside the authorized project.
+        target = Path(os.path.abspath(cwd / tool_input["file_path"]))
+        if not target.is_relative_to(root):
+            return native, {}
+        if harness == "gemini":
+            display = event["tool_response"].get("returnDisplay")
+            reported_path = display.get("filePath") if isinstance(display, dict) else None
+            if (
+                not isinstance(reported_path, str)
+                or not Path(reported_path).is_absolute()
+                or Path(os.path.abspath(reported_path)) != target
+                or not target.resolve().is_relative_to(root)
+            ):
+                return native, {}
+        changed = None if target == resolved else target.relative_to(root)
+        project_path = resolved
+        project = Project.model_validate_json(project_path.read_bytes())
+        observation.audit = audit(project, root, BUILTINS, changed_path=changed)
+        observation.monitor_outcome = (
+            "checked" if observation.audit.findings else "no_matching_subject"
+        )
+        notes = [
+            f for f in observation.audit.findings if f.status not in {"passed", "not_applicable"}
+        ]
+        if not notes:
+            return observation, {}
+        message = "Kestrel verification (advisory):\n" + "\n".join(
+            f"{f.subject_id}: {f.status} — {f.detail} {f.next_action or ''}"[:400]
+            for f in notes[:5]
+        )
+        if len(notes) > 5:
+            message += f"\n{len(notes) - 5} additional findings; request a full Kestrel audit."
+    except (OSError, ValueError, KeyError, RuntimeError):
+        observation.monitor_outcome = "unavailable"
+        message = (
+            "Kestrel audit unavailable. Run `kestrel verify audit` "
+            "on the configured project to diagnose."
+        )
+    finally:
+        observation.probe_elapsed_seconds = time.perf_counter() - start
+    specific = {"additionalContext": message}
+    if harness != "gemini":
+        specific["hookEventName"] = post_event
+    return observation, {"hookSpecificOutput": specific}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--harness", choices=("claude-code", "codex", "gemini"), required=True)
+    parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--require-project-cwd", action="store_true")
+    args = parser.parse_args()
+    try:
+        raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
+        if len(raw) > _MAX_INPUT:
+            raise ValueError("hook input exceeds limit")
+        _, response = feedback_hook(
+            raw, args.project, harness=args.harness, require_project_cwd=args.require_project_cwd
+        )
+    except (ValueError, TypeError):
+        # Exit zero without exposing malformed source payloads or blocking work.
+        response = {}
+    print(json.dumps(response))
+
+
+if __name__ == "__main__":
+    main()

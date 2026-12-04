@@ -98,7 +98,7 @@ def test_reflector_only_receives_reviewed_feedback():
 
 def test_offline_loop_preserves_packages_and_checks_confirmation(tmp_path: Path):
     pytest.importorskip("gepa")
-    from examples.dto_offline_pilot.improvement import run_improvement
+    from examples.evidence_extraction.improvement import run_improvement
 
     alias = tmp_path / "alias"
     alias.symlink_to(tmp_path, target_is_directory=True)

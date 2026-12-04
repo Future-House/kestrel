@@ -1,0 +1,413 @@
+"""Synthetic research workflow through the public provenance API; no provider calls."""
+
+import hashlib
+import json
+import shutil
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from kestrel.integrations.pi_session import read_pi_session
+from kestrel.models.evidence import EvidenceRef
+from kestrel.reports.provenance import (
+    ResearchNote,
+    build_research_record,
+    observation_ref,
+    read_record_bytes,
+    reproduce_research_record,
+    write_research_export,
+)
+from kestrel.reports.trajectory import build_pi_trajectory
+from kestrel.verification import (
+    Audit,
+    Evidence,
+    Finding,
+    Requirement,
+    Status,
+)
+
+
+def line(value):
+    return json.dumps(value).encode() + b"\n"
+
+
+@pytest.fixture
+def workflow(tmp_path):
+    data = b"measurement,control\n1,0\n"
+    (tmp_path / "result.csv").write_bytes(data)
+    finding = Finding(
+        requirement=Requirement(
+            id="control",
+            obligation="Report a control",
+            applies_to="result",
+            verifier="csv/v1",
+        ),
+        subject_id="private-subject",
+        status=Status.REQUIRES_REVIEW,
+        detail="private finding; control adequacy needs review",
+        verifier_method="deterministic",
+        limitation="Checks presence, not scientific adequacy",
+        evidence={
+            "result": Evidence(
+                path="result.csv", state="read", sha256=hashlib.sha256(data).hexdigest()
+            ),
+            "protocol": Evidence(path="private-protocol.txt", state="missing"),
+        },
+    )
+    audit = Audit(
+        objective="private objective",
+        protocol_id="private-protocol",
+        protocol_version=1,
+        protocol_sha256="a" * 64,
+        changed_path="result.csv",
+        findings=[finding],
+        elapsed_seconds=0.1,
+    )
+    entries = [
+        {"type": "session", "version": 3, "id": "private-session"},
+        {
+            "type": "message",
+            "id": "a",
+            "message": {
+                "role": "assistant",
+                "content": "credential=SECRET unpublished finding",
+                "model": "private-model",
+                "usage": {"totalTokens": 12},
+            },
+        },
+        {
+            "type": "message",
+            "id": "t",
+            "parentId": "a",
+            "message": {
+                "role": "toolResult",
+                "toolName": "private-tool",
+                "toolCallId": "call",
+                "isError": False,
+            },
+        },
+        {
+            "type": "custom",
+            "customType": "kestrel.audit/v1",
+            "id": "v",
+            "parentId": "t",
+            "data": {"toolCallId": "call", "audit": audit.model_dump(mode="json")},
+        },
+    ]
+    path = tmp_path / "private-session.jsonl"
+    path.write_bytes(b"".join(map(line, entries)))
+    return path, entries
+
+
+def test_stable_refs_exact_bytes_and_changed_source(workflow, tmp_path):
+    path, entries = workflow
+    session = read_pi_session(path)
+    ref = observation_ref(session.session_id, "a")
+    assert read_record_bytes(session, ref) == line(entries[1])
+    with path.open("ab") as stream:
+        stream.write(line({"type": "message", "id": "b", "message": {"role": "user"}}))
+    assert read_record_bytes(session, ref) == line(entries[1])
+    moved = tmp_path / "moved.jsonl"
+    path.rename(moved)
+    assert observation_ref(read_pi_session(moved).session_id, "a") == ref
+    with pytest.raises(FileNotFoundError):
+        read_record_bytes(session, ref)
+    moved.write_bytes(line(entries[0]) + line({**entries[1], "message": {"role": "user"}}))
+    with pytest.raises(ValueError, match="changed"):
+        read_record_bytes(replace(session, source_path=str(moved)), ref)
+    with pytest.raises(ValueError, match="unknown"):
+        read_record_bytes(session, "other")
+
+
+def test_reconstruct_history_and_trace_statistics(workflow):
+    path, _ = workflow
+    session = read_pi_session(path)
+    ref = observation_ref(session.session_id, "v")
+    notes = [
+        ResearchNote(id="h1", kind="hypothesis", origin="human_annotation", text="Test control"),
+        ResearchNote(
+            id="h2",
+            kind="negative_result",
+            origin="agent_reported",
+            text="No supported effect",
+            revises="h1",
+            observation_refs=[ref],
+        ),
+    ]
+    record = build_research_record([session], notes=notes)
+    assert record == build_research_record([read_pi_session(path)], notes=notes)
+    (finding,) = record["findings"]
+    assert finding["observation_ref"] == ref
+    assert finding["protocol"] == {"id": "private-protocol", "version": 1, "sha256": "a" * 64}
+    assert finding["evidence"]["protocol"]["state"] == "missing"
+    assert record["notes"][1]["origin"] == "agent_reported"
+    (summary,) = record["summaries"]
+    expected = build_pi_trajectory(session).publication.summary.model_dump(mode="json")
+    assert summary["summary"] == expected
+    assert summary["summary"]["tool_results"] == sum(
+        obs["kind"] == "tool_result"
+        for obs in record["observations"]
+        if obs["ref"] in summary["observation_refs"]
+    )
+    assert summary["summary"]["finding_counts"] == {"requires_review": 1}
+    assert summary["summary"]["provider_reported_usd_subtotal"] is None
+
+
+def test_cross_session_identity_duplicates_and_conflicts(workflow, tmp_path):
+    path, entries = workflow
+    first = read_pi_session(path)
+    assert build_research_record([first, first]) == build_research_record([first])
+    other = tmp_path / "other.jsonl"
+    other.write_bytes(b"".join(map(line, [{**entries[0], "id": "other"}, *entries[1:]])))
+    second = read_pi_session(other)
+    record = build_research_record([second, first])
+    assert record == build_research_record([first, second])
+    refs = [obs["ref"] for obs in record["observations"]]
+    assert len(refs) == len(set(refs)) == 6
+    assert len(record["summaries"]) == 2  # No independent cross-session accounting.
+    with pytest.raises(ValueError, match="conflicting snapshots"):
+        build_research_record([first, replace(first, source_prefix_sha256="different")])
+    with pytest.raises(ValueError, match="deduplicated"):
+        build_research_record([replace(first, observations=first.observations * 2)])
+    assert observation_ref("a/b", "c") != observation_ref("a", "b/c")
+
+
+def test_interrupted_session_and_duplicate_replay(workflow):
+    path, entries = workflow
+    baseline = build_research_record([read_pi_session(path)])
+    tail = line({"type": "message", "id": "next", "message": {"role": "user"}})
+    with path.open("ab") as stream:
+        stream.write(line(entries[-1]))  # Exact duplicate does not inflate findings.
+        stream.write(tail[:10])
+    interrupted = build_research_record([read_pi_session(path)])
+    assert interrupted["sources"][0]["ignored_partial_tail"] is True
+    assert interrupted["summaries"] == baseline["summaries"]
+    with path.open("ab") as stream:
+        stream.write(tail[10:])
+    recovered = build_research_record([read_pi_session(path)])
+    assert len(recovered["observations"]) == 4
+    assert len(recovered["findings"]) == 1
+
+
+@pytest.mark.parametrize(
+    "note,match",
+    [
+        (
+            ResearchNote(
+                id="x",
+                kind="decision",
+                origin="human_annotation",
+                text="x",
+                observation_refs=["absent"],
+            ),
+            "unavailable observation",
+        ),
+        (
+            ResearchNote(
+                id="x", kind="decision", origin="human_annotation", text="x", revises="absent"
+            ),
+            "earlier supplied note",
+        ),
+        (
+            ResearchNote(id="x", kind="decision", origin="model_assisted", text="x"),
+            "declared method",
+        ),
+    ],
+)
+def test_reject_unsupported_note_links(workflow, note, match):
+    with pytest.raises(ValueError, match=match):
+        build_research_record([read_pi_session(workflow[0])], notes=[note])
+
+
+def test_private_and_public_exports_are_distinct(workflow, tmp_path):
+    session = read_pi_session(workflow[0])
+    note = ResearchNote(
+        id="private-note",
+        kind="intervention",
+        origin="human_annotation",
+        text="private person",
+        evidence=[EvidenceRef(uri="file:///private", sha256="sha256:" + "b" * 64)],
+    )
+    public = write_research_export([session], tmp_path / "public", notes=[note])
+    public_text = "\n".join(p.read_text() for p in public.iterdir())
+    for secret in ("private", "SECRET", "unpublished", "result.csv", str(tmp_path)):
+        # The manifest's privacy flag is not private research content.
+        assert secret not in public_text.replace('"private": false', "")
+    assert not (public / "research.json").exists()
+    private = write_research_export([session], tmp_path / "private", notes=[note], private=True)
+    record = json.loads((private / "research.json").read_text())
+    assert "private finding" in json.dumps(record)
+    assert "SECRET" not in json.dumps(record)  # Raw message bodies stay in the harness log.
+    assert record["artifacts"][0]["state"] == "not_requested"
+    assert json.loads((private / "publication.json").read_text()) == json.loads(
+        (public / "publication.json").read_text()
+    )
+    for directory in (public, private):
+        manifest = json.loads((directory / "manifest.json").read_text())
+        for name, expected in manifest["files"].items():
+            assert hashlib.sha256((directory / name).read_bytes()).hexdigest() == expected
+    assert "assistant_messages" in (public / "summary.csv").read_text()
+    assert "disclosure draft" in (public / "methods.md").read_text()
+    assert private.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize(
+    "change,state",
+    [
+        ("same", "preserved"),
+        ("changed", "version_unavailable"),
+        ("missing", "missing"),
+        ("limit", "size_limit"),
+    ],
+)
+def test_preserve_only_assessed_version(workflow, tmp_path, change, state):
+    session = read_pi_session(workflow[0])
+    artifact = tmp_path / "result.csv"
+    original = artifact.read_bytes()
+    if change == "changed":
+        artifact.write_bytes(b"different")
+    elif change == "missing":
+        artifact.unlink()
+    out = write_research_export(
+        [session],
+        tmp_path / "export",
+        private=True,
+        artifact_root=tmp_path,
+        preserve_paths=["result.csv"],
+        max_artifact_bytes=1 if change == "limit" else 1024,
+    )
+    (entry,) = json.loads((out / "research.json").read_text())["artifacts"]
+    assert entry["state"] == state
+    if state == "preserved":
+        artifact.unlink()
+        assert (out / entry["preserved"]).read_bytes() == original
+    else:
+        assert entry["preserved"] is None
+        assert not (out / "artifacts").exists()
+
+
+def test_boundaries_and_retry_after_interrupted_export(workflow, tmp_path, monkeypatch):
+    session = read_pi_session(workflow[0])
+    destination = tmp_path / "export"
+    original = type(destination).write_text
+
+    def interrupt(self, *args, **kwargs):
+        if self.name == "methods.md":
+            raise RuntimeError("simulated interruption")
+        return original(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(destination), "write_text", interrupt)
+        with pytest.raises(RuntimeError, match="interruption"):
+            write_research_export([session], destination)
+    assert not destination.exists()
+    assert type(destination).write_text is original
+    write_research_export([session], destination)
+    with pytest.raises(FileExistsError):
+        write_research_export([session], destination)
+    with pytest.raises(ValueError, match="private=True"):
+        write_research_export([session], tmp_path / "bad", preserve_paths=["result.csv"])
+    with pytest.raises(ValueError, match="unassessed"):
+        write_research_export(
+            [session],
+            tmp_path / "bad",
+            private=True,
+            artifact_root=tmp_path,
+            preserve_paths=["secret.env"],
+        )
+    assert not (tmp_path / "bad").exists()
+
+
+def test_reproduction_without_raw_log_rejects_bad_attribution(workflow, tmp_path):
+    session = read_pi_session(workflow[0])
+    out = write_research_export([session], tmp_path / "export", private=True)
+    retained = json.loads((out / "research.json").read_text())
+    workflow[0].unlink()
+    rebuilt = reproduce_research_record(retained)
+    assert rebuilt == {key: value for key, value in retained.items() if key != "artifacts"}
+    retained["summaries"][0]["summary"]["tool_results"] = 999
+    assert reproduce_research_record(retained)["summaries"][0]["summary"]["tool_results"] == 1
+    retained["summaries"][0]["observation_refs"].pop()
+    with pytest.raises(ValueError, match="unattributed"):
+        reproduce_research_record(retained)
+    retained["method"] = "unknown/v2"
+    with pytest.raises(ValueError, match="unsupported"):
+        reproduce_research_record(retained)
+
+
+def test_preserved_content_is_deduplicated_within_byte_limit(workflow, tmp_path):
+    session = read_pi_session(workflow[0])
+    data = (tmp_path / "result.csv").read_bytes()
+    (tmp_path / "alias.csv").write_bytes(data)
+    finding = session.observations[-1].audit.findings[0]
+    finding.evidence["alias"] = finding.evidence["result"].model_copy(update={"path": "alias.csv"})
+    out = write_research_export(
+        [session],
+        tmp_path / "export",
+        private=True,
+        artifact_root=tmp_path,
+        preserve_paths=["alias.csv", "result.csv"],
+        max_artifact_bytes=len(data),
+    )
+    artifacts = json.loads((out / "research.json").read_text())["artifacts"]
+    assert [a["state"] for a in artifacts] == ["preserved", "preserved"]
+    assert len(list((out / "artifacts").iterdir())) == 1
+
+
+def test_assessed_version_history_preserves_only_available_bytes(workflow, tmp_path):
+    path, entries = workflow
+    old = entries[-1]["data"]["audit"]["findings"][0]["evidence"]["result"]["sha256"]
+    data = b"measurement,control\n2,0\n"
+    (tmp_path / "result.csv").write_bytes(data)
+    new_audit = json.loads(json.dumps(entries[-1]))
+    new_audit["id"] = "v2"
+    new_audit["parentId"] = "v"
+    new_audit["data"]["audit"]["findings"][0]["evidence"]["result"]["sha256"] = hashlib.sha256(
+        data
+    ).hexdigest()
+    with path.open("ab") as stream:
+        stream.write(line(new_audit))
+    out = write_research_export(
+        [read_pi_session(path)],
+        tmp_path / "export",
+        private=True,
+        artifact_root=tmp_path,
+        preserve_paths=["result.csv"],
+    )
+    record = json.loads((out / "research.json").read_text())
+    assert len(record["findings"]) == 2
+    receipts = {a["sha256"]: a for a in record["artifacts"]}
+    assert receipts[old]["state"] == "version_unavailable"
+    assert receipts[hashlib.sha256(data).hexdigest()]["state"] == "preserved"
+
+
+def test_documented_synthetic_demonstration(tmp_path, monkeypatch):
+    repository = Path(__file__).resolve().parents[1]
+    documentation = (repository / "examples/provenance/README.md").read_text()
+    code = documentation.split("```python\n", 1)[1].split("```", 1)[0]
+    shutil.copytree(repository / "examples/verification", tmp_path / "examples/verification")
+    monkeypatch.chdir(tmp_path)
+    exec(compile(code, "examples/provenance/README.md", "exec"), {})
+    demo = tmp_path / ".kestrel/provenance-demo"
+    private = json.loads((demo / "private/research.json").read_text())
+    assert len(private["findings"]) == 2
+    assert all(a["state"] == "preserved" for a in private["artifacts"])
+    assert len(private["observations"]) == 3
+    assert not (demo / "publication/research.json").exists()
+
+
+def test_symlink_escape_is_rejected(workflow, tmp_path):
+    session = read_pi_session(workflow[0])
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "result.csv").symlink_to(tmp_path / "result.csv")
+    with pytest.raises(ValueError, match="outside"):
+        write_research_export(
+            [session],
+            tmp_path / "bad",
+            private=True,
+            artifact_root=root,
+            preserve_paths=["result.csv"],
+        )
+    assert not (tmp_path / "bad").exists()

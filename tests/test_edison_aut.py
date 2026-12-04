@@ -110,7 +110,7 @@ def _agent(fake, **kw):
 
 def test_job_name_aliases_and_custom_pass_through():
     assert resolve_job_name("LITERATURE") == "job-futurehouse-paperqa3"
-    assert resolve_job_name("job-futurehouse-data-analysis-heron-dpev2").endswith("dpev2")
+    assert resolve_job_name("job-fixture-extraction-v2").endswith("v2")
 
 
 def test_resolve_agent_edison_needs_client_or_allow_paid():
@@ -346,10 +346,10 @@ def test_report_lists_opt_in_ratio_under_resource_use():
 def test_heron_task_maps_summary_not_nested_state():
     resp = SimpleNamespace(
         status="success",
-        job_name="job-futurehouse-data-analysis-heron",
+        job_name="job-fixture-extraction",
         answer=None,
         formatted_answer=None,
-        task_summary="short heron summary",
+        task_summary="short fixture summary",
         task_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
         project_id="dddddddd-dddd-dddd-dddd-dddddddddddd",
         session_id=None,
@@ -359,7 +359,7 @@ def test_heron_task_maps_summary_not_nested_state():
         environment_frame={"state": {"state": {"answer": "long nested"}}},
     )
     mapped = response_from_edison_task(resp)
-    assert mapped.answer == "short heron summary"
+    assert mapped.answer == "short fixture summary"
     assert mapped.tool_calls == []
     assert mapped.metadata["trace_fetched"] is True
     assert mapped.metadata["agent_state_len"] == 3

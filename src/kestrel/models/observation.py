@@ -1,0 +1,46 @@
+"""Common observations and source identity for saved research sessions."""
+
+from dataclasses import dataclass
+from typing import Literal
+
+from kestrel.models.common import StrictModel
+from kestrel.models.usage import UsageSnapshot
+from kestrel.verification import Audit
+
+
+class RecordRef(StrictModel):
+    line: int
+    sha256: str
+
+
+class Observation(StrictModel):
+    id: str
+    parent_id: str | None
+    record: RecordRef
+    origin: Literal["harness_recorded", "kestrel_reported"] = "harness_recorded"
+    kind: str
+    recorded_at: str | None = None
+    usage: UsageSnapshot | None = None
+    thinking_level: str | None = None
+    tool_name: str | None = None
+    tool_call_id: str | None = None
+    tool_result_id: str | None = None
+    failed: bool | None = None
+    excluded_usage: bool = False
+    audit: Audit | None = None
+    monitor_outcome: Literal["checked", "no_matching_subject", "unavailable"] | None = None
+    probe_elapsed_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class ObservedSession:
+    """In-memory ingestion result; the original session remains the source of record."""
+
+    source_format: str
+    session_id: str
+    source_path: str
+    source_prefix_sha256: str
+    complete_lines: int
+    ignored_partial_tail: bool
+    observations: list[Observation]
+    has_parent_session: bool = False

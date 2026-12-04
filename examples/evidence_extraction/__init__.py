@@ -1,4 +1,4 @@
-"""Run the synthetic DTO extraction case through Kestrel's offline stage loop."""
+"""Run a synthetic evidence extraction case through Kestrel's offline stage loop."""
 
 from __future__ import annotations
 
