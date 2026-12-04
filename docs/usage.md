@@ -38,6 +38,8 @@ kestrel verify trajectory /path/to/session.jsonl --publication > resource-summar
 
 The reader covers all branches saved in one Pi v3 file. The private projection includes evidence paths, findings, and recorded model and tool labels but omits raw messages and tool payloads. Each observation links to its source line and hash. Re-run after an unterminated final line finishes. Do not add totals from files that share ancestors without resolving their overlap.
 
+In Python, pass a `Path` to `kestrel.integrations.pi_session.read_pi_session()` to inspect the observations without building a report. Pass the result to `kestrel.reports.trajectory.build_pi_trajectory()` for the same private and aggregate formats as the CLI.
+
 Assistant token totals are unavailable if any assistant message lacks an explicit total. Cost subtotals separate known catalog estimates from provider-reported amounts, retaining explicitly reported zero. The advisory budget compares their sum: `above` means the known subtotal exceeds it, `within_assistant_scope` requires a known cost for every assistant message, and `indeterminate` marks other cases. This is not billed spend or a budget guard. Separate audit and enclosing probe times describe recorded verification activity, not the added wall time a researcher experienced.
 
 The publication projection keeps aggregate counts, scoped measurements, coverage, and the source fingerprint. Review disclosure even for aggregates. Keep private projections and source logs under access control.

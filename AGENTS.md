@@ -1,6 +1,6 @@
 # Kestrel
 
-Base independent work on freshly fetched `origin/master`. Preserve the published branch for work on an existing PR. Follow the shared workspace `AGENTS.md` when present.
+Base independent work on freshly fetched `origin/master`. Preserve the published branch for work on an existing PR. Follow the shared workspace `AGENTS.md` when present. Use [implementation boundaries](docs/implementation-boundaries.md) to identify owned paths and request changes to shared contracts.
 
 Kestrel verifies scientific work through the CLI and Python library. Keep requirements, evidence, findings, grades, and judgments distinct. Preserve versioned records and historical replay. Do not add a harness, UI, or workflow engine. Keep domain prompts, identifiers, data, and graders in the consuming workspace. Use the CLI or public Python API for workflows and standalone synthetic fixtures in the tests. Paper and query bodies, private logs, and unpublished evidence belong in controlled storage or gitignored `.kestrel/`.
 
