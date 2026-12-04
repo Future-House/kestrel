@@ -577,12 +577,17 @@ def harvest_kosmos_session(
     history_sample_n: int = 0,
     cancel_attempts: list[dict[str, Any]] | None = None,
     extra_manifest: dict[str, Any] | None = None,
+    get_only: bool = False,
 ) -> dict[str, Any]:
     """GET session/usage/conversation/tasks/files and write verbatim JSON under ``dest``.
 
     Child ``get_task`` defaults to last state (``history=False``, ``verbose=True``).
     ``history=True`` for every child is opt-in and must not be used on 346-heron trees.
+    ``get_only`` requires a project and omits the POST-backed project storage search
+    and trajectory lookups for IDs not returned by the project task list.
     """
+    if get_only and not project_id:
+        raise ValueError("GET-only Kosmos harvest requires a project_id")
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     errors: list[dict[str, Any]] = []
@@ -648,7 +653,7 @@ def harvest_kosmos_session(
     seen_ids: dict[str, None] = {}
     for row in exec_rows:
         eid = row.get("execution_id")
-        if eid:
+        if eid and not get_only:
             seen_ids[eid] = None
 
     project_task_ids: list[str] = []
@@ -662,7 +667,8 @@ def harvest_kosmos_session(
             tid = _row_task_id(trow)
             if tid and _payload_project_id(trow) in (None, project_id):
                 project_task_ids.append(tid)
-                seen_ids.setdefault(tid, None)
+                if not get_only or tid != session_id:
+                    seen_ids.setdefault(tid, None)
         disc_fn = getattr(client, "list_discoveries_for_project", None)
         dcode, discs, derr = _call("list_discoveries_for_project", disc_fn, uuid_or_str(project_id))
         status_codes["discoveries"] = dcode or None
@@ -726,13 +732,16 @@ def harvest_kosmos_session(
                 if hslen is not None:
                     state_lens[f"{eid}#history"] = hslen
 
-    child_ids = [eid for eid in exec_child_ids if eid not in foreign_ids]
+    child_ids = [
+        eid for eid in exec_child_ids
+        if eid not in foreign_ids and (not get_only or eid in seen_ids)
+    ]
     union_ids = [eid for eid in seen_ids if eid != session_id and eid not in foreign_ids]
     status_codes["trajectories"] = traj_status
 
     n_project_files = 0
     n_project_bodies = 0
-    if project_id:
+    if project_id and not get_only:
         scode, srows, serrs = _page_project_search(client, project_id)
         status_codes["project_search"] = scode or None
         errors.extend(serrs)
@@ -791,6 +800,7 @@ def harvest_kosmos_session(
         "persona_id": persona_id,
         "job_name": job_name,
         "status_codes": status_codes,
+        "get_only": get_only,
         "n_messages": len(msgs),
         "n_executions": len(exec_rows),
         "n_trajectories_fetched": n_traj_ok,

@@ -313,6 +313,23 @@ def test_harvest_writes_files_and_records_404(tmp_path):
     assert "print(17*19)" in raw
 
 
+def test_get_only_harvest_uses_project_tasks_without_project_storage_search(tmp_path):
+    fake = FakeKosmos()
+    with pytest.raises(ValueError, match="requires a project_id"):
+        harvest_kosmos_session(fake, tmp_path / "invalid", session_id=SESSION, get_only=True)
+    assert not (tmp_path / "invalid").exists()
+    dest = tmp_path / "read-only"
+    manifest = harvest_kosmos_session(
+        fake, dest, session_id=SESSION, project_id=PROJECT, get_only=True
+    )
+    assert manifest["get_only"] is True
+    assert CHILD in manifest["union_task_ids"]
+    assert MISSING not in manifest["union_task_ids"]
+    assert not (dest / "files/project_search.json").exists()
+    assert not any(e["id"] in (SESSION, MISSING) and e["op"] == "get_task"
+                   for e in manifest["errors"])
+
+
 def test_harvest_follows_conversation_cursors_and_deduplicates(tmp_path):
     def msg(mid, text):
         return {"message_id": mid, "role": "assistant", "content": text}
