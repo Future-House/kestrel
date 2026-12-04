@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 # Verify name, license, and authorship before any public release. Do not publish automatically.
 name = "fhkestrel"
 version = "0.1.0.dev0"
-description = "Scientific artifact verification and research trajectory analysis."
+description = "Scientific artifact verification, resource accounting, and research provenance."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -62,10 +62,11 @@ only-include = [
     "LICENSE",
     "pyproject.toml",
     "docs/architecture.md",
-    "docs/implementation-boundaries.md",
     "docs/usage.md",
     "docs/pipelines.md",
     "examples/verification",
+    "examples/scientific_verification",
+    "examples/provenance",
     "examples/pipelines/table-profile",
 ]
 

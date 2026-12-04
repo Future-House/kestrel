@@ -2,65 +2,78 @@
 
 ## Verify scientific work
 
-Copy [`examples/verification/`](../examples/verification/) into a directory you control. In `kestrel.verify.json`, set the objective, requirements, and subjects for your study. A requirement applies to every subject with its `applies_to` kind. Evidence paths are relative to the manifest and must resolve within its directory. Kestrel reads regular files of up to 1 MiB; use a manifest you trust to select the right files.
+Copy [the verification example](../examples/verification) into a directory you control. In `kestrel.verify.json`, set the objective, requirements, and subjects for your study. A requirement applies to every subject with its `applies_to` kind. Evidence paths must resolve within the manifest directory. Kestrel reads regular files up to 1 MiB; review the manifest to ensure it selects the intended evidence.
 
-| Verifier | Evidence roles | Meaning of a pass |
-|---|---|---|
-| `exact_quote/v1` | `citation`: JSON with a `quote` string. `source`: UTF-8 text. | The exact text occurs in the supplied source. Source identity, context, and entailment are separate questions. |
-| `split_disjoint/v1` | `splits`: JSON with nonempty `development` and `confirmation` arrays of string IDs. | No exact ID occurs in both arrays. Aliases, near duplicates, and prior exposure are outside this check. |
-
-```bash
-kestrel verify audit kestrel.verify.json
-kestrel verify audit kestrel.verify.json --json > audit.json
+```sh
+kestrel audit
+mkdir -p .kestrel
+kestrel audit --json > .kestrel/audit.json
 ```
 
-Change the example citation's count from `32` to `33` to obtain a failed finding. Remove the source file to obtain `unverified`; restore both files to recover. Unavailable or malformed evidence is `error`. Exit code `0` means an audit report was produced, even if findings failed; invalid projects exit with code `2`. Keep the JSON and the assessed versions of the evidence together for reproduction. Audit JSON includes local evidence paths, identifiers, and hashes; review it before sharing.
+Change the example quotation's count from `32` to `33` for a failed finding. Remove the source file for `unverified`; restore both files to recover. Malformed or unavailable evidence can produce `error`. Exit code `0` means an audit was produced, even if findings failed; an invalid project exits with code `2`. Audit JSON includes local paths, identifiers, and hashes. Keep it and the assessed artifact versions in controlled storage.
 
-In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. Register custom code in a trusted Python caller; the JSON manifest cannot import it. The CLI uses the built-in registry.
+In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
-### Monitor Pi writes
+## Monitor Pi writes
 
-With Pi 1.8 and `kestrel` on the same `PATH`, load the trusted, bundled extension for one session:
+With Pi 1.8 and `kestrel` on the same `PATH`, run `kestrel init --project` in the study directory to preview approval, then repeat with `--apply` and restart Pi. Approval follows the manifest's absolute path, not its contents. It still requires Pi project trust. Installing without `--project` grants no manifest approvals. After upgrading the wheel, run `kestrel init --apply` to update the managed copy while retaining approvals. `kestrel uninstall --apply` removes the managed adapter and all approvals, leaving logs and other settings in place. A modified or unmanaged extension is left untouched.
 
-```bash
-pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json
+A successful Pi `write` or `edit` triggers a scoped audit if a subject declares the target. A manifest edit triggers a full audit. The extension saves the outcome and appends bounded advisory text to the tool result. Shell writes and other tools may escape observation; run `/kestrel-verify` in Pi or `kestrel audit` afterward. To configure one session instead of installing, use `pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json`. The explicit flag or `KESTREL_PROJECT` overrides manifest discovery.
+
+Feedback can contain evidence details visible to your provider. Configure it only when that disclosure is authorized. The extension runs with Pi's permissions; it does not enforce requirements, isolate tools, or redact raw sessions. Kestrel leaves the agent's capture and retention policy unchanged. Use controlled storage for logs and private exports. `.kestrel/` is ignored in this repository; other repositories need their own ignore rules.
+
+## Summarize saved research activity
+
+```sh
+kestrel usage
+kestrel usage /path/to/session.jsonl --budget-usd 3
+kestrel findings
+kestrel report --out .kestrel/exports/revision-1
 ```
 
-The extension checks subjects that declare the target of a successful Pi `write` or `edit`. It records scoped outcomes in the session and adds feedback to the tool result. That feedback enters model context; use this mode only when the selected provider may see the diagnostic labels. No installation into Pi's configuration is needed. Omit `-e` and `--kestrel-project` in subsequent sessions to stop loading the extension. Shell writes, path aliases, and other tools may escape observation; run a full audit afterward.
+Without paths, these commands use Pi's default session directory for the launch directory. For custom locations, supply the files explicitly. `usage` refuses to combine known forks with other sessions because copied ancestors can inflate the totals. A single fork includes its captured history. `report` writes separate per-session summaries and does not sum them.
 
-### Summarize a saved research trajectory
+Complete totals require explicit token counts for all captured assistant messages. Cost subtotals retain their basis and currency. `usage --budget-usd` applies only to catalog-estimated assistant USD, and missing measurements can make the comparison indeterminate. This is not billing or enforcement. Audit and enclosing probe times are separate, overlapping measurements of recorded verification activity.
 
-```bash
-kestrel verify trajectory /path/to/session.jsonl --budget-usd 3
-kestrel verify trajectory /path/to/session.jsonl --json > trajectory.json
-kestrel verify trajectory /path/to/session.jsonl --publication > resource-summary.json
+The reader covers all branches saved in a Pi v3 file. Private outputs include paths, findings, and recorded model and tool labels, but omit raw messages and tool payloads. Observations link to source line numbers and digests. Re-run after an unterminated final line finishes. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
+
+## Testing the runtime adapters
+
+With the development install on `PATH`, run the genuine scripted-provider checks:
+
+```sh
+KESTREL_TEST_PI=1 KESTREL_TEST_PI_ACP=1 KESTREL_TEST_CLAUDE=1 \
+  pytest tests/test_runtime_integrations.py tests/test_verification.py tests/test_trajectory.py
 ```
 
-The reader covers all branches saved in one Pi v3 file. The private projection includes evidence paths, findings, and recorded model and tool labels but omits raw messages and tool payloads. Each observation links to its source line and hash. Re-run after an unterminated final line finishes. Do not add totals from files that share ancestors without resolving their overlap.
-
-In Python, pass a `Path` to `kestrel.integrations.pi_session.read_pi_session()` to inspect the observations without building a report. Pass the result to `kestrel.reports.trajectory.build_pi_trajectory()` for the same private and aggregate formats as the CLI.
-
-Assistant token totals are unavailable if any assistant message lacks an explicit total. Cost subtotals separate known catalog estimates from provider-reported amounts, retaining explicitly reported zero. The advisory budget compares their sum: `above` means the known subtotal exceeds it, `within_assistant_scope` requires a known cost for every assistant message, and `indeterminate` marks other cases. This is not billed spend or a budget guard. Separate audit and enclosing probe times describe recorded verification activity, not the added wall time a researcher experienced.
-
-The publication projection keeps aggregate counts, scoped measurements, coverage, and the source fingerprint. Review disclosure even for aggregates. Keep private projections and source logs under access control.
+These checks require Pi 1.8, `pi-acp`, and Claude Code on `PATH`. The ACP test verifies a handshake, prompt, file write, and client feedback; it does not exercise Zed UI startup or rendering. Claude Code can invoke `python -m kestrel.integrations.command_hooks --harness claude-code --project /absolute/path/kestrel.verify.json` from its `PostToolUse` hook using a Python interpreter with Kestrel installed. Register the `Write|Edit|MultiEdit` matcher in trusted Claude settings. The hook returns advisory `additionalContext` and does not save its observation. Codex has no validated installation or runtime path.
 
 ## Reproduce and review an evaluation
 
-The [starter recipe](../README.md#replay-an-evaluation-recipe) demonstrates offline lock, replay, and grading. Docker-backed Python recipe steps use a trusted Python image, a cleared environment, and a one-process limit, so transforms that need threads or subprocesses are not supported by that backend. To use an external designer with a study suite, put the replayed artifact at `<imports-dir>/recipe/<case-id>/artifact.json` and select `kestrel bench run --designer recipe-import --imports-dir <imports-dir> --suite <suite>`. Lock source revisions, graders, and comparison criteria before observing confirmation results. Use the development split for iteration and provide confirmation inputs only to the confirmatory run.
+Existing evaluation commands remain available by name. The synthetic recipe and toy grader run offline in an empty directory:
 
-Install the `review` extra (`fhkestrel[review]`) for workbook export and import. For a stored run, prepare a versioned rubric and a separate evidence selection when including additional files. Paths in that selection are relative to `--runs-dir`. Export a workbook, fill in `review.xlsx`, then preview and confirm with the digest returned by the preview:
+```sh
+export KESTREL_SKIP_DOTENV=1
+kestrel recipe starter
+kestrel recipe lock starter.yaml --offline --out locked.yaml
+kestrel recipe replay locked.yaml --offline --out artifact.json
+kestrel review show artifact.json
+kestrel run-agent --artifact artifact.json --agent toy --out result.json
+```
 
-```bash
+Docker-backed Python recipe steps use a trusted Python image, a cleared environment, and a one-process limit. Transforms that need threads or subprocesses are not supported by that backend. For an external designer, put the replayed artifact at `<imports-dir>/recipe/<case-id>/artifact.json`, then use `kestrel bench run --designer recipe-import --imports-dir <imports-dir> --suite <suite>`. Lock source revisions, graders, and comparison rules before observing confirmation results. Keep confirmation inputs out of development runs.
+
+Install the `review` extra for workbook export and import. Prepare a versioned rubric and, when including additional files, a separate evidence selection relative to `--runs-dir`. Export and fill in the workbook, then preview and confirm with the digest returned by the preview:
+
+```sh
 kestrel review export "$RUN_ID" --rubric rubric.json --runs-dir results --out review.zip
 kestrel review import review.xlsx --runs-dir results
 kestrel review import review.xlsx --runs-dir results --confirm "$CONFIRMATION"
 kestrel review summary "$STUDY" "$RUBRIC_VERSION" --runs-dir results
 ```
 
-A package may contain study content. Inspect it before sending it to reviewers. HTML attachments use a neutral extension by default; opt in with `--allow-html` only for trusted files. For frozen retrospective comparisons, use `review export-comparison` and, when registered, inspect `review coverage` before outcome judging. `review judge-prompts` exposes the inputs for model review; `review judge --replay` uses recorded responses. Live judging requires explicit authorization, a model, and USD and wall-time caps. Treat model scores as method-specific assessments and report agreement with independent reviewers separately.
+Inspect review packages before sending them to reviewers. HTML attachments use a neutral extension by default; opt in with `--allow-html` only for trusted files. For retrospective comparisons, inspect `review coverage` before outcome judging. `review judge-prompts` exposes inputs for model review, and `review judge --replay` uses recorded responses. Live judging requires prior authorization and a model, USD cap, and wall-time cap. Report model scores separately from independent reviewer judgments.
 
 ## Read existing run records
 
-Use `kestrel.models.run.load_bench_run()` to validate decoded `run.json` and `kestrel.api.store.RunStore` to open saved runs and artifacts. `kestrel.api.usage.UsageStore` projects saved measurements; `kestrel.api.run_review.run_review()` links saved execution and evidence records and may include excerpts. Keep those projections private unless their contents are cleared. See [Pipeline packages](pipelines.md) for existing stage execution and recovery commands.
-
-The removed `kestrel serve` and chat schemas have no HTTP replacement. Use the CLI or Python readers for existing records and run Pi independently. The workspace and actor configuration commands were retired with the server; point commands at an existing suite or results directory. Workbooks replace browser submissions for new reviews; existing stored submissions remain readable. To replace `kestrel-builder`, use an external agent to draft a recipe and check, lock, and replay it with `kestrel recipe`. For exact reproduction of a retired workflow, use its pinned checkout and environment rather than silently substituting a new method.
+`kestrel.models.run.load_bench_run()` validates decoded `run.json`, and `kestrel.api.store.RunStore` opens saved runs. `kestrel.api.usage.UsageStore` projects saved measurements, and `kestrel.api.run_review.run_review()` links execution and evidence records that may contain excerpts. Keep these projections private unless cleared for disclosure. See [pipeline packages](pipelines.md) for stage execution and recovery. To reproduce software retired from a frozen study, use the pinned historical revision and environment rather than substituting a new method.

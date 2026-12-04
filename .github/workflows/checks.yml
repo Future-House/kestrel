@@ -21,12 +21,13 @@ jobs:
       - name: Pull the sandbox image before timing recipe execution
         run: docker pull python:3.12-slim
       - run: pytest
-      - run: python -m pip wheel --no-deps --wheel-dir dist .
+      - run: python -m pip install build
+      - run: python -m build
       - name: Smoke-test the installed wheel
         shell: bash
         run: |
           python -m venv "$RUNNER_TEMP/wheel-test"
           "$RUNNER_TEMP/wheel-test/bin/pip" install "$GITHUB_WORKSPACE"/dist/*.whl
           cd "$RUNNER_TEMP"
-          wheel-test/bin/kestrel verify audit "$GITHUB_WORKSPACE/examples/verification/kestrel.verify.json" --json > audit.json
+          wheel-test/bin/kestrel audit "$GITHUB_WORKSPACE/examples/verification/kestrel.verify.json" --json > audit.json
           wheel-test/bin/python -c 'import json; assert [f["status"] for f in json.load(open("audit.json"))["findings"]] == ["passed", "passed"]'

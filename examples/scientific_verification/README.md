@@ -15,8 +15,8 @@ Both findings should be `passed`. This establishes exact split-ID disjointness a
 Run the DTO-style example with explicitly trusted project code:
 
 ```bash
-PYTHONPATH=examples/scientific_verification python -m kestrel.verification.project_cli \
-  examples/scientific_verification/dto.json --registry project_verifiers:REGISTRY
+PYTHONPATH=examples/scientific_verification kestrel audit \
+  examples/scientific_verification/dto.json --registry project_verifiers:REGISTRY --json
 ```
 
 Both findings should be `passed`. The quotation is literal and the claim's declared mouse taxonomy ID occurs in the supplied source annotation. Changing `claim.json` to `NCBITaxon:9606` should fail the species check. Changing the annotation's `scope` to `ambiguous` should require review. Removing the annotation should leave the species check `unverified`. Restore the files after experimentation.
@@ -51,7 +51,7 @@ The Python interface accepts an explicit registry:
 
 ```python
 from kestrel.verification import Project, audit
-from kestrel.verification.project_cli import project_registry
+from kestrel.verification.builtins import project_registry
 
 registry = project_registry("project_verifiers:REGISTRY")
 # report = audit(project, root, registry)
@@ -61,7 +61,6 @@ The module CLI uses the same loader and emits the existing `Audit` JSON. Its `--
 
 `--registry MODULE:ATTRIBUTE` explicitly authorizes a normal Python import with the caller's privileges. Only use reviewed project code on the Python search path. It is not a sandbox. Manifests and scientific artifacts cannot select imports; artifact paths and URIs are never used as module names. Extensions map new IDs to existing `Verifier` instances and cannot replace built-in IDs through this loader. The supplied species verifier is project code, not a DTO dependency of the general core.
 
-The module driver avoids changes to shared CLI registration. Integration can expose the same explicit registry argument through `verify audit`; acceptance should exercise a trusted registry through that command and confirm that a manifest cannot request an import. Root usage and architecture documentation should link this surface when that shared change lands. No shared model or persistence changes are requested. The work depends on coordination commit `2fd258d` until that commit lands in the base branch.
 
 ## Scientific interpretation and validation
 
