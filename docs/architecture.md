@@ -3,6 +3,32 @@
 This page describes Kestrel's records, integration contracts, and trust boundaries. For commands,
 see [Usage](usage.md).
 
+## Scientific verification
+
+The research agent or workflow produces evidence and owns its operational state. Kestrel checks explicit scientific obligations over declared artifacts. The verification library does not call, schedule, or resume an agent and does not need an evaluation runner. The existing evaluation flow below is an optional producer of scientific artifacts, not the runtime for verification.
+
+`kestrel.verification.Project` binds an objective and versioned `Protocol` to named subjects and evidence roles. Requirements select a subject kind and a versioned verifier ID. `audit()` selects obligations, reads each named evidence path once per invocation, and provides read-only captured bytes to explicitly registered verifiers. Findings carry the requirement, method, status, limitations, and evidence paths and content digests. One verifier's error does not stop unrelated checks. A timed audit reports verification cost in seconds, excluding CLI startup and hook overhead.
+
+The project manifest declares the scientific scope; findings are snapshots of assessment, not a workflow or an approval state machine. The protocol fingerprint helps compare two runs, but does not establish approval or prevent the researcher from changing the manifest. Files are captured separately, so parallel writers can produce a mixed snapshot. Audit fixed inputs for reproducible comparisons. Raw evidence stays in the workspace; hashes cannot recover overwritten files. Retain the corresponding inputs and audit JSON under the scientist's control when versions matter.
+
+The CLI performs a full post-hoc audit or checks the subjects that name a changed file. The Pi extension translates successful write/edit results into those same scoped audits, stores reports as custom session entries, and adds non-blocking feedback. Session entries store observations but confer no independent authority. A shell tool, an external worker, or a process with access to the workspace can bypass the hook. Neither the path checks nor Pi constitute a sandbox. Enforcement and independent evidence collection require an externally controlled protocol, evidence store, and acceptance decision.
+
+### Resource accounting and trajectory provenance
+
+Kestrel separates raw observation, scientific interpretation, and derived reporting:
+
+1. **Raw records.** Pi owns its local session JSONL and artifact storage stays with the study. Kestrel retains file and record references rather than duplicating sessions or artifact bytes. The Pi reader fingerprints the accepted prefix and references each observation by the raw line number and SHA-256. It reads all saved branches in one file, ignores an unterminated final line, and rejects malformed complete records or conflicting record identities. A complete line is evidence that Pi stored an entry, not that the session captured all activity.
+2. **Scientific records.** The private `kestrel.research_trajectory/v1` projection links session observations to their raw records and their parent entries. A monitoring event links to a unique tool result when available and embeds the existing audit, whose subjects, requirements and artifact hashes identify the scientific work. Pi records and Kestrel assessments have distinct origins. The projection does not infer hypotheses, intent, contribution, or undocumented deviations from messages. Future annotations should name their human, agent, or model origin and link to the underlying observations.
+3. **Derived records.** The summary aggregates unambiguous assistant-message usage separately from excluded tool, extension and summary usage records. It reports missingness and advisor thresholds within this scope. Core audit seconds and monitor probe seconds overlap and are reported separately; neither is end-to-end user latency. The `kestrel.trajectory_publication/v1` export allowlists aggregates and a source fingerprint. It does not release messages, paths, model and tool labels, or individual findings. Review even aggregate exports before deposit: timing, counts, and fingerprints can be identifying. Use privately reviewed records to prepare methods and model disclosures.
+
+The implementation reuses `UsageSnapshot`, `TokenCounts`, `CostAmount` and existing aggregation for compatible token counters. It distinguishes Pi's catalog estimates from explicitly provider-reported charges; neither establishes invoice spending. A placeholder zero without evidence of measurement remains unavailable. Provider and task metrics elsewhere in Kestrel retain their scope: SQL and provider collectors, child-span joins, pipeline timings and evaluation designer budgets are not implicitly combined with Pi session accounting. Keep parent versus child and wall-clock versus summed activity time separate before combining external measurements.
+
+No new database, dashboard, or hosted trace transport is needed. Configure capture, permissions and retention in the source harness, and keep session files and private projections in a nontracked, access-controlled location. Retain authorized artifact versions separately if a result must be reproducible. Future cross-session accounting needs lineage and explicit nonoverlap rules; future exports to provenance or columnar standards need a real consumer and a release review.
+
+### Compatibility
+
+Keep recipe locks and replay for building and reproducing evaluation inputs, review records for human decisions, and mutation/detection tests for measuring defect sensitivity. Keep existing CLI and Python paths while downstream consumers migrate voluntarily. Do not translate prior approvals or grades into verification passes: a recipe check, a grade, and a scientific finding address different obligations. Existing integrations with evaluation and optimization tools remain optional. New runtime, optimizer, trace store, and scheduler work is deferred unless an audited workflow demonstrates a gap.
+
 ## Evaluation flow
 
 1. **Request.** The scientist defines a capability and its constraints in a `DesignRequest`.

@@ -1,8 +1,8 @@
 # Kestrel
 
-**Engineering better AI scientists.**
+Kestrel is a Python library and CLI for checking scientific work against explicit requirements. It audits local artifacts without running the research and can report findings during a Pi session. Each finding records the evidence inspected and what the check can establish. Kestrel can also summarize recorded model usage, tool outcomes, and verification overhead from a saved Pi session, with a separate aggregate export for researcher review. An audit does not certify scientific correctness, and session usage does not establish billed spend.
 
-Kestrel is a Python library and CLI for evaluating and improving scientific AI agents and research pipelines. Define what a stage must do, grade its outputs on fixed inputs, and inspect the evidence before deciding whether to adopt a change. Run the pipeline in its existing harness and use Kestrel to version the evaluation, results, and review.
+The existing evaluation, recipe replay, pipeline grading, and review commands remain available. Use them when they fit the study, or audit artifacts produced elsewhere.
 
 **[Usage](docs/usage.md)** · [Pipelines](docs/pipelines.md) · [Architecture](docs/architecture.md)
 
@@ -17,6 +17,17 @@ python -m pip install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl
 ```
 
 ## Quick start
+
+From a checkout, audit the synthetic citation and evaluation artifacts without an agent or credentials:
+
+```bash
+kestrel verify audit examples/verification/kestrel.verify.json
+kestrel verify audit examples/verification/kestrel.verify.json --json > audit.json
+```
+
+The human report lists two passing checks: the quotation occurs in the supplied excerpt, and the declared development and confirmation IDs do not overlap. The JSON report records the protocol fingerprint and a SHA-256 digest for each file read. See [audit and monitoring usage](docs/usage.md#verify-scientific-work) to adapt the project or load the Pi extension, and [trajectory usage](docs/usage.md#summarize-a-saved-research-trajectory) to inspect a saved session.
+
+## Replay an evaluation recipe
 
 With the environment still active, open an empty project directory. The installed CLI copies a synthetic citation recipe from the wheel into `starter.yaml`. The example runs offline without API credentials.
 

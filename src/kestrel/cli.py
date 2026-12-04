@@ -15,9 +15,10 @@ import yaml
 from kestrel import RESULTS_DIR, __version__
 from kestrel.api.workspace import DEFAULT_WORKSPACE
 from kestrel.designers.comparison_cli import app as design_app
+from kestrel.verification.cli import app as verification_app
 
 app = typer.Typer(
-    help="Kestrel: construct, validate, and execute scientific agent evaluations.",
+    help="Kestrel: verify scientific work and evaluate research pipelines.",
     no_args_is_help=True,
     add_completion=False,
 )
@@ -47,6 +48,7 @@ app.add_typer(variants_app, name="variants")
 app.add_typer(profile_app, name="profile")
 runs_app = typer.Typer(help="Inspect runs and manage diagnostic retention.", no_args_is_help=True)
 app.add_typer(prereg_app, name="prereg")
+app.add_typer(verification_app, name="verify")
 app.add_typer(runs_app, name="runs")
 recipe_app = typer.Typer(
     help="Recipes: replayable build descriptions (no agent, no model).", no_args_is_help=True

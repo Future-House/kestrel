@@ -1,0 +1,34 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Check a synthetic citation and the declared splits for a table-extraction evaluation.",
+  "protocol": {
+    "id": "table-extraction-audit",
+    "version": 1,
+    "requirements": [
+      {
+        "id": "quotation-correspondence",
+        "obligation": "A quoted result occurs verbatim in the supplied excerpt.",
+        "applies_to": "citation",
+        "verifier": "exact_quote/v1"
+      },
+      {
+        "id": "split-integrity",
+        "obligation": "Development and confirmation case IDs are disjoint.",
+        "applies_to": "evaluation",
+        "verifier": "split_disjoint/v1"
+      }
+    ]
+  },
+  "subjects": [
+    {
+      "id": "sample-count",
+      "kind": "citation",
+      "evidence": {"citation": "citation.json", "source": "source.txt"}
+    },
+    {
+      "id": "extraction-evaluation",
+      "kind": "evaluation",
+      "evidence": {"splits": "splits.json"}
+    }
+  ]
+}

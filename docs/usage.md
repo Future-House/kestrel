@@ -2,12 +2,56 @@
 
 Install Kestrel from a [local wheel](../README.md#install) and try the [CLI quick start](../README.md#quick-start), then choose a workflow:
 
+- [Verify scientific work](#verify-scientific-work): Check local evidence after a run or during supported Pi writes.
 - [Design an evaluation](#design-an-evaluation): Start from a measurement question or replay a recipe.
 - [Run an agent](#run-an-agent): Score an agent against an artifact and record resource use.
 - [Review results](#review-results): Inspect recorded runs, exchange expert reviews, or attach external evidence.
 
 For import, creation, export, stage tasks, and manifest fields, see [Pipelines](pipelines.md).
 The [architecture](architecture.md#evaluation-flow) explains which records and permissions each step owns.
+
+## Verify scientific work
+
+Start with [`examples/verification/`](../examples/verification/). Copy the directory to a workspace you control and edit `kestrel.verify.json` to name the scientific objective, requirements, and files to check. A requirement applies to every subject with the named `kind`. Evidence paths are relative to the project file, must remain inside its directory, and may name regular files up to 1 MiB. Load only configurations you trust to name appropriate local files.
+
+| Verifier ID | Evidence roles and formats | Interpretation |
+|---|---|---|
+| `exact_quote/v1` | `citation`: JSON object with `quote`. `source`: UTF-8 text. | Tests literal substring correspondence, including case and whitespace. Source identity, interpretation, and the completeness of an excerpt need separate evidence. |
+| `split_disjoint/v1` | `splits`: JSON object with nonempty `development` and `confirmation` arrays of string IDs. | Tests exact ID overlap only. A pass does not exclude aliases, near duplicates, or prior access to confirmation material. |
+
+Run `kestrel verify audit kestrel.verify.json` from the copied directory. Edit the citation's count from `32` to `33` or copy a development ID into the confirmation array, then audit again. The relevant requirement fails while the other one can still pass. Remove the source file to observe `unverified`; restore it and the original quotation to recover. A missing role or file is `unverified`; unreadable or malformed evidence is `error`. Exit code `0` means the audit produced a report, not that it passed. Invalid projects exit with code `2`. Use `--json` to retain the full machine record; it includes statuses and file hashes, not the captured contents. Use a new output file and retain the assessed evidence alongside it if the comparison must be reproducible.
+
+### Monitor Pi writes
+
+With `kestrel` on the PATH used by Pi, explicitly load the extension from a trusted installation:
+
+```bash
+pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json
+```
+
+The Pi 1.8 adapter checks declared evidence after successful `write` and `edit` calls with ordinary filesystem paths. It records scoped audit reports in a saved Pi session and adds bounded diagnostic text to the tool result for findings that need attention. It leaves tool success unchanged. Path aliases, shell writes, other tools, and unsupported harnesses need a full post-hoc audit. The extension is opt-in and does not enforce requirements. Findings added to tool results enter model context; do not enable monitoring on projects whose diagnostic labels cannot be shared with the selected provider. Pi in Zed has not been tested for this extension.
+
+### Summarize a saved research trajectory
+
+Use a saved Pi v3 session, with or without the Kestrel extension. Replace the example path with a local session file you are authorized to analyze:
+
+```bash
+kestrel verify trajectory /path/to/session.jsonl --budget-usd 3
+kestrel verify trajectory /path/to/session.jsonl --json
+kestrel verify trajectory /path/to/session.jsonl --publication > resource-summary.json
+```
+
+The human report covers all branches saved in that **one** file. The private JSON includes model identifiers, settings recorded on assistant messages, per-entry usage, tool-result status, audit findings, and local evidence paths and hashes; it omits raw prompts, text, and tool inputs and outputs. A record reference names the source line and hash, and the prefix fingerprint identifies exactly which bytes were analyzed. Reimport a completed session to pick up an interrupted final line. Do not sum separately exported files if one forks or clones another.
+
+Assistant token categories use Pi's own definitions; cache and reasoning counts are not added to the explicit total. Token totals stay unavailable if any assistant lacks an explicit total. The USD subtotals cover known assistant costs only; zero catalog prices may be placeholders and are conservatively unavailable. Explicit provider-reported zeros are retained. Tool/nested/summarization usage is not added without evidence of nonoverlap. If a USD threshold is given, `above` means the known in-scope subtotal exceeds it; `within_assistant_scope` requires a known cost for every assistant message, and `indeterminate` marks an otherwise incomplete comparison. The threshold is a post-hoc advisory, not a billing guard. CPU/GPU usage, external fees, human effort, and total session wall time are not estimated from silence or timestamps.
+
+Verification times are summed over recorded probes, including no-match and unavailable probes when recorded. Probe timing includes the subprocess and report parsing, while audit timing is measured inside the audit engine. Do not add these durations or interpret either sum as user-visible delay when probes can overlap. The private JSON groups findings by subject and attributes a probe duration to a subject only when the audit covers that subject alone. Shared and unscoped probes remain in the session total. An older session may have timed audits without probe timings.
+
+The publication projection contains aggregate measurements, coverage, and the source-prefix fingerprint; it omits local paths, evidence IDs, raw content, and model and tool labels. Review aggregate disclosure before sharing. Keep the private JSON and source logs outside tracked paths or in approved storage. Audit and session hashes establish correspondence with retained bytes, not authorship or completeness.
+
+### Register a verifier in Python
+
+Use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` records. A verifier declares which artifact roles it receives and returns a `Result` from those captured bytes. Specify the method and the limits of the check. A model-assisted assessment can request review, but may not mark a requirement `passed` or `failed`. Register Python code only in trusted callers; the JSON manifest cannot import code. The CLI ships with the two built-in methods above.
 
 ## Design an evaluation
 

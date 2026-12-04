@@ -1,0 +1,3 @@
+Synthetic methods excerpt
+
+The analysis included 32 records after exclusions. Three records lacked a timestamp.
