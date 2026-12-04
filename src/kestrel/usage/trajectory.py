@@ -1,4 +1,4 @@
-"""Summarize measured Pi assistant usage and observed coverage."""
+"""Compatibility projection of common accounting into the v1 Pi summary."""
 
 import math
 from collections import Counter
@@ -8,7 +8,7 @@ from typing import Literal
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation
 from kestrel.models.usage import CostKind, TokenCounts
-from kestrel.usage.aggregate import sum_snapshots
+from kestrel.usage.accounting import summarize_observations, unique_observations
 
 
 class Summary(StrictModel):
@@ -36,54 +36,65 @@ class Summary(StrictModel):
 def summarize_pi_observations(
     observations: list[Observation], *, budget_usd: float | None = None
 ) -> Summary:
-    """Project Pi observations without treating unmeasured work as zero."""
+    """Preserve the v1 report signature and fields using the common accounting core.
+
+    The historical USD budget combines available message costs of either reported or
+    estimated basis. ResourceReport budgets select one explicit cost basis instead.
+    """
     if budget_usd is not None and not (
         type(budget_usd) in (int, float) and 0 <= budget_usd < math.inf
     ):
         raise ValueError("budget must be a finite nonnegative USD amount")
-    usage = [o.usage for o in observations if o.usage is not None]
-    summed = sum_snapshots(usage)
-    token_coverage = sum(u.tokens.total is not None for u in usage)
-    tokens = summed.tokens if summed else None
-    if tokens is not None and token_coverage != len(usage):
-        # The generic aggregator can infer totals from input + output; in Pi, this
-        # can omit cache reads/writes, so require an explicit total for every message.
-        tokens.total = None
+    observations = unique_observations(observations)
+    totals = summarize_observations(observations)
+    usage = [
+        o.usage
+        for o in observations
+        if o.kind == "assistant" and o.origin == "harness_recorded" and o.usage is not None
+    ]
     cached_writes = [u.extra.get("cache_write_tokens") for u in usage]
     audits = [o.audit for o in observations if o.audit is not None]
-    probes = [o.probe_elapsed_seconds for o in observations if o.probe_elapsed_seconds is not None]
-    tools = [o for o in observations if o.kind == "tool_result"]
-    costs = [u.cost for u in usage if u.cost is not None]
-    reported = [c.amount for c in costs if c.kind == CostKind.PROVIDER_OBSERVED]
-    estimated = [c.amount for c in costs if c.kind == CostKind.ESTIMATE]
+    costs = {
+        c.kind: c
+        for c in totals.costs
+        if c.currency == "USD" and c.kind in (CostKind.PROVIDER_OBSERVED, CostKind.ESTIMATE)
+    }
     status = None
     if budget_usd is not None:
-        known = sum(Decimal(str(cost)) for cost in reported + estimated)
+        known = sum(Decimal(str(cost.amount)) for cost in costs.values())
         if known > Decimal(str(budget_usd)):
             status = "above"
-        elif costs and len(costs) == len(usage):
+        elif costs and sum(c.measured_records for c in costs.values()) == totals.assistant_messages:
             status = "within_assistant_scope"
         else:
             status = "indeterminate"
+    reported = costs.get(CostKind.PROVIDER_OBSERVED)
+    estimated = costs.get(CostKind.ESTIMATE)
     return Summary(
-        assistant_messages=len(usage),
-        messages_with_token_total=token_coverage,
-        assistant_tokens=tokens,
+        assistant_messages=totals.assistant_messages,
+        messages_with_token_total=totals.token_coverage["total"],
+        assistant_tokens=totals.tokens,
         assistant_cache_write_tokens=(
-            sum(cached_writes) if cached_writes and None not in cached_writes else None
+            sum(cached_writes)
+            if cached_writes
+            and None not in cached_writes
+            and len(usage) == totals.assistant_messages
+            else None
         ),
-        provider_reported_usd_subtotal=math.fsum(reported) if reported else None,
-        catalog_estimated_usd_subtotal=math.fsum(estimated) if estimated else None,
-        assistant_messages_without_cost=len(usage) - len(costs),
-        assistant_failures_or_aborts=sum(o.failed is True for o in observations if o.usage),
+        provider_reported_usd_subtotal=reported.amount if reported else None,
+        catalog_estimated_usd_subtotal=estimated.amount if estimated else None,
+        assistant_messages_without_cost=(
+            totals.assistant_messages - sum(c.measured_records for c in costs.values())
+        ),
+        assistant_failures_or_aborts=totals.assistant_failures,
         excluded_usage_records=sum(o.excluded_usage for o in observations),
-        tool_results=len(tools),
-        tool_failures=sum(o.failed is True for o in tools),
-        tool_results_without_outcome=sum(o.failed is None for o in tools),
+        tool_results=totals.tool_results,
+        tool_failures=totals.tool_failures,
+        tool_results_without_outcome=totals.tool_results_without_outcome,
         finding_counts=dict(Counter(f.status.value for a in audits for f in a.findings)),
-        audit_seconds_sum=math.fsum(a.elapsed_seconds for a in audits) if audits else None,
-        probe_seconds_sum=math.fsum(probes) if probes else None,
-        probe_timed_records=len(probes),
+        audit_seconds_sum=totals.audit_seconds_sum,
+        probe_seconds_sum=totals.probe_seconds_sum,
+        probe_timed_records=totals.probe_timed_records,
         monitor_outcomes=dict(
             Counter(o.monitor_outcome for o in observations if o.monitor_outcome)
         ),
