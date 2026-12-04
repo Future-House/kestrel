@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
 
-from examples.dto_offline_pilot import FIXTURE_DIR, evaluate_fixture
+from examples.evidence_extraction import FIXTURE_DIR, evaluate_fixture
 
 from kestrel.integrations.gepa import development_evaluator, optimize_text
 from kestrel.models import MetricResult

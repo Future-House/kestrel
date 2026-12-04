@@ -42,11 +42,11 @@ def test_evaluation_example_defects_missing_execution_failure_and_recovery(tmp_p
     assert [f["status"] for f in run_builtin(project)] == ["passed", "passed"]
 
 
-def test_dto_example_scope_ambiguity_and_causal_overclaim(tmp_path, monkeypatch):
-    root = shutil.copytree(EXAMPLES, tmp_path / "dto")
+def test_species_scope_ambiguity_and_causal_overclaim(tmp_path, monkeypatch):
+    root = shutil.copytree(EXAMPLES, tmp_path / "study")
     monkeypatch.syspath_prepend(str(root))
     registry = project_registry("project_verifiers:REGISTRY")
-    project = Project.model_validate_json((root / "dto.json").read_bytes())
+    project = Project.model_validate_json((root / "species_scope.json").read_bytes())
 
     def statuses():
         return [f.status.value for f in audit(project, root, registry).findings]
@@ -106,7 +106,7 @@ def test_computational_protocol_through_public_cli(tmp_path):
     assert [f["status"] for f in run_builtin(path)] == ["passed", "passed"]
 
 
-def test_dto_cli_loads_an_explicit_registry():
+def test_species_scope_cli_loads_an_explicit_registry():
     import os
 
     result = subprocess.run(
@@ -115,7 +115,7 @@ def test_dto_cli_loads_an_explicit_registry():
             "-m",
             "kestrel",
             "audit",
-            str(EXAMPLES / "dto.json"),
+            str(EXAMPLES / "species_scope.json"),
             "--json",
             "--registry",
             "project_verifiers:REGISTRY",

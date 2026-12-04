@@ -1,6 +1,6 @@
 {
   "schema_version": "kestrel.evaluation_artifact/v2",
-  "case_id": "synthetic-dto-evidence",
+  "case_id": "synthetic-evidence-extraction",
   "tasks": [
     {
       "family": "evidence_extraction",
@@ -17,8 +17,8 @@
   ],
   "generation": {
     "designer": "manual",
-    "designer_version": "dto-offline-pilot/v1",
+    "designer_version": "evidence-extraction/v1",
     "notes": "The source passage and reference were written for this synthetic fixture. Quality is scored on the frozen file, not by the task grader."
   },
-  "extra": {"score_fn": "examples.dto_offline_pilot:score_evidence"}
+  "extra": {"score_fn": "examples.evidence_extraction:score_evidence"}
 }

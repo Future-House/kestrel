@@ -304,13 +304,13 @@ def test_edison_child_usage_tree_is_not_summed_or_marked_disjoint():
             SimpleNamespace(
                 execution_id=requested,
                 execution_type="trajectory",
-                agent="job-futurehouse-data-analysis-heron",
+                agent="job-fixture-extraction",
                 by_model=[],
             ),
             SimpleNamespace(
                 execution_id=peer,
                 execution_type="trajectory",
-                agent="job-futurehouse-data-analysis-heron",
+                agent="job-fixture-extraction",
                 by_model=[],
             ),
         ],

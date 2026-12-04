@@ -1,6 +1,6 @@
 # Selected scientific assurance checks
 
-These examples demonstrate artifact-audit contracts on fictional research records. They do not measure scientific verification accuracy or validate a real DTO relationship. The source and reference expectations are defined by the fixtures, not independently established ground truth.
+These examples demonstrate artifact-audit contracts on fictional research records. They do not measure scientific verification accuracy or validate a biological relationship. The source and reference expectations are defined by the fixtures, not independently established ground truth.
 
 ## Run the examples
 
@@ -12,11 +12,11 @@ kestrel verify audit examples/scientific_verification/evaluation.json --json
 
 Both findings should be `passed`. This establishes exact split-ID disjointness and the declared effect-size responses for two synthetic controls. It does not establish reference independence, intervention activation, statistical power, construct validity, or absence of leakage through aliases. The four paired tasks are fixture metadata; no experiments are executed by this audit.
 
-Run the DTO-style example with explicitly trusted project code:
+Run the species-scope example with explicitly trusted project code:
 
 ```bash
 PYTHONPATH=examples/scientific_verification kestrel audit \
-  examples/scientific_verification/dto.json --registry project_verifiers:REGISTRY --json
+  examples/scientific_verification/species_scope.json --registry project_verifiers:REGISTRY --json
 ```
 
 Both findings should be `passed`. The quotation is literal and the claim's declared mouse taxonomy ID occurs in the supplied source annotation. Changing `claim.json` to `NCBITaxon:9606` should fail the species check. Changing the annotation's `scope` to `ambiguous` should require review. Removing the annotation should leave the species check `unverified`. Restore the files after experimentation.
@@ -59,14 +59,14 @@ registry = project_registry("project_verifiers:REGISTRY")
 
 The module CLI uses the same loader and emits the existing `Audit` JSON. Its `--changed` option selects subjects naming the project-relative path. Exit status 0 means the audit ran, even when findings fail; exit status 2 means it could not run. Consumers must inspect individual finding statuses rather than use process success as scientific acceptance.
 
-`--registry MODULE:ATTRIBUTE` explicitly authorizes a normal Python import with the caller's privileges. Only use reviewed project code on the Python search path. It is not a sandbox. Manifests and scientific artifacts cannot select imports; artifact paths and URIs are never used as module names. Extensions map new IDs to existing `Verifier` instances and cannot replace built-in IDs through this loader. The supplied species verifier is project code, not a DTO dependency of the general core.
+`--registry MODULE:ATTRIBUTE` explicitly authorizes a normal Python import with the caller's privileges. Only use reviewed project code on the Python search path. It is not a sandbox. Manifests and scientific artifacts cannot select imports; artifact paths and URIs are never used as module names. Extensions map new IDs to existing `Verifier` instances and cannot replace built-in IDs through this loader. The species verifier is example code loaded through this interface.
 
 
 ## Scientific interpretation and validation
 
 Procedural integrity, evidential validity, empirical correctness, reproducibility, scientific competence, and uncertainty are distinct. A faithfully reported number can measure the wrong construct. An unchanged artifact can reproduce a mistaken result. A quoted paper can fail to support its attributed claim. These checks provide bounded evidence about selected obligations, not a numerical scientific quality score.
 
-`tests/test_scientific_verifiers.py` and `tests/test_scientific_workflows.py` exercise synthetic successes, defects, missing and malformed evidence, review states, control execution failures, misleading declared successes, neutral reorderings, species mismatch, and recovery through public audit interfaces. These tests establish software semantics. They do not estimate false acceptance or false rejection on authentic research. Independent validation still requires permissioned DTO and evaluation cases, separately adjudicated source and scope annotations, blinded valid and invalid examples, justified control interventions, missingness accounting, and uncertainty over disagreement rates. Live harness loading and external scientific libraries' inferential validity are not established by these artifact audits.
+`tests/test_scientific_verifiers.py` and `tests/test_scientific_workflows.py` exercise synthetic successes, defects, missing and malformed evidence, review states, control execution failures, misleading declared successes, neutral reorderings, species mismatch, and recovery through public audit interfaces. These tests establish software semantics. They do not estimate false acceptance or false rejection on authentic research. Independent validation still requires authorized extraction and evaluation cases, separately adjudicated source and scope annotations, blinded valid and invalid examples, justified control interventions, missingness accounting, and uncertainty over disagreement rates. Live harness loading and external scientific libraries' inferential validity are not established by these artifact audits.
 
 ## Methodological references and implementation decisions
 

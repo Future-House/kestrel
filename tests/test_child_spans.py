@@ -42,7 +42,7 @@ UNLABELED = "44444444-4444-4444-4444-444444444444"
 SIBLING_PARENT = "55555555-5555-5555-5555-555555555555"
 
 
-def _ex(eid, *, etype="trajectory", usd=0.0, agent="heron"):
+def _ex(eid, *, etype="trajectory", usd=0.0, agent="fixture-worker"):
     return DumpNS(
         execution_id=eid,
         execution_type=etype,
