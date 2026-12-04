@@ -1,0 +1,3 @@
+Fictional test source, not a scientific publication.
+In the mouse cohort, expression of fictional gene GENE-X was associated with increased trait T.
+This observational example does not establish a causal effect or human applicability.

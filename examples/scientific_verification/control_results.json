@@ -1,0 +1,16 @@
+[
+  {
+    "variant_id": "corrupted-answer", "kind": "mutated", "split": "confirm",
+    "expected_direction": "degrade", "relevant": true,
+    "n_paired_tasks": 4, "reference_mean": 0.8, "variant_mean": 0.4, "effect": -0.4,
+    "ci95": null, "p_value": null, "ci_excludes_zero": null,
+    "outcome": "detected", "detected": true, "false_alarm": null, "threshold": 0.2
+  },
+  {
+    "variant_id": "formatting-only", "kind": "neutral", "split": "confirm",
+    "expected_direction": "none", "relevant": true,
+    "n_paired_tasks": 4, "reference_mean": 0.8, "variant_mean": 0.8, "effect": 0,
+    "ci95": null, "p_value": null, "ci_excludes_zero": null,
+    "outcome": "no_false_alarm", "detected": null, "false_alarm": false, "threshold": 0.2
+  }
+]

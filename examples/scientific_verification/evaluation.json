@@ -1,0 +1,9 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Check declared split IDs and control responses for a synthetic evaluation under construction.",
+  "protocol": {"id": "scientific-evaluation", "version": 1, "requirements": [
+    {"id": "split-integrity", "obligation": "Development and confirmation IDs must be disjoint.", "applies_to": "evaluation", "verifier": "split_disjoint/v1"},
+    {"id": "control-responses", "obligation": "Directional and neutral controls must show planned responses.", "applies_to": "evaluation", "verifier": "control_responses/v1"}
+  ]},
+  "subjects": [{"id": "synthetic-grader", "kind": "evaluation", "evidence": {"splits": "splits.json", "control_plan": "control_plan.json", "control_results": "control_results.json"}}]
+}

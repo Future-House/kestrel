@@ -1,0 +1,9 @@
+{
+  "construct_id": "synthetic-error-sensitivity",
+  "rationale": "An intentionally corrupted answer should reduce score; harmless formatting should not. These expectations are synthetic references, not independently validated scientific labels.",
+  "threshold": 0.2,
+  "controls": [
+    {"variant_id": "corrupted-answer", "direction": "degrade"},
+    {"variant_id": "formatting-only", "direction": "none"}
+  ]
+}
