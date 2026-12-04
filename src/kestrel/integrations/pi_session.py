@@ -23,6 +23,15 @@ from kestrel.models.usage import (
 from kestrel.verification import Audit
 
 _MONITOR_OUTCOMES = {"checked", "no_matching_subject", "unavailable"}
+_RUNTIME_EVENTS = {
+    "session_start",
+    "session_shutdown",
+    "agent_start",
+    "agent_settled",
+    "session_compact_failed",
+    "ui_prompt_start",
+    "ui_prompt_end",
+}
 
 
 def _object(value: object) -> dict:
@@ -127,10 +136,30 @@ def _observe(entry: dict, ref: RecordRef, kind: str, session_id: str) -> Observa
             failed = message.get("isError")
             obs.failed = failed if isinstance(failed, bool) else None
             obs.excluded_usage = isinstance(message.get("usage"), dict)
+        elif role == "bashExecution":
+            obs.kind = "user_bash"
+            code = message.get("exitCode")
+            obs.failed = (
+                True
+                if message.get("cancelled") is True
+                else code != 0
+                if type(code) is int
+                else None
+            )
         elif role in ("user", "system"):
             obs.kind = role
     elif kind in ("usage", "compaction", "branch_summary"):
         obs.excluded_usage = kind == "usage" or isinstance(entry.get("usage"), dict)
+    elif kind == "custom_message" and entry.get("customType") == "kestrel.feedback/v1":
+        obs.kind = "feedback"
+        obs.origin = "kestrel_reported"
+    elif kind == "custom" and entry.get("customType") == "kestrel.runtime/v1":
+        data = _object(entry.get("data"))
+        event = _text(data.get("event"))
+        if event in _RUNTIME_EVENTS:
+            obs.kind = event
+            failed = data.get("failed")
+            obs.failed = failed if isinstance(failed, bool) else None
     elif kind == "custom" and entry.get("customType") in ("kestrel.audit/v1", "kestrel.monitor/v1"):
         data = _object(entry.get("data"))
         obs.origin = "kestrel_reported"
