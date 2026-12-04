@@ -519,10 +519,12 @@ def test_launch_is_saved_before_first_poll_and_resumes(tmp_path, monkeypatch, ex
 
     resumed = RecordingFake()
     clock = Clock()
-    monkeypatch.setattr(
-        KosmosMonitor, "from_env",
-        lambda **kw: KosmosMonitor(resumed, sleep=clock.sleep, now=clock.now, **kw),
-    )
+
+    def monitor_from_env(*, deployment_provenance, **kw):
+        assert deployment_provenance == launch["deployment_provenance"]
+        return KosmosMonitor(resumed, sleep=clock.sleep, now=clock.now, **kw)
+
+    monkeypatch.setattr(KosmosMonitor, "from_env", monitor_from_env)
     monkeypatch.chdir(tmp_path)
     args = ["kosmos", "monitor", "--state", str(path), "--allow-paid-api"]
     for _ in range(2):

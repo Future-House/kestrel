@@ -172,3 +172,54 @@ an offline test with a fake client checks this after the source directory has be
 per-stage USD, tokens, elapsed time, and provenance (`kestrel.pipeline_stage_run/v1`). Live
 Kosmos verification is still pending an approved paid run. Other harnesses (Pi, Claude Code,
 Codex) have no Kestrel stage adapter.
+
+### Recover a Kosmos pipeline stage
+
+Keep the stage's `log/` directory on durable storage if the submitter runs in a job that may
+be evicted. `run-stage` writes and prints the exact `monitor.json` path after Edison returns a
+session ID and before polling. If the submitter exits, reattach with `kestrel kosmos monitor
+--state PATH --allow-paid-api`. Wait for that command to finish before recovering the stage.
+A monitor exit on wall time does not stop the remote turn. Verify that the prior turn and its
+children are no longer running before sending a continuation or freezing their outputs.
+
+Use the same pinned package, output directory, parameters, runtime inputs, upstream handoffs,
+and `--handoff-source` when recovering. Kestrel checks the saved stage binding and matches
+`session_id`, `project_id`, and `persona_id` against the harvest. Receipts written before stage
+bindings were added cannot be used for recovery.
+
+If the harvested handoff is complete, freeze it offline:
+
+```bash
+kestrel pipeline run-stage PKG extract --output-dir RUN \
+  --handoff-source stage_handoff.json --finalize RUN/extract/log/monitor.json
+```
+
+Finalization validates the selected source manifest and output checksums and writes the frozen
+`kestrel.handoff/v1` and `RUN/extract/log/stage_run.json`. It exits with status 0 only when the
+stage receipt is complete. Finalization records handoff validity, not provider completion.
+
+If the stage still needs work, send one explicit message to the existing session:
+
+```bash
+kestrel pipeline run-stage PKG extract --output-dir RUN \
+  --handoff-source stage_handoff.json --resume-state RUN/extract/log/monitor.json \
+  --executor kosmos --allow-paid-api --max-usd 5 --max-wall-s 900 --ttl-seconds 14400 \
+  --continuation 'Continue the unfinished stage and upload its declared outputs.'
+```
+
+`--max-usd` is a new **cumulative** cap on posted session and project spend, including
+previous turns; delayed usage makes it a lower bound. `--max-wall-s` is the local wall limit
+for the new segment. Edison also receives a per-turn `timeout` in seconds, with its 30-second
+minimum, and a sandbox `ttl_seconds` (60 to 86400 seconds, default 14400). An ambiguous send
+is recorded before the API call and is not replayed; reattach the monitor to collect evidence.
+
+`monitor.json` and `stage_run.json` both carry `segmented_run`, `resume_of` (the previous
+segment ID), and `segments`. Segment wall times are local observations; a detached observation
+can include time while the submitter was absent. `starting_posted_usd` and `ending_posted_usd`
+are cumulative observations, and `posted_usd_delta` is their difference when both are known.
+Late posts can appear in a later segment, so deltas are not exact turn costs. Treat segmented
+runs separately from single-turn baselines.
+
+The Python API uses `run_pipeline_stage(..., resume_state=Path(...), continuation=...)`
+with a fresh `KosmosAgentUnderTest` configured for the receipt's deployment and the new limits.
+For offline finalization, pass `finalize_state=Path(...)` and omit `executor`.

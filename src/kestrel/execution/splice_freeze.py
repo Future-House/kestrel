@@ -273,7 +273,6 @@ def prepare_log_for_promote(
 ) -> dict[str, Any]:
     """Write ``handoff.json`` only for a unique, complete source with matching output hashes."""
     log_dir = Path(log_dir)
-    materialize_named_files(log_dir, [name for name in names if name != source_name])
     dest = log_dir / HANDOFF_FILENAME
     dest.unlink(missing_ok=True)
     status, missing, selected = select_splice_handoff(
@@ -286,6 +285,7 @@ def prepare_log_for_promote(
     if selected is None:
         return {"complete": False, "missing": missing, "handoff": None, "status": status}
     body, manifest = selected
+    materialize_named_files(log_dir, [name for name in names if name != source_name])
     (log_dir / source_name).write_bytes(body)
     dest.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return {"complete": True, "missing": [], "handoff": str(dest), "status": status}

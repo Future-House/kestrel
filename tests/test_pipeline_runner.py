@@ -6,6 +6,7 @@ import hashlib
 import json
 import sys
 import types
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from typer.testing import CliRunner
 
 from kestrel.cli import app
 from kestrel.integrations.kosmos import ARIES_JOB_NAME, KosmosAgentUnderTest
+from kestrel.integrations.kosmos_monitor import KosmosMonitor, read_monitor_state
 from kestrel.models.handoff import load_handoff
 from kestrel.pipelines import (
     PIPELINE_RUN_SCHEMA_VERSION,
@@ -337,6 +339,199 @@ def test_kosmos_stage_to_python_stage_chain_and_checkpoint_replay(tmp_path: Path
     )
 
 
+def test_pipeline_recovery_cli_exposes_resume_and_finalize() -> None:
+    result = CliRunner().invoke(app, ["pipeline", "run-stage", "--help"])
+    assert result.exit_code == 0
+    for option in ("--resume-state", "--continuation", "--ttl-seconds", "--finalize"):
+        assert option in result.output
+
+
+@pytest.fixture
+def recoverable_stage(tmp_path):
+    pkg = _make_package(tmp_path)
+    case = tmp_path / "case.json"
+    case.write_text("{}", encoding="utf-8")
+    output = tmp_path / "run"
+    common = dict(output_dir=output, params={"CASE_ID": "case-01"},
+                  extra_inputs={"case_input.json": case}, handoff_source_name="stage_handoff.json")
+    cli = ["pipeline", "run-stage", str(pkg), "extract", "--output-dir", str(output),
+           "--param", "CASE_ID=case-01", "--input", f"case_input.json={case}",
+           "--handoff-source", "stage_handoff.json"]
+    return pkg, common, cli, output / "extract" / "log" / "monitor.json"
+
+
+def test_pipeline_resume_cli_preserves_session_and_segment_telemetry(
+    recoverable_stage, monkeypatch,
+):
+    pkg, common, cli, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries=_stage1_entries(), emit_entries=False)
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    first = run_pipeline_stage(pkg, "extract", **common, executor=KosmosAgentUnderTest(
+        client, timeout_s=2, ttl_seconds=3_600, monotonic=lambda: now, sleep=sleep,
+        usage_post_timeout_s=0,
+    ))
+    assert first.status == "incomplete"
+    assert client.send_kwargs[0]["ttl_seconds"] == 3_600
+    before = read_monitor_state(state_path)
+    assert before["segments"][0]["elapsed_s"] == 2
+    assert before["segments"][0]["ending_posted_usd"] == 1.25
+    client.emit_entries = True
+    client.cost_usd = 2.0
+    initial_uploads = list(client.uploads)
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
+        client, **kw, poll_interval_s=0, usage_post_timeout_s=0,
+    ))
+    args = [*cli, "--executor", "kosmos", "--allow-paid-api", "--max-usd", "3",
+            "--max-wall-s", "60", "--ttl-seconds", "7200", "--resume-state",
+            str(state_path), "--continuation", "Continue writing the remaining output."]
+    for required in ("--allow-paid-api", "--max-usd", "--max-wall-s", "--continuation"):
+        i = args.index(required)
+        width = 1 if required == "--allow-paid-api" else 2
+        assert CliRunner().invoke(app, args[:i] + args[i + width:]).exit_code != 0
+    assert len(client.send_kwargs) == 1
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert len(client.send_kwargs) == 2
+    assert len(client.personas) == 1 and client.uploads == initial_uploads
+    assert client.send_kwargs[-1] == {
+        "session_id": client.session_id, "project_id": client.project_id,
+        "message": "Continue writing the remaining output.", "timeout": 60,
+        "ttl_seconds": 7200, "job_name": ARIES_JOB_NAME,
+    }
+    after = read_monitor_state(state_path)
+    receipt = json.loads(state_path.with_name("stage_run.json").read_text())
+    assert receipt["run_id"] == first.run_id
+    assert receipt["cost_usd"] == 2.0  # Cumulative, not 1.25 + 2.0.
+    assert receipt["segmented_run"] is after["segmented_run"] is True
+    assert receipt["resume_of"] == after["resume_of"] == before["segments"][0]["segment_id"]
+    assert receipt["segments"] == after["segments"]
+    assert after["segments"][0] == before["segments"][0]
+    assert after["segments"][1]["posted_usd_delta"] == 0.75
+    assert after["segments"][1]["max_usd"] == 3
+    assert sha256_file(Path(receipt["handoff_path"])) == receipt["handoff_sha256"]
+    assert CliRunner().invoke(app, args).exit_code != 0
+    assert len(client.send_kwargs) == 2
+
+
+@pytest.mark.parametrize("invalid", [
+    "session_id", "project_id", "persona_id", "stage", "deployment", "cap", "dispatch_unknown",
+])
+def test_pipeline_resume_fails_closed(recoverable_stage, monkeypatch, invalid):
+    pkg, common, _, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries={}, cost_usd=2.0)
+    ticks = iter(range(100))
+    first = run_pipeline_stage(pkg, "extract", **common, executor=KosmosAgentUnderTest(
+        client, timeout_s=10, monotonic=lambda: next(ticks), usage_post_timeout_s=0,
+        poll_interval_s=0,
+    ))
+    assert first.status == "incomplete"
+    prior = read_monitor_state(state_path)
+    if invalid in {"session_id", "project_id", "persona_id"}:
+        prior[invalid] = "wrong-id"
+        state_path.write_text(json.dumps(prior))
+    if invalid == "stage":
+        common["params"] = {"CASE_ID": "different-case"}
+    agent = KosmosAgentUnderTest(client, timeout_s=60, usd_cap=1 if invalid == "cap" else 4,
+                                api_stage="staging" if invalid == "deployment" else None)
+    resume = dict(**common, resume_state=state_path, continuation="Continue.")
+    if invalid in {"session_id", "project_id", "persona_id", "stage"}:
+        with pytest.raises(PipelineError, match=r"do not match|differs from"):
+            run_pipeline_stage(pkg, "extract", **resume, executor=agent)
+    elif invalid in {"deployment", "cap"}:
+        failure = run_pipeline_stage(pkg, "extract", **resume, executor=agent)
+        assert failure.status == "failed"
+        assert "eligible receipt" in failure.error or "Cumulative USD cap" in failure.error
+    else:
+        send = client.send_chat_message
+
+        def accepted_but_reply_lost(**kwargs):
+            send(**kwargs)
+            raise TimeoutError("provider dispatch accepted, reply lost")
+
+        monkeypatch.setattr(client, "send_chat_message", accepted_but_reply_lost)
+        failure = run_pipeline_stage(pkg, "extract", **resume, executor=agent)
+        assert failure.status == "failed" and "outcome unknown" in failure.error
+        pending = read_monitor_state(state_path)
+        assert pending["continuation_dispatch"] == "pending"
+        # A later monitor exit does not turn an ambiguous dispatch into a safe retry.
+        pending["final"] = True
+        state_path.write_text(json.dumps(pending))
+        retry = run_pipeline_stage(pkg, "extract", **resume, executor=KosmosAgentUnderTest(
+            client, timeout_s=60, usd_cap=4,
+        ))
+        assert retry.status == "failed"
+    assert len(client.messages) == (2 if invalid == "dispatch_unknown" else 1)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_pipeline_finalize_cli_after_detached_monitor(recoverable_stage, monkeypatch, valid):
+    pkg, common, cli, state_path = recoverable_stage
+    entries = _stage1_entries()
+    if not valid:
+        entries["stage1_out.json"] = b"{}"
+    client = _FakeKosmosStageClient(entries=entries)
+
+    def exit_on_first_poll(**_kwargs):
+        raise SystemExit(1)
+
+    original = client.get_tasks
+    monkeypatch.setattr(client, "get_tasks", exit_on_first_poll)
+    with pytest.raises(SystemExit):
+        run_pipeline_stage(pkg, "extract", **common, executor=KosmosAgentUnderTest(client))
+    assert not state_path.with_name("stage_run.json").exists()
+    pending = CliRunner().invoke(app, [*cli, "--finalize", str(state_path)])
+    assert pending.exit_code != 0
+    monkeypatch.setattr(client, "get_tasks", original)
+    now = datetime.now(UTC)
+
+    def sleep(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    saved = read_monitor_state(state_path)
+    monitor = KosmosMonitor(
+        client, session_id=saved["session_id"], project_id=saved["project_id"],
+        dest=state_path.parent, max_usd=5, max_wall_s=1, now=lambda: now, sleep=sleep,
+    )
+    state = monitor.run()
+    assert state["final"] and not state["kosmos_complete"]
+    assert state["stage_binding"] == saved["stage_binding"]
+
+    def no_client(**_kwargs):
+        pytest.fail("Offline finalization must not construct a client")
+
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", no_client)
+    result = CliRunner().invoke(app, [*cli, "--finalize", str(state_path)])
+    receipt = json.loads(state_path.with_name("stage_run.json").read_text())
+    assert receipt["provenance"]["finalized_from_monitor"] is True
+    assert receipt["cost_usd"] == client.cost_usd
+    assert receipt["segments"] == state["segments"]
+    assert len(client.messages) == 1
+    if valid:
+        assert result.exit_code == 0, result.output
+        frozen_path = Path(receipt["handoff_path"])
+        assert receipt["handoff_sha256"] == sha256_file(frozen_path)
+        for item in load_handoff(frozen_path).outputs:
+            assert item.sha256 == sha256_file(frozen_path.parent / item.name)
+        assert run_pipeline_stage(pkg, "extract", **common, finalize_state=state_path).status == (
+            "completed"
+        )
+        (frozen_path.parent / "stage1_out.json").write_bytes(b"{}")
+        with pytest.raises(PipelineError, match="SHA-256 verification"):
+            run_pipeline_stage(pkg, "extract", **common, finalize_state=state_path)
+    else:
+        assert result.exit_code == 1
+        assert receipt["status"] == "failed" and receipt["handoff_path"] is None
+        assert not (common["output_dir"] / "handoffs" / "extract" / HANDOFF_FILENAME).exists()
+        # Failed validation must not shadow a later harvested output with stale local bytes.
+        assert not state_path.with_name("stage1_out.json").exists()
+
+
 def test_runtime_inputs_validation_and_collision(tmp_path: Path) -> None:
     pkg = _make_package(tmp_path)
     with pytest.raises(PipelineError, match="runtime inputs: missing"):
@@ -398,6 +593,15 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     assert prov["branch"] == "feat/fast-splices"
     assert prov["configured_system_arm"] is True
     assert "super-secret-token-xyz" not in json.dumps(prov)
+
+    monitor_kw = dict(session_id="s", project_id="p", dest="log", max_usd=2, max_wall_s=60)
+    KosmosMonitor.from_env(deployment_provenance=prov, **monitor_kw)
+    assert captured[-1] == {"stage": "DEV", "service_uri": "https://dev-aai-42.example.org"}
+    with pytest.raises(ValueError, match="endpoint differs"):
+        KosmosMonitor.from_env(
+            deployment_provenance={**prov, "api_base_url": "https://other.example.org"},
+            **monitor_kw,
+        )
 
     # Rejects credential-bearing URLs or query strings and bad suffixes
     with pytest.raises(ValueError, match="credentials"):

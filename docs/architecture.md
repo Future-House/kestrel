@@ -595,6 +595,17 @@ guarantee a hard USD ceiling without incremental provider usage or provider-enfo
 budgets.
 Details: `docs/usage.md`.
 
+Pipeline stages bind `monitor.json` to the pinned package, stage ID, run ID, parameters, input
+checksums, and upstream handoff digests before polling. An explicit continuation reuses the
+session, project, and deployment after validating this binding against the requested stage
+and the harvest IDs. Kestrel journals dispatch intent before sending because a lost response
+does not establish whether Edison accepted the message. Both `monitor.json` and
+`kestrel.pipeline_stage_run/v1` preserve per-segment observations and link resumed segments to
+prior ones; provider spend remains cumulative. Local finalization uses the same handoff and
+SHA-256 checks as foreground execution and does not infer provider completion. Resume and
+post-monitor finalization are **[built, offline tests]** (see
+[Recover a Kosmos pipeline stage](pipelines.md#recover-a-kosmos-pipeline-stage)).
+
 #### Execution graph (`kestrel.execution_graph/v1`) [built, synthetic fixtures]
 
 `kestrel.integrations.execution_graph` derives a redacted, provenance-linked execution index
@@ -648,7 +659,7 @@ for commands and the decision rule.
 | Non-inferiority (`accepted` / `rejected_quality` / `rejected_resource` / `no_data`) | **[built]** (`kestrel.stages.non_inferiority`; `kestrel stages decide`). ε is required; there is no silent 0. Null usage is `no_data`, never “cheaper.” No quality×(1/cost) product. |
 | Two-stage echo/python AUT (write JSON ledger → promote → read attachment) | **[built, toy]** (`src/kestrel/examples/stage_splice/`, `tests/fixtures/stage_splice/`) |
 | Repeated / multi-artifact `run-agent` (`--repeats`, repeatable `--artifact`, `kestrel.batch_run/v1`) | **[built]** sequential; `batch.json` means and spread; `--max-batch-usd` skips remaining |
-| Live Kosmos freeze from `data/kosmos_logs/` | **[planned]** |
+| Freeze a harvested Kosmos pipeline stage | **[built, offline tests]** (`run-stage --finalize` for a stage-bound receipt with a verified handoff). |
 | Isolation of development and held-out cases and variants | **[planned]**; split labels alone do not enforce isolation |
 | Claim matching for file outputs and Pareto analysis | **[planned]** |
 

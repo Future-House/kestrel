@@ -81,6 +81,21 @@ def _row_status(row: Any) -> str:
 
 
 def write_monitor_state(path: Path, state: dict[str, Any]) -> None:
+    if segments := state.get("segments"):
+        segment = segments[-1]
+        posted = (state.get("spend") or {}).get("posted_total_usd")
+        baseline = segment["starting_posted_usd"]
+        segment.update(
+            elapsed_s=state.get("segment_elapsed_s"),
+            ending_posted_usd=posted,
+            posted_usd_delta=(
+                posted - baseline
+                if posted is not None and baseline is not None and posted >= baseline
+                else None
+            ),
+            monitor_status=state.get("monitor_status"),
+            stop_reason=state.get("stop_reason"),
+        )
     atomic_write_text(path, json.dumps(dump_jsonable(state), indent=2) + "\n")
 
 
@@ -209,9 +224,20 @@ class KosmosMonitor:
             raise ImportError(
                 "Kosmos monitor requires the [edison] extra: pip install 'fhkestrel[edison]'"
             ) from exc
+        from kestrel.integrations.kosmos import _client_base_url, _sanitize_service_uri
+
         kwargs.pop("client", None)
+        deployment = kwargs.pop("deployment_provenance", None) or {}
+        client_kw = {}
+        if stage := deployment.get("api_stage"):
+            client_kw["stage"] = stage.upper()
+        if uri := _sanitize_service_uri(deployment.get("service_uri")):
+            client_kw["service_uri"] = uri
         kwargs.setdefault("execution_type", ExecutionType.SESSION)
-        return cls(client=EdisonClient(), **kwargs)
+        client = EdisonClient(**client_kw)
+        if (expected := deployment.get("api_base_url")) and _client_base_url(client) != expected:
+            raise ValueError("Kosmos monitor client endpoint differs from the receipt")
+        return cls(client=client, **kwargs)
 
     def run(self) -> dict[str, Any]:
         """Observe until the local wall deadline, including poll and harvest I/O."""
@@ -449,6 +475,13 @@ class KosmosMonitor:
                 if harvest_partial is None else harvest_partial
             ),
         }
+        if state.get("segments"):
+            launched = _parse_iso(state.get("launched_at"))
+            if launched is not None:
+                state["segment_elapsed_s"] = max(
+                    state.get("segment_elapsed_s") or 0.0,
+                    (self._now() - launched).total_seconds(),
+                )
         write_monitor_state(self.state_path, state)
         self.last_state = state
         return state
@@ -470,6 +503,8 @@ class KosmosMonitor:
         dest = raw.get("complete_log_dir")
         if dest and Path(dest).resolve() != self.dest.resolve():
             raise ValueError(f"Kosmos harvest destination does not match {self.state_path}")
+        if self.persona_id and raw.get("persona_id") not in (None, self.persona_id):
+            raise ValueError(f"Kosmos persona does not match {self.state_path}")
         self.last_state = raw
         self.persona_id = self.persona_id or raw.get("persona_id")
         started = _parse_iso(raw.get("wall_started_at"))

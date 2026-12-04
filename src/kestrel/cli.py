@@ -2392,11 +2392,13 @@ def kosmos_monitor(
     if not allow_paid_api:
         raise typer.BadParameter("Kosmos monitor needs --allow-paid-api for live access")
     try:
+        deployment = None
         if state is not None:
             if any(v is not None for v in (session_id, project_id, persona_id, complete_log_dir)):
                 raise ValueError("Use --state or explicit IDs and destination, not both")
             state = state.resolve()
             saved = read_monitor_state(state)
+            deployment = saved.get("deployment_provenance")
             session_id, project_id = saved["session_id"], saved["project_id"]
             persona_id = saved.get("persona_id")
             complete_log_dir = Path(saved.get("complete_log_dir") or state.parent)
@@ -2424,6 +2426,7 @@ def kosmos_monitor(
             max_wall_s=max_wall_s,
             state_path=state,
             poll_interval_s=poll_interval_s,
+            **({"deployment_provenance": deployment} if deployment else {}),
         )
         result = monitor.run()
         if not result.get("harvest_partial") and (complete_log_dir / "manifest.json").is_file():
@@ -2640,6 +2643,8 @@ def _build_cli_stage_executor(
     deployment_revision: str | None,
     branch: str | None,
     upload_addendum: bool,
+    ttl_seconds: int | None = None,
+    resume_state: Path | None = None,
 ):
     from kestrel.pipelines import PythonStageExecutor
 
@@ -2656,6 +2661,9 @@ def _build_cli_stage_executor(
                 "Live Kosmos stage execution requires explicit --max-usd and --max-wall-s"
             )
         from kestrel.integrations.kosmos import KosmosAgentUnderTest
+        from kestrel.integrations.kosmos_monitor import read_monitor_state, require_monitor_caps
+
+        require_monitor_caps(max_usd, max_wall_s)
 
         def _factory(_stage_task, log_dir: Path, handoff_spec):
             kw: dict = {
@@ -2665,6 +2673,14 @@ def _build_cli_stage_executor(
                 "required_handoff": handoff_spec,
                 "upload_addendum": upload_addendum,
             }
+            if ttl_seconds is not None:
+                kw["ttl_seconds"] = ttl_seconds
+            if resume_state is not None:
+                deployment = read_monitor_state(resume_state)["deployment_provenance"]
+                kw.update({key: deployment[key] for key in (
+                    "job_name", "api_stage", "service_uri", "deployment_suffix",
+                    "deployment_revision", "branch", "resolved_models",
+                ) if key in deployment})
             if job_name:
                 kw["job_name"] = job_name
             if deployment_suffix:
@@ -2691,8 +2707,8 @@ def pipeline_run_stage(
     stage_id: Annotated[str, typer.Argument(help="Stage to execute.")],
     output_dir: Annotated[Path, typer.Option("--output-dir", help="Run output directory.")],
     executor: Annotated[
-        str, typer.Option("--executor", help="'python:<module>:<attr>' or 'kosmos'.")
-    ],
+        str | None, typer.Option("--executor", help="'python:<module>:<attr>' or 'kosmos'.")
+    ] = None,
     param: Annotated[
         list[str] | None, typer.Option("--param", help="NAME=VALUE. Repeatable.")
     ] = None,
@@ -2714,9 +2730,25 @@ def pipeline_run_stage(
     allow_paid_api: Annotated[
         bool, typer.Option("--allow-paid-api", help="Authorize live paid Kosmos API calls.")
     ] = False,
-    max_usd: Annotated[float | None, typer.Option("--max-usd", help="Per-stage USD cap.")] = None,
+    max_usd: Annotated[
+        float | None, typer.Option("--max-usd", help="Cumulative posted session+project USD cap.")
+    ] = None,
     max_wall_s: Annotated[
-        float | None, typer.Option("--max-wall-s", help="Per-stage wall-clock cap (seconds).")
+        float | None,
+        typer.Option("--max-wall-s", help="Wall-clock cap for this segment (seconds)."),
+    ] = None,
+    ttl_seconds: Annotated[
+        int | None, typer.Option("--ttl-seconds", help="Sandbox TTL (60 to 86400 seconds).")
+    ] = None,
+    resume_state: Annotated[
+        Path | None,
+        typer.Option("--resume-state", help="Continue the session in this monitor.json."),
+    ] = None,
+    continuation: Annotated[
+        str | None, typer.Option("--continuation", help="One explicit message for the next turn.")
+    ] = None,
+    finalize: Annotated[
+        Path | None, typer.Option("--finalize", help="Freeze from this monitor.json offline.")
     ] = None,
     job_name: Annotated[
         str | None, typer.Option("--job-name", help="Custom Kosmos job name.")
@@ -2741,10 +2773,20 @@ def pipeline_run_stage(
         typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
     ] = True,
 ) -> None:
-    """Execute one package stage and freeze its verified handoff."""
+    """Execute, resume, or finalize one stage and freeze its verified handoff."""
     from kestrel.pipelines import PipelineError, run_pipeline_stage
 
     try:
+        if finalize is not None:
+            if allow_paid_api or any(v is not None for v in (
+                executor, resume_state, continuation, max_usd, max_wall_s, ttl_seconds,
+                job_name, deployment_suffix, api_stage, service_uri, deployment_revision, branch,
+            )):
+                raise ValueError("--finalize is offline and does not accept executor options")
+        elif executor is None:
+            raise ValueError("Use --executor to execute or resume a stage")
+        if resume_state is not None and executor not in {"kosmos", "edison-chat"}:
+            raise ValueError("--resume-state requires --executor kosmos")
         built_exec = _build_cli_stage_executor(
             executor,
             allow_paid_api=allow_paid_api,
@@ -2757,7 +2799,9 @@ def pipeline_run_stage(
             deployment_revision=deployment_revision,
             branch=branch,
             upload_addendum=upload_addendum,
-        )
+            ttl_seconds=ttl_seconds,
+            resume_state=resume_state,
+        ) if executor is not None else None
         record = run_pipeline_stage(
             package,
             stage_id,
@@ -2770,6 +2814,9 @@ def pipeline_run_stage(
             },
             handoff_source_name=handoff_source,
             freeze_dir=freeze_dir,
+            resume_state=resume_state,
+            continuation=continuation,
+            finalize_state=finalize,
         )
         typer.echo(record.model_dump_json(indent=2))
         if record.status != "completed":

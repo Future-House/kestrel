@@ -841,7 +841,8 @@ Kestrel reuses the persona named `kestrel-kosmos-watchdog` (or `KESTREL_KOSMOS_P
 creates a project for each run by default. Immediately after dispatch returns the session ID,
 `run-agent` atomically writes `monitor.json` in the complete-log directory and prints the exact
 session ID, project ID, and state path. This receipt records the launch time, destination, and
-watchdog limits before polling and starts with unknown posted USD.
+watchdog limits before polling and starts with unknown posted USD. The AUT passes a sandbox
+`ttl_seconds` on each turn (14400 seconds by default), independently of the turn timeout.
 
 The watchdog polls SESSION usage, conversation, and project tasks until its wall limit
 (720 seconds by default), a budget threshold, or a configured child stop. For a
@@ -948,6 +949,7 @@ provider work can continue after a stop request.
 | Automatic resubmit after an ambiguous API outcome | **unsupported** (would risk duplicate charges) |
 | Real-time subagent accounting | **lagging**: zeros until `success` on named jobs that have not spawned children |
 | Recover monitor after the local submitter exits | **[built]** (`kestrel kosmos monitor`; posted USD lower bound; no Aries terminal status) |
+| Resume a Kosmos pipeline stage or freeze a detached harvest | **[built, offline tests]** (`run-stage --resume-state` or `run-stage --finalize`; see [Recover a Kosmos pipeline stage](pipelines.md#recover-a-kosmos-pipeline-stage)) |
 | Hard USD ceiling / invoice stop | **unsupported** (needs incremental provider usage or per-request budgets) |
 | Kosmos chat submit + raw complete log on disk | **[built]** (`data/kosmos_logs/`; gitignored) |
 | `AgentResponse.trace` full `agent_state` / stuffing trajectories into `answer` | **[planned]** / **unsupported** (thin index **[built]** on Kosmos) |

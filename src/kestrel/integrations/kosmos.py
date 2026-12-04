@@ -54,6 +54,8 @@ from kestrel.integrations.kosmos_monitor import (
     _session_tokens,
     interrupt_chat_session,
     interrupt_turn_observation,
+    read_monitor_state,
+    require_monitor_caps,
     write_monitor_state,
 )
 from kestrel.integrations.sql_usage import SqlUsageCollector, poll_sql_usage, sql_usd_cap_tripped
@@ -77,6 +79,7 @@ _FAILED = frozenset({"fail", "cancelled", "truncated"})
 _CHAT_FAILED = frozenset({"failed", "fail"})
 DEFAULT_TEST_USD_CAP = 5.0
 DEFAULT_TIMEOUT_S = 720.0
+DEFAULT_TTL_SECONDS = 14_400
 DEFAULT_USAGE_POST_TIMEOUT_S = 90.0
 
 # First line of Aries send_message.display_text only. Never Heron query or the body.
@@ -356,6 +359,7 @@ class KosmosAgentUnderTest:
         name: str | None = None,
         version: str = "edison-client",
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
         poll_interval_s: float = 5.0,
         min_runtime_s: float = 20.0,
         min_stable_polls: int = 2,
@@ -391,8 +395,10 @@ class KosmosAgentUnderTest:
     ):
         import time
 
-        if timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
+        if not 0 < timeout_s <= 172_800:
+            raise ValueError("timeout_s must be positive and at most 172800")
+        if type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 86_400:
+            raise ValueError("ttl_seconds must be an integer between 60 and 86400")
         if poll_interval_s < 0:
             raise ValueError("poll_interval_s must be >= 0")
         self.client = client
@@ -400,6 +406,7 @@ class KosmosAgentUnderTest:
         self.name = name or f"kosmos:{job_name}"
         self.version = version
         self.timeout_s = timeout_s
+        self.ttl_seconds = ttl_seconds
         self.poll_interval_s = poll_interval_s
         self.min_runtime_s = min_runtime_s
         # Retain min_stable_polls for callers; message stability is not a completion signal.
@@ -788,7 +795,8 @@ class KosmosAgentUnderTest:
             message=KOSMOS_SPAN_LEDGER_ADDENDUM,
             job_name=self.job_name,
             session_id=uuid_or_str(self.last_session_id),
-            timeout=int(self.timeout_s),
+            timeout=max(30, int(self.timeout_s)),
+            ttl_seconds=self.ttl_seconds,
         )
         self._span_addendum_sent = True
         self._n_user_sends += 1
@@ -819,7 +827,8 @@ class KosmosAgentUnderTest:
             message=KOSMOS_CONTINUE_ADDENDUM,
             job_name=self.job_name,
             session_id=uuid_or_str(self.last_session_id),
-            timeout=int(self.timeout_s),
+            timeout=max(30, int(self.timeout_s)),
+            ttl_seconds=self.ttl_seconds,
         )
         self._continue_sent = True
         self._n_user_sends += 1
@@ -1292,18 +1301,7 @@ class KosmosAgentUnderTest:
             wait = self.poll_interval_s if self.poll_interval_s > 0 else 0.0
             self._sleep(min(wait, remaining) if wait else 0.0)
 
-    def run(self, task: TaskInput) -> AgentResponse:
-        self.last_session_elapsed_s = None
-        self.setup_timed_out_before_dispatch = False
-        self._launch_steps = []
-        self._dispatch_attempted = False
-        if self.complete_log_dir is None:
-            self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
-        dest = self.complete_log_dir
-        state_path = dest / MONITOR_STATE_NAME
-        if state_path.exists() or (dest / "manifest.json").exists():
-            raise ValueError(f"Kosmos complete-log destination already contains a run: {dest}")
-        dest.mkdir(parents=True, exist_ok=True)
+    def _launch_initial(self, task: TaskInput) -> Any:
         project_id = self._ensure_project()
         bases = list(self.attachment_bases) or [Path.cwd()]
         files = normalize_attachments(
@@ -1346,18 +1344,79 @@ class KosmosAgentUnderTest:
             "project_id": uuid_or_str(project_id),
             "message": query,
             "job_name": self.job_name,
-            "timeout": int(self.timeout_s),
+            "timeout": max(30, int(self.timeout_s)),
+            "ttl_seconds": self.ttl_seconds,
         }
         if storage_ids:
             send_kw["data_storage_ids"] = storage_ids
-        sent = self._launch_step("send_chat_message", self.client.send_chat_message, **send_kw)
-        session_id = as_id(sent if isinstance(sent, (str, UUID)) else _field(sent, "session_id"))
-        if not session_id:
-            raise RuntimeError("send_chat_message returned no session_id")
-        self.last_session_id = session_id
+        return self._launch_step("send_chat_message", self.client.send_chat_message, **send_kw)
+
+    @staticmethod
+    def _sent_session_id(sent: Any) -> str | None:
+        return as_id(sent if isinstance(sent, (str, UUID)) else _field(sent, "session_id"))
+
+    def run(
+        self,
+        task: TaskInput,
+        *,
+        stage_binding: dict[str, Any] | None = None,
+        resume_state: dict[str, Any] | None = None,
+        continuation: str | None = None,
+    ) -> AgentResponse:
+        self.last_session_elapsed_s = None
+        self.setup_timed_out_before_dispatch = False
+        self._launch_steps = []
+        self._dispatch_attempted = False
+        if self.complete_log_dir is None:
+            self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
+        dest = self.complete_log_dir
+        state_path = dest / MONITOR_STATE_NAME
         cap = self.usd_cap if self.usd_cap is not None else (
             self.budget.max_usd if self.budget is not None else None
         )
+        segments: list[dict[str, Any]] = []
+        start_posted = None
+        if resume_state is not None:
+            require_monitor_caps(cap, self.timeout_s)
+            if not continuation or not continuation.strip() or not stage_binding:
+                raise ValueError("Kosmos resume requires a stage binding and continuation message")
+            prior = resume_state
+            if (
+                self.last_session_id is not None
+                or prior.get("stage_binding") != stage_binding
+                or prior.get("deployment_provenance") != self.deployment_provenance()
+                or prior.get("complete_log_dir") != str(dest.resolve())
+                or prior.get("final") is not True
+                or prior.get("continuation_dispatch") == "pending"
+                or prior.get("monitor_status") == "handoff_validated"
+            ):
+                raise ValueError("Kosmos resume requires a fresh executor and eligible receipt")
+            for key in ("persona_id", "project_id"):
+                saved = prior.get(key)
+                if not saved or getattr(self, key) not in (None, saved):
+                    raise ValueError(f"Kosmos resume {key} mismatch")
+                setattr(self, key, saved)
+            session_id = prior["session_id"]
+            segments = list(prior["segments"])
+            start_posted = prior["spend"].get("posted_total_usd")
+            if start_posted is not None and start_posted >= cap:
+                raise ValueError("Cumulative USD cap must exceed the prior posted total")
+        else:
+            if continuation is not None:
+                raise ValueError("Kosmos continuation requires resume state")
+            if self.project_id is None:
+                start_posted = 0.0  # A new session and project have no prior posted spend.
+            if state_path.exists() or (dest / "manifest.json").exists():
+                raise ValueError(f"Kosmos complete-log destination already contains a run: {dest}")
+            dest.mkdir(parents=True, exist_ok=True)
+            sent = self._launch_initial(task)
+            session_id = self._sent_session_id(sent)
+            if not session_id:
+                raise RuntimeError("send_chat_message returned no session_id")
+
+        project_id = self.project_id
+        self.last_session_id = session_id
+        launched = datetime.now(UTC).isoformat()
         self._watchdog_state = {
             "schema_version": MONITOR_SCHEMA,
             "session_id": session_id,
@@ -1368,7 +1427,8 @@ class KosmosAgentUnderTest:
             "complete_log_dir": str(dest.resolve()),
             "max_usd": cap,
             "max_wall_s": self.timeout_s,
-            "launched_at": datetime.now(UTC).isoformat(),
+            "launched_at": launched,
+            "ttl_seconds": self.ttl_seconds,
             "spend": self._scoped_spend(None, []),
             "usage_posted": False,
             "tokens": _session_tokens(None),
@@ -1378,7 +1438,25 @@ class KosmosAgentUnderTest:
             "kosmos_complete": False,
             "monitor_status": "launched",
         }
-        self._save_watchdog_state()
+        if stage_binding is not None:
+            self._watchdog_state.update(
+                stage_binding=stage_binding,
+                segmented_run=resume_state is not None,
+                resume_of=segments[-1]["segment_id"] if segments else None,
+                segment_elapsed_s=0.0,
+                segments=[*segments, {
+                    "segment_id": uuid4().hex,
+                    "launched_at": launched,
+                    "max_usd": cap,
+                    "max_wall_s": self.timeout_s,
+                    "ttl_seconds": self.ttl_seconds,
+                    "starting_posted_usd": start_posted,
+                }],
+            )
+        if resume_state is not None:
+            sent = self._dispatch_continuation(state_path, resume_state, continuation)
+        else:
+            self._save_watchdog_state()
         print(f"kosmos session_id={session_id} project_id={project_id} "
               f"state={state_path.resolve()} complete_log={dest.resolve()}", flush=True)
         self._n_user_sends = 1
@@ -1402,6 +1480,7 @@ class KosmosAgentUnderTest:
         }
         if self._chat_failed(send_status):
             self._finish_harvest()
+            self._save_watchdog_state(monitor_status="incomplete", final=True)
             raise RuntimeError(f"kosmos chat {session_id} dispatch status {send_status}")
 
         started = self._monotonic()
@@ -1427,8 +1506,10 @@ class KosmosAgentUnderTest:
                     except Exception:
                         conv = None
                 elapsed = self._monotonic() - started
+                if stage_binding is not None:
+                    self._save_watchdog_state(segment_elapsed_s=elapsed)
                 self._apply_structured_send_message_roles(conv)
-                if self.required_handoff is None:
+                if self.required_handoff is None and resume_state is None:
                     self._maybe_continue_after_app_gate(conv)
                 self._resolve_pending_roles(kids)
                 for kid in kids:
@@ -1439,11 +1520,13 @@ class KosmosAgentUnderTest:
                     named = self._has_named_child_role(kids)
                     pending = self._has_unresolved_pending()
                     if named or (saw_send and not pending):
-                        self._maybe_span_addendum(kids)
+                        if resume_state is None:
+                            self._maybe_span_addendum(kids)
                         self._cancel_inflight(usage, reason="child_trajectory")
                         break
                 if self.max_children is not None and len(kids) >= self.max_children > 0:
-                    self._maybe_span_addendum(kids)
+                    if resume_state is None:
+                        self._maybe_span_addendum(kids)
                     self._cancel_inflight(usage, reason="max_children")
                     break
                 if self._budget_tripped(usage, elapsed, child_ids=list(statuses)):
@@ -1466,7 +1549,10 @@ class KosmosAgentUnderTest:
                             self.last_session_elapsed_s = observed_at - started
                             handoff_validated = True
                             break
-                        if selected is None and (gate := _acknowledged_app_gate(conv)):
+                        if (
+                            resume_state is None and selected is None
+                            and (gate := _acknowledged_app_gate(conv))
+                        ):
                             if self._maybe_continue_after_app_gate(conv):
                                 continued_gate = gate
                             elif continued_gate is not None and continued_gate != gate:
@@ -1491,6 +1577,11 @@ class KosmosAgentUnderTest:
         finally:
             for sig, prev in bound:
                 signal.signal(sig, prev)
+            if stage_binding is not None:
+                self._save_watchdog_state(segment_elapsed_s=(
+                    self.last_session_elapsed_s
+                    if self.last_session_elapsed_s is not None else self._monotonic() - started
+                ))
             if self._watchdog_state.get("stop_requested"):
                 self._save_watchdog_state(monitor_status="incomplete", final=True)
 
@@ -1523,6 +1614,41 @@ class KosmosAgentUnderTest:
             f"kosmos session {session_id}: {reason}; provider completion unknown",
             response=mapped,
         )
+
+    def _dispatch_continuation(
+        self, state_path: Path, prior: dict[str, Any], message: str | None,
+    ) -> Any:
+        # The marker serializes resume submitters. A durable pending state forbids replay
+        # even if the provider accepted the turn but its response was lost.
+        lock = state_path.with_name(".resume-dispatch")
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise ValueError("A continuation dispatch already owns this receipt") from exc
+        try:
+            if read_monitor_state(state_path) != prior:
+                raise ValueError("Kosmos resume receipt changed before dispatch")
+            self._save_watchdog_state(continuation_dispatch="pending", monitor_status="dispatching")
+            try:
+                sent = self.client.send_chat_message(
+                    session_id=uuid_or_str(prior["session_id"]),
+                    project_id=uuid_or_str(prior["project_id"]),
+                    message=message,
+                    timeout=max(30, int(self.timeout_s)),
+                    ttl_seconds=self.ttl_seconds,
+                    job_name=self.job_name,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Continuation dispatch outcome unknown ({type(exc).__name__}); "
+                    "reattach the monitor without resending"
+                ) from None
+            if self._sent_session_id(sent) != prior["session_id"]:
+                raise RuntimeError("Continuation returned a different or missing session ID")
+            self._save_watchdog_state(continuation_dispatch="returned", monitor_status="launched")
+            return sent
+        finally:
+            lock.unlink()
 
     def _finish_harvest(self) -> None:
         self._refresh_usage()

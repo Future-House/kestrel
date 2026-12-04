@@ -12,6 +12,7 @@ import asyncio
 import datetime as dt
 import importlib
 import inspect
+import json
 import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -22,12 +23,16 @@ from uuid import uuid4
 
 from pydantic import Field, JsonValue
 
+from kestrel.api.files import atomic_write_text
 from kestrel.execution.runner import AgentIncomplete, AgentUnderTest
 from kestrel.execution.splice_freeze import (
     HandoffSpec,
     materialize_named_files,
     prepare_log_for_promote,
+    select_splice_handoff,
 )
+from kestrel.integrations.kosmos import KosmosAgentUnderTest
+from kestrel.integrations.kosmos_monitor import MONITOR_STATE_NAME, read_monitor_state
 from kestrel.models import (
     AgentResponse,
     UsageQuery,
@@ -217,6 +222,9 @@ class StageRunRecord(StrictModel):
     total_tokens: int | None = Field(default=None, ge=0)
     usage: UsageSnapshot | None = None
     provenance: dict[str, JsonValue] = Field(default_factory=dict)
+    segmented_run: bool = False
+    resume_of: str | None = None
+    segments: list[dict[str, JsonValue]] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -425,11 +433,13 @@ def _freeze_stage_outputs(
             )
         target = dest / name
         shutil.copy2(src, target)
+        if sha256_file(target) != actual:
+            raise PipelineError(f"stage {stage_id!r} frozen output {name!r} failed verification")
         frozen_outputs.append(HandoffOutput(name=name, sha256=actual, path=name))
 
     frozen = manifest.model_copy(update={"outputs": frozen_outputs})
     handoff_file = dest / HANDOFF_FILENAME
-    handoff_file.write_text(frozen.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(handoff_file, frozen.model_dump_json(indent=2) + "\n")
     return handoff_file, frozen
 
 
@@ -445,7 +455,7 @@ def run_pipeline_stage(
     pkg: Path,
     stage_id: str,
     *,
-    executor: StageExecutor,
+    executor: StageExecutor | None = None,
     output_dir: Path,
     params: Mapping[str, str] | None = None,
     handoffs: Mapping[str, Path] | None = None,
@@ -453,17 +463,38 @@ def run_pipeline_stage(
     handoff_source_name: str | None = None,
     freeze_dir: Path | None = None,
     run_id: str | None = None,
+    resume_state: Path | None = None,
+    continuation: str | None = None,
+    finalize_state: Path | None = None,
 ) -> StageRunRecord:
-    """Compile, execute, and freeze one stage from a validated pipeline package.
+    """Execute or recover one stage and write its receipt and verified handoff.
 
-    Writes ``stage_run.json`` inside ``output_dir / stage_id / log`` and, on verified
-    completion, writes ``handoff.json`` + produced files inside ``freeze_dir / stage_id``.
+    Resume uses a fresh Kosmos executor with a cumulative USD cap and a new wall cap.
+    Finalization uses only the harvested files and monitor receipt, without an executor.
+    Both recovery modes require the original package, parameters, and inputs.
     """
+    if resume_state is not None and finalize_state is not None:
+        raise PipelineError("Resume and finalization are mutually exclusive")
+    if (resume_state is None) != (continuation is None) or (
+        continuation is not None and not continuation.strip()
+    ):
+        raise PipelineError("Resume requires a nonempty explicit continuation message")
+    if (executor is None) != (finalize_state is not None):
+        raise PipelineError("An executor is required except for offline finalization")
+    recovery_path = resume_state or finalize_state
+    saved = read_monitor_state(Path(recovery_path)) if recovery_path is not None else None
     pkg = Path(pkg).resolve()
     manifest = require_valid(pkg)
     stage = manifest.stage(stage_id)
     manifest_sha = sha256_file(pkg / META_DIR / MANIFEST_NAME)
-    rid = run_id or f"{manifest.pipeline_id}-{stage_id}-{uuid4().hex[:8]}"
+    binding = saved.get("stage_binding") if saved is not None else None
+    if saved is not None and (
+        not isinstance(binding, dict) or not isinstance(binding.get("run_id"), str)
+    ):
+        raise PipelineError("Kosmos receipt has no verifiable pipeline stage binding")
+    rid = run_id or (binding["run_id"] if binding else None) or (
+        f"{manifest.pipeline_id}-{stage_id}-{uuid4().hex[:8]}"
+    )
     params_dict = {str(k): str(v) for k, v in (params or {}).items()}
     handoff_dirs = {str(k): Path(v).resolve() for k, v in (handoffs or {}).items()}
 
@@ -491,12 +522,70 @@ def run_pipeline_stage(
         else None
     )
 
-    resolved = resolve_stage_executor(
-        executor,
-        stage_task=stage_task,
-        log_dir=log_dir,
-        handoff_spec=handoff_spec,
+    stage_binding = {
+        "pipeline_id": manifest.pipeline_id,
+        "stage_id": stage_id,
+        "run_id": rid,
+        "package_manifest_sha256": manifest_sha,
+        "parameters": params_dict,
+        "input_checksums": dict(stage_task.input_checksums),
+        "upstream_handoffs": upstream_digests,
+        "handoff_source_name": handoff_source_name,
+    }
+    if saved is not None:
+        assert recovery_path is not None
+        if Path(recovery_path).resolve() != log_dir / MONITOR_STATE_NAME or (
+            saved.get("complete_log_dir") != str(log_dir) or binding != stage_binding
+        ):
+            raise PipelineError("Kosmos receipt differs from the stage, inputs, or log directory")
+        if handoff_spec is None or saved.get("final") is not True:
+            raise PipelineError("Recovery requires a handoff source and a finished local monitor")
+        if not saved.get("persona_id") or not saved.get("deployment_provenance"):
+            raise PipelineError("Kosmos receipt is missing persona or deployment provenance")
+        segments = saved.get("segments")
+        if not isinstance(segments, list) or not segments or any(
+            not isinstance(s, dict) or not isinstance(s.get("segment_id"), str) for s in segments
+        ):
+            raise PipelineError("Kosmos receipt is missing segment provenance")
+        harvest_path = log_dir / "manifest.json"
+        if not harvest_path.is_file():
+            raise PipelineError("Kosmos harvest is missing; reattach the monitor first")
+        harvest = json.loads(harvest_path.read_text(encoding="utf-8"))
+        if not isinstance(harvest, dict) or any(
+            harvest.get(key) != saved[key] for key in ("session_id", "project_id", "persona_id")
+        ):
+            raise PipelineError("Kosmos harvest IDs do not match the monitor receipt")
+        existing_path = log_dir / "stage_run.json"
+        if existing_path.exists():
+            existing = StageRunRecord.model_validate_json(existing_path.read_bytes())
+            if existing.status == "completed":
+                if finalize_state is None:
+                    raise PipelineError("A completed pipeline stage cannot be resumed")
+                if (
+                    existing.run_id != rid or existing.stage_id != stage_id
+                    or existing.provenance.get("session_id") != saved["session_id"]
+                    or existing.freeze_dir != str(freeze_root / stage_id)
+                ):
+                    raise PipelineError("Completed stage receipt does not match this recovery")
+                frozen_path = freeze_root / stage_id / HANDOFF_FILENAME
+                if sha256_file(frozen_path) != existing.handoff_sha256 or any(
+                    out.path != out.name or sha256_file(frozen_path.parent / out.name) != out.sha256
+                    for out in load_handoff(frozen_path).outputs
+                ):
+                    raise PipelineError("Existing frozen handoff failed SHA-256 verification")
+                return existing
+        if resume_state is not None and select_splice_handoff(
+            log_dir, **handoff_spec.kwargs(saved["session_id"])
+        )[2] is not None:
+            raise PipelineError("Harvest already has a verified handoff; use offline finalization")
+
+    resolved = (
+        resolve_stage_executor(executor, stage_task=stage_task, log_dir=log_dir,
+                               handoff_spec=handoff_spec)
+        if executor is not None else None
     )
+    if resume_state is not None and not isinstance(resolved, KosmosAgentUnderTest):
+        raise PipelineError("Only a Kosmos executor supports same-session resume")
     stage_kind: StageKind = "python" if isinstance(resolved, PythonStageExecutor) else "agent"
 
     started_at = _utc_now()
@@ -509,7 +598,35 @@ def run_pipeline_stage(
     session_id: str | None = None
     producer = "kestrel"
 
-    if isinstance(resolved, PythonStageExecutor):
+    if resolved is None:
+        assert saved is not None
+        session_id = saved["session_id"]
+        provenance = {
+            key: saved[key] for key in ("session_id", "project_id", "persona_id")
+        }
+        provenance.update(deployment=saved["deployment_provenance"],
+                          finalized_from_monitor=True, posted_usd_is_lower_bound=True)
+        started_at = saved["segments"][0]["launched_at"]
+        observed = [segment.get("elapsed_s") for segment in saved["segments"]]
+        spend = saved.get("spend") or {}
+        posted = spend.get("posted_total_usd") if spend.get("usage_posted") else None
+        tokens = saved.get("tokens") or {}
+        usage = UsageSnapshot(
+            scope=UsageScope.STAGE,
+            source=UsageSource.MIXED,
+            completeness=Completeness.PARTIAL,
+            started_at=started_at,
+            ended_at=saved.get("polled_at"),
+            elapsed_seconds=sum(observed) if all(v is not None for v in observed) else None,
+            query=UsageQuery(run_id=rid, task_id=stage_task.task.task_id, stage_id=stage_id,
+                             provider="edison", execution_id=session_id),
+            cost=CostAmount(amount=posted, currency="USD", kind=CostKind.PROVIDER_OBSERVED,
+                            attribution_scope="session_and_this_project")
+            if posted is not None else None,
+            tokens=TokenCounts(input=tokens.get("input_token_count"),
+                               output=tokens.get("completion_token_count")),
+        )
+    elif isinstance(resolved, PythonStageExecutor):
         producer = resolved.name
         provenance = {
             "executor": resolved.name,
@@ -558,8 +675,17 @@ def run_pipeline_stage(
             log_dir = Path(actual_log_dir).resolve()
         else:
             log_dir.mkdir(parents=True, exist_ok=True)
+        if isinstance(resolved, KosmosAgentUnderTest) and (
+            (handoff_spec is not None and resolved.required_handoff != handoff_spec)
+            or (recovery_path is not None and log_dir != Path(recovery_path).resolve().parent)
+        ):
+            raise PipelineError("Kosmos executor handoff or log directory differs from the stage")
         try:
-            response = _call_agent(resolved, stage_task)
+            if isinstance(resolved, KosmosAgentUnderTest):
+                response = resolved.run(stage_task.task, stage_binding=stage_binding,
+                                        resume_state=saved, continuation=continuation)
+            else:
+                response = _call_agent(resolved, stage_task)
         except AgentIncomplete as exc:
             status = "incomplete"
             error = str(exc)
@@ -589,11 +715,15 @@ def run_pipeline_stage(
             usage = wall
         session_id = getattr(resolved, "last_session_id", None)
         provenance = _agent_provenance(resolved, response, log_dir)
+        state_path = log_dir / MONITOR_STATE_NAME
+        if isinstance(resolved, KosmosAgentUnderTest) and resolved.last_session_id and (
+            state_path.is_file()
+        ):
+            saved = read_monitor_state(state_path)
 
     finished_at = _utc_now()
     elapsed_seconds = (
-        usage.elapsed_seconds if usage is not None and usage.elapsed_seconds is not None
-        else max(0.0, time.monotonic() - t0)
+        usage.elapsed_seconds if usage is not None else max(0.0, time.monotonic() - t0)
     )
 
     handoff_path: Path | None = None
@@ -645,12 +775,12 @@ def run_pipeline_stage(
         total_tokens=tot_tok,
         usage=usage,
         provenance=provenance,
+        segmented_run=(saved or {}).get("segmented_run", False),
+        resume_of=(saved or {}).get("resume_of"),
+        segments=(saved or {}).get("segments", []),
         error=error,
     )
-    log_dir.mkdir(parents=True, exist_ok=True)
-    (log_dir / "stage_run.json").write_text(
-        record.model_dump_json(indent=2) + "\n", encoding="utf-8"
-    )
+    atomic_write_text(log_dir / "stage_run.json", record.model_dump_json(indent=2) + "\n")
     return record
 
 
