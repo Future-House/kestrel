@@ -2,30 +2,23 @@
 
 Kestrel checks scientific artifacts, accounts for recorded agent resources, and links findings to the observations that support them. It works alongside your coding agent; the agent still runs your tools and manages its own sessions.
 
-## Install and inspect a session
+## Install and run an audit
 
-Kestrel requires Python 3.11 or later. The `fhkestrel` distribution is not yet published. To build a wheel from a checkout, run `uv build --wheel`; `uv` writes the wheel to `dist/`.
-
-```sh
-uv tool install /path/to/fhkestrel-0.1.0.dev0-py3-none-any.whl
-kestrel init
-kestrel init --apply
-```
-
-`init` previews a user-wide Pi adapter install. `--apply` installs it without editing Pi settings. Start Pi 1.8 as usual from your research directory, then run:
+Kestrel requires Python 3.11 or later. The `fhkestrel` distribution is not yet published. From the repository root, install it with `uv` and audit a writable copy of the [synthetic verification example](examples/verification):
 
 ```sh
-kestrel status
-kestrel usage
+uv tool install .
+example_dir=$(mktemp -d)
+cp -R examples/verification/. "$example_dir/"
+cd "$example_dir"
+kestrel audit
 ```
 
-`usage` reads Pi's existing saved sessions for that launch directory. It needs no scientific protocol and can run without installing the adapter. It separates observed token counts, missing measurements, and estimated costs. Pass session paths explicitly for a custom session directory.
+The audit checks the quotation and the declared evaluation split without an agent. Change `32` to `33` inside the quotation in `citation.json`, then audit again. The quotation check fails; restoring `32` makes it pass. Neither result establishes that the source supports a scientific conclusion.
 
-## Check an artifact and review the record
+## Get feedback during a Pi session
 
-[Try the synthetic quotation example](examples/verification). From a writable copy of that directory, `kestrel audit` checks both the quotation and the declared evaluation split. Change `citation.json` to quote text absent from `source.txt`, then run it again. The quotation check fails; restoring the quotation resolves that check. Neither result establishes that the source supports a scientific conclusion.
-
-To get that feedback during a Pi session, run `kestrel init --project --apply` from the example directory and restart Pi. Ask Pi to replace the quotation with `invented quote`, then to correct it using `source.txt`. On supported writes and edits, Kestrel records an audit and adds advice to the tool result without blocking the edit. After the session:
+With Pi 1.8, run `kestrel init --project` from the example directory to preview the user-wide adapter install and approval for this manifest. Repeat with `--apply`, then restart Pi in that directory. Ask Pi to replace the quotation with `invented quote`, then to correct it using `source.txt`. On supported writes and edits, Kestrel records an audit and adds advice to the tool result without blocking the edit. After the session:
 
 ```sh
 kestrel findings
@@ -34,6 +27,8 @@ kestrel uninstall --apply
 ```
 
 The export contains per-session aggregates, a checksummed manifest, and a draft methods disclosure. Review these before sharing. Use `--private` only for a controlled local directory: that export also includes linked observations and individual findings. Removal leaves the agent's sessions and existing exports in place.
+
+To inspect existing Pi sessions without installing the adapter, run `kestrel usage` from the directory where Pi started, or pass session paths explicitly. The summary separates observed token counts, missing measurements, and estimated costs.
 
 ## Integrations and limits
 
