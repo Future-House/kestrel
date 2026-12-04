@@ -11,6 +11,7 @@ import json
 import re
 import stat
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -21,7 +22,7 @@ from kestrel.models.common import StrictModel
 from kestrel.models.evidence import EvidenceRef
 from kestrel.models.observation import Observation, ObservedSession
 from kestrel.reports.study import _new_directory
-from kestrel.reports.trajectory import build_pi_trajectory
+from kestrel.reports.trajectory import summarize_session
 
 METHOD = "kestrel.reports.provenance/build_research_record/v1"
 LIMITATIONS = [
@@ -61,22 +62,24 @@ class ResearchNote(StrictModel):
     method: str | None = None
 
 
-def observation_ref(session_id: str, observation_id: str) -> str:
+def observation_ref(
+    session_id: str, observation_id: str, *, source_format: str = "pi_session/v3"
+) -> str:
     """Stable native identity, scoped to the source format and session, not its path."""
-    return f"pi-session:{quote(session_id, safe='')}/observation/{quote(observation_id, safe='')}"
+    namespace = "pi-session" if source_format == "pi_session/v3" else quote(source_format, safe="")
+    return f"{namespace}:{quote(session_id, safe='')}/observation/{quote(observation_id, safe='')}"
 
 
 def _sessions(sessions: Sequence[ObservedSession]) -> list[ObservedSession]:
     unique = {}
     for session in sessions:
-        key = (session.source_format, session.session_id)
-        previous = unique.get(key)
+        previous = unique.get(session.session_id)
         if previous is not None:
-            if previous != session:
+            if previous != replace(session, source_path=previous.source_path):
                 raise ValueError("supply one snapshot per native session; conflicting snapshots")
             continue
-        unique[key] = session
-    return [unique[key] for key in sorted(unique)]
+        unique[session.session_id] = session
+    return sorted(unique.values(), key=lambda s: (s.source_format, s.session_id))
 
 
 def build_research_record(
@@ -91,20 +94,20 @@ def build_research_record(
     """
     sources, observations, findings, summaries = [], [], [], []
     for session in _sessions(sessions):
-        trajectory = build_pi_trajectory(session)
+        publication = summarize_session(session)
         sources.append(
             {
                 "session_id": session.session_id,
                 "source_path": session.source_path,
                 "retention": "external_source_not_copied",
                 "availability": "not_checked",
-                **trajectory.publication.model_dump(mode="json", exclude={"summary"}),
+                **publication.model_dump(mode="json", exclude={"summary"}),
             }
         )
         refs = []
         seen = {}
         for obs in session.observations:
-            ref = observation_ref(session.session_id, obs.id)
+            ref = observation_ref(session.session_id, obs.id, source_format=session.source_format)
             if ref in seen:
                 if seen[ref] != obs:
                     raise ValueError("conflicting observation identity")
@@ -134,7 +137,7 @@ def build_research_record(
                 "session_id": session.session_id,
                 "method": "kestrel.usage.trajectory.summarize_pi_observations",
                 "observation_refs": refs,
-                "summary": trajectory.publication.summary.model_dump(mode="json"),
+                "summary": publication.summary.model_dump(mode="json"),
             }
         )
     valid_refs = {obs["ref"] for obs in observations}
@@ -149,6 +152,20 @@ def build_research_record(
         if note.origin == "model_assisted" and not note.method:
             raise ValueError("model-assisted notes require a declared method")
         note_ids.add(note.id)
+    formats = {s["source_format"] for s in sources}
+    limitations = list(LIMITATIONS)
+    if "codex_rollout/v1" in formats:
+        limitations.append(
+            "Codex ancestor rollouts are not read; assistant counts refer to saved responses."
+        )
+    if "claude_jsonl/v1" in formats:
+        limitations.append(
+            "Claude summaries cover saved main-thread records; forks can repeat parent history."
+        )
+    if "gemini_jsonl/v1" in formats:
+        limitations.append(
+            "Gemini summaries cover saved main-session JSONL, including rows retained after rewind."
+        )
     return {
         "schema_version": "kestrel.research_record/v1",
         "method": METHOD,
@@ -157,7 +174,7 @@ def build_research_record(
         "findings": findings,
         "notes": [note.model_dump(mode="json") for note in notes],
         "summaries": summaries,
-        "limitations": list(LIMITATIONS),
+        "limitations": limitations,
     }
 
 
@@ -186,7 +203,8 @@ def reproduce_research_record(record: dict) -> dict:
         refs = summaries[source["session_id"]]["observation_refs"]
         selected = [indexed[ref] for ref in refs]
         if any(
-            observation_ref(source["session_id"], obs.id) != ref
+            observation_ref(source["session_id"], obs.id, source_format=source["source_format"])
+            != ref
             for ref, obs in zip(refs, selected, strict=True)
         ):
             raise ValueError("observation reference does not match its session")
@@ -215,7 +233,12 @@ def reproduce_research_record(record: dict) -> dict:
 def read_record_bytes(session: ObservedSession, ref: str) -> bytes:
     """Resolve exact recorded bytes locally, rejecting missing or changed source lines."""
     obs = next(
-        (o for o in session.observations if observation_ref(session.session_id, o.id) == ref), None
+        (
+            o
+            for o in session.observations
+            if observation_ref(session.session_id, o.id, source_format=session.source_format) == ref
+        ),
+        None,
     )
     if obs is None:
         raise ValueError("unknown observation reference")
@@ -315,10 +338,8 @@ def write_research_export(
         publication = {
             "schema_version": "kestrel.research_publication/v1",
             "method": METHOD,
-            "sessions": [
-                build_pi_trajectory(s).publication.model_dump(mode="json") for s in sessions
-            ],
-            "limitations": list(LIMITATIONS),
+            "sessions": [summarize_session(s).model_dump(mode="json") for s in sessions],
+            "limitations": record["limitations"],
         }
         (out / "publication.json").write_text(
             json.dumps(publication, indent=2, sort_keys=True) + "\n",
@@ -356,15 +377,15 @@ def write_research_export(
         (out / "methods.md").write_text(
             "# Research methods disclosure draft\n\n"
             "Review this draft and the aggregates before publication. "
-            "Recorded Pi v3 sessions were projected with `" + METHOD + "`. "
-            "The observation unit is a deduplicated saved record; all saved branches are included. "
+            "Selected saved sessions were projected with `" + METHOD + "`. "
+            "The observation unit is a deduplicated saved record. "
             "Each CSV row is one selected session snapshot, "
             "identified by its complete-prefix SHA-256. "
             "`publication.json` supplies per-session accounting, cost basis and coverage. "
             "Resource values describe the accounting layer's captured scope; "
             "sessions are not summed. "
             "Model and tool identities require a separate researcher-reviewed disclosure.\n\n"
-            + "\n".join(f"- {text}" for text in LIMITATIONS)
+            + "\n".join(f"- {text}" for text in publication["limitations"])
             + "\n",
             encoding="utf-8",
         )

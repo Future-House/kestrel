@@ -1,0 +1,227 @@
+"""Read main-thread Claude Code project JSONL without copying transcript content."""
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+from kestrel.models.observation import Observation, ObservedSession, RecordRef
+from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _usage(message: dict, identity: str) -> UsageSnapshot | None:
+    fields = message.get("usage")
+    if not isinstance(fields, dict):
+        return None
+    received, output, cached, written = (
+        _count(fields.get(key))
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )
+    )
+    parts = [n for n in (received, output, cached, written) if n is not None]
+    return UsageSnapshot(
+        snapshot_id=identity,
+        scope=UsageScope.EXECUTION,
+        model=_text(message.get("model")),
+        source=UsageSource.PROVIDER_OBSERVED,
+        completeness=Completeness.PARTIAL,
+        tokens=TokenCounts(
+            input=received,
+            output=output,
+            cached=cached,
+            total=sum(parts) if len(parts) == 4 else None,
+        ),
+        extra={"cache_write_tokens": written} if written is not None else {},
+    )
+
+
+def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSession | None:
+    digest = hashlib.sha256()
+    records: dict[str, str] = {}
+    assistants: dict[str, Observation] = {}
+    observations: list[Observation] = []
+    tools: dict[str, set[str]] = {}
+    count = 0
+    tail = False
+    session = None
+    with path.open("rb") as stream:
+        for line, raw in enumerate(stream, 1):
+            if not raw.endswith(b"\n"):
+                tail = True
+                break
+            try:
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    raise ValueError
+            except (ValueError, UnicodeError) as exc:
+                raise ValueError(f"invalid Claude record at complete line {line}") from exc
+            digest.update(raw)
+            count += 1
+            kind = row.get("type")
+            if kind not in ("user", "assistant") or row.get("isSidechain") is not False:
+                continue
+            row_session, uuid = _text(row.get("sessionId")), _text(row.get("uuid"))
+            message = row.get("message")
+            if row_session is None or uuid is None or not isinstance(message, dict):
+                raise ValueError(f"invalid Claude message identity at line {line}")
+            if session is None:
+                if expected_workspace is not None and row.get("cwd") != expected_workspace:
+                    return None
+                session = row_session
+            if row_session != session:
+                raise ValueError(f"mixed Claude session identities at line {line}")
+            checksum = hashlib.sha256(raw).hexdigest()
+            if uuid in records:
+                if records[uuid] != checksum:
+                    raise ValueError(f"conflicting Claude record identity at line {line}")
+                continue
+            records[uuid] = checksum
+            ref = RecordRef(line=line, sha256=checksum)
+            timestamp = _text(row.get("timestamp"))
+            if kind == "assistant" and message.get("model") != "<synthetic>":
+                # Claude repeats one API response across content-block rows. Keep one
+                # complete saved row, rather than combining counters from different rows.
+                message_id = _text(message.get("id"))
+                identity = f"response:{message_id}" if message_id else f"row:{uuid}"
+                sample = _usage(message, identity) if message_id else None
+                current = Observation(
+                    id=identity,
+                    kind="assistant",
+                    parent_id=None,
+                    record=ref,
+                    recorded_at=timestamp,
+                    usage=sample,
+                )
+                prior = assistants.get(identity)
+                if prior is None or _usage_rank(current) > _usage_rank(prior):
+                    assistants[identity] = current
+                elif _usage_rank(current) == _usage_rank(prior) and current.usage != prior.usage:
+                    raise ValueError(f"conflicting Claude response usage at line {line}")
+            elif kind == "user":
+                observations.append(
+                    Observation(
+                        id=f"row:{uuid}",
+                        kind="user",
+                        parent_id=None,
+                        record=ref,
+                        recorded_at=timestamp,
+                    )
+                )
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for index, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                shape = block.get("type")
+                if kind == "assistant" and shape == "tool_use":
+                    call, name = _text(block.get("id")), _text(block.get("name"))
+                    if call is None or name is None:
+                        continue
+                    tools.setdefault(call, set()).add(name)
+                    event, failed = "tool_call", None
+                elif kind == "user" and shape == "tool_result":
+                    call = _text(block.get("tool_use_id"))
+                    if call is None:
+                        continue
+                    names = tools.get(call, set())
+                    name = next(iter(names)) if len(names) == 1 else None
+                    failed = block.get("is_error")
+                    failed = failed if type(failed) is bool else None
+                    event = "tool_result"
+                else:
+                    continue
+                observations.append(
+                    Observation(
+                        id=f"block:{uuid}:{index}",
+                        kind=event,
+                        parent_id=None,
+                        record=ref,
+                        recorded_at=timestamp,
+                        tool_call_id=call,
+                        tool_name=name,
+                        failed=failed,
+                    )
+                )
+    if session is None:
+        raise ValueError("expected a Claude Code transcript with main-thread messages")
+    observations.extend(assistants.values())
+    observations.sort(key=lambda o: (o.record.line, o.id))
+    return ObservedSession(
+        source_format="claude_jsonl/v1",
+        session_id=session,
+        source_path=str(path.resolve()),
+        source_prefix_sha256=digest.hexdigest(),
+        complete_lines=count,
+        ignored_partial_tail=tail,
+        observations=observations,
+    )
+
+
+def _usage_rank(observation: Observation) -> tuple[int, int]:
+    if observation.usage is None:
+        return (-1, 0)
+    tokens = observation.usage.tokens
+    return (tokens.output if tokens.output is not None else -1, 6 - len(tokens.missing_names()))
+
+
+def read_claude_session(path: Path) -> ObservedSession:
+    """Read one explicitly selected Claude Code main transcript."""
+    session = _read(path)
+    assert session is not None  # No workspace filter for explicitly selected files.
+    return session
+
+
+def read_claude_sessions(
+    paths: list[Path] | None, *, separate: bool = False
+) -> list[ObservedSession]:
+    """Select explicit transcripts, or discover only the current launch directory's transcripts."""
+    cwd = str(Path.cwd().resolve())
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    config = Path(configured).expanduser() if configured else Path.home() / ".claude"
+    slug = re.sub(r"[^a-zA-Z0-9]", "-", cwd)
+    directory = config / "projects" / slug
+    candidates = paths or []
+    if not paths and directory.resolve() == config.resolve() / "projects" / slug:
+        candidates = sorted(
+            p for p in directory.glob("*.jsonl") if p.is_file() and not p.is_symlink()
+        )
+    selected = []
+    snapshots = {}
+    owners: dict[str, str] = {}
+    for path in candidates:
+        # Project slugs can collide. The native record, not the slug, scopes discovery.
+        session = _read(path, expected_workspace=None if paths else cwd)
+        if session is None:
+            continue
+        fingerprint = (session.source_prefix_sha256, session.ignored_partial_tail)
+        if snapshots.setdefault(session.session_id, fingerprint) != fingerprint:
+            raise ValueError("Conflicting Claude snapshots; select one file per native session.")
+        # A genuine Claude fork rewrites sessionId but retains copied message and
+        # block identities. Mark overlapping snapshots, without guessing direction.
+        if not separate:
+            for obs in session.observations:
+                if owners.setdefault(obs.id, session.session_id) != session.session_id:
+                    raise ValueError(
+                        "Claude transcripts share native records. Select one for usage, "
+                        "or use report for separate summaries."
+                    )
+        selected.append(session)
+    if not selected:
+        raise ValueError(
+            f"No Claude transcripts for this directory in {directory}; select files explicitly."
+        )
+    return selected
