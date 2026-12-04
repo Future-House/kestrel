@@ -775,32 +775,12 @@ def codex_rpc(codex, root, env, method, params):
             reader.join(timeout=5)
 
 
-class CodexLocalityUnavailable(Exception):
-    """The native patch completed, but the hook cannot establish a local target."""
-
-
 @pytest.mark.skipif(not os.environ.get("KESTREL_TEST_CODEX_BIN"), reason="requires Codex 0.174.0")
-@pytest.mark.parametrize(
-    "recovery",
-    [
-        pytest.param(False, id="transport-and-saved-usage"),
-        pytest.param(
-            True,
-            id="audit-and-recovery",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=CodexLocalityUnavailable,
-                reason="Codex 0.174.0 PostToolUse does not identify the patch target filesystem",
-            ),
-        ),
-    ],
-)
-def test_codex_native_patch_and_bash_hook_delivery(tmp_path, recovery):
+def test_codex_hook_delivery_without_local_audit_and_saved_usage(tmp_path):
     codex = os.environ["KESTREL_TEST_CODEX_BIN"]
     assert subprocess.check_output([codex, "--version"], text=True).strip() == "codex-cli 0.174.0"
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
     citation = root / "citation.json"
-    corrected = citation.read_text().strip()
     citation.unlink()
     home = tmp_path / "codex"
     home.mkdir()
@@ -824,15 +804,6 @@ def test_codex_native_patch_and_bash_hook_delivery(tmp_path, recovery):
                     "name": "apply_patch",
                     "input": "*** Begin Patch\n*** Add File: citation.json\n"
                     '+{"quote":"fabricated"}\n*** End Patch',
-                }
-            elif step == 2 and recovery and "Check the source version" in json.dumps(body):
-                item = {
-                    "type": "custom_tool_call",
-                    "call_id": "offline-correction",
-                    "name": "apply_patch",
-                    "input": "*** Begin Patch\n*** Update File: citation.json\n@@\n"
-                    '-{"quote":"fabricated"}\n'
-                    f"+{corrected}\n*** End Patch",
                 }
             elif step == 2:
                 item = {
@@ -990,17 +961,6 @@ def test_codex_native_patch_and_bash_hook_delivery(tmp_path, recovery):
         )
         followup = json.dumps(requests[1])
         assert "Success. Updated the following files" in followup
-        if recovery:
-            if "Codex did not establish a local patch target" in followup:
-                assert citation.read_text().strip() == '{"quote":"fabricated"}'
-                raise CodexLocalityUnavailable
-            assert "Kestrel verification (advisory)" in followup
-            assert "Check the source version" in followup
-            assert citation.read_text().strip() == corrected
-            project = Project.model_validate_json((root / "kestrel.verify.json").read_bytes())
-            findings = audit(project, root, BUILTINS).findings
-            assert findings and all(f.status == "passed" for f in findings)
-            return
         assert json.loads(citation.read_text()) == {"quote": "fabricated"}
         patch = json.loads(captures["apply_patch"].read_text())
         shell = json.loads(captures["Bash"].read_text())

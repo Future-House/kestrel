@@ -118,7 +118,7 @@ KESTREL_TEST_GEMINI_BIN=/path/to/gemini \
     tests/test_opencode_session.py
 ```
 
-The checks use Pi 1.8, `pi-acp`, and Claude Code 2.1.321 on `PATH`, and the pinned Codex, Gemini CLI, and OpenCode versions above. The ACP test verifies a handshake, prompt, file write, and client feedback. Zed's discovery of `pi-acp` and `kestrel`, launch from the editor project, and UI rendering of feedback have not been verified. The Codex audit-and-recovery test is an expected failure until a native payload establishes local target ownership; transport and saved usage are checked separately from that acceptance condition.
+The checks use Pi 1.8, `pi-acp`, and Claude Code 2.1.321 on `PATH`, and the pinned Codex, Gemini CLI, and OpenCode versions above. The ACP test verifies a handshake, prompt, file write, and client feedback. Zed's discovery of `pi-acp` and `kestrel`, launch from the editor project, and UI rendering of feedback have not been verified. The Codex process check verifies hook delivery, the unavailable advisory for a patch without local target identity, and saved usage. Automatic audit and repair are unsupported until Codex establishes local target ownership.
 
 ## Reproduce and review an evaluation
 

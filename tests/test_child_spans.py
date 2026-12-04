@@ -462,9 +462,10 @@ def test_cli_probe_artifact_review_gate_and_relative_attachment(tmp_path, monkey
 def test_task_context_attachments_upload_and_omit_paths(tmp_path):
     from kestrel.execution.runner import task_input
     from kestrel.integrations.edison import render_edison_query
-    from kestrel.integrations.kosmos import kosmos_probe_attachment_path, kosmos_test_artifact
+    from kestrel.integrations.kosmos import kosmos_cli_probe_artifact
 
-    blob = kosmos_probe_attachment_path()
+    blob = tmp_path / "probe.json"
+    blob.write_text('{"probe": true}\n', encoding="utf-8")
     fake = FakeKosmos()
     agent = _agent(
         fake,
@@ -473,7 +474,7 @@ def test_task_context_attachments_upload_and_omit_paths(tmp_path):
         project_id=PROJECT,
         persona_id="p",
     )
-    art = kosmos_test_artifact(with_attachment=True)
+    art = kosmos_cli_probe_artifact()
     query = render_edison_query(task_input(art.tasks[0]))
     assert str(blob) not in query
     assert "probe.json" not in query

@@ -546,8 +546,6 @@ def test_launch_is_saved_before_first_poll_and_resumes(tmp_path, monkeypatch, ex
 
 
 def test_run_agent_cli_prints_exact_receipt_before_polling(tmp_path, monkeypatch):
-    from kestrel.integrations.kosmos import kosmos_probe_artifact_path
-
     class ExitAtPoll(RecordingFake):
         def get_tasks(self, **kwargs):
             print("first poll")
@@ -559,7 +557,7 @@ def test_run_agent_cli_prints_exact_receipt_before_polling(tmp_path, monkeypatch
     )
     dest = tmp_path / "log"
     artifact = tmp_path / "artifact.json"
-    fixture = kosmos_probe_artifact_path()
+    fixture = Path(__file__).parent / "fixtures" / "kosmos_probe" / "artifact.json"
     artifact.write_bytes(fixture.read_bytes())
     (tmp_path / "probe.json").write_bytes(fixture.with_name("probe.json").read_bytes())
     result = CliRunner().invoke(app, [
