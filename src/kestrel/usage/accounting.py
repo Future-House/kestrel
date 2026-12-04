@@ -275,7 +275,7 @@ def summarize_resources(
         has_fork |= session.has_parent_session
         if has_fork and any(other != identity for other in prefixes):
             raise ValueError(
-                "Cannot combine forked Pi sessions without double-counting copied history. "
+                "Cannot combine forked sessions without risking double-counting ancestor history. "
                 "Select one session, or use report for separate session summaries."
             )
         prefix = (session.complete_lines, session.ignored_partial_tail)
@@ -340,8 +340,8 @@ def summarize_resources(
             "nested, compaction and cumulative usage is excluded.",
             "Catalog estimates retain captured assumptions; "
             "historical rates and invoices are not reconstructed.",
-            "Known Pi forks are not combined with other sessions; "
-            "a single fork includes its captured ancestor history.",
+            "Known forks are not combined with other sessions; "
+            "a single fork includes only history captured by its selected source.",
             "Interval unions measure captured model intervals, "
             "not total researcher or project elapsed time.",
             "Audit and probe durations overlap; "

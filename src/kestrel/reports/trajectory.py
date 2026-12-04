@@ -13,7 +13,9 @@ class PublicationSummary(StrictModel):
     schema_version: Literal["kestrel.trajectory_publication/v1"] = (
         "kestrel.trajectory_publication/v1"
     )
-    source_format: Literal["pi_session/v3"] = "pi_session/v3"
+    source_format: Literal[
+        "pi_session/v3", "codex_rollout/v1", "claude_jsonl/v1", "gemini_jsonl/v1"
+    ] = "pi_session/v3"
     source_prefix_sha256: str
     complete_lines: int
     ignored_partial_tail: bool
@@ -65,6 +67,19 @@ def _by_subject(observations: list[Observation]) -> list[SubjectVerification]:
     ]
 
 
+def summarize_session(
+    session: ObservedSession, *, budget_usd: float | None = None
+) -> PublicationSummary:
+    """Project common observations into the aggregate publication fields."""
+    return PublicationSummary(
+        source_format=session.source_format,
+        source_prefix_sha256=session.source_prefix_sha256,
+        complete_lines=session.complete_lines,
+        ignored_partial_tail=session.ignored_partial_tail,
+        summary=summarize_pi_observations(session.observations, budget_usd=budget_usd),
+    )
+
+
 def build_pi_trajectory(session: ObservedSession, *, budget_usd: float | None = None) -> Trajectory:
     """Render the v1 trajectory and its aggregate-only publication record."""
     if session.source_format != "pi_session/v3":
@@ -74,10 +89,5 @@ def build_pi_trajectory(session: ObservedSession, *, budget_usd: float | None = 
         source_path=session.source_path,
         observations=session.observations,
         subject_verification=_by_subject(session.observations),
-        publication=PublicationSummary(
-            source_prefix_sha256=session.source_prefix_sha256,
-            complete_lines=session.complete_lines,
-            ignored_partial_tail=session.ignored_partial_tail,
-            summary=summarize_pi_observations(session.observations, budget_usd=budget_usd),
-        ),
+        publication=summarize_session(session, budget_usd=budget_usd),
     )

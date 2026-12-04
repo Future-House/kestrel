@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -73,6 +74,61 @@ def test_missing_pi_and_custom_agent_directory(pi, tmp_path, monkeypatch):
     assert "Pi was not found" in invoke("init", "--apply", code=1)
     assert "removed" in invoke("uninstall", "--apply")
     assert "Invalid value" in invoke("init", "--agent", "claude", code=2)
+
+
+def test_claude_local_settings_lifecycle(pi, tmp_path, monkeypatch):
+    executable = Path(os.environ["PATH"]) / "claude"
+    executable.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "kestrel.verify.json").touch()
+    local = tmp_path / ".claude" / "settings.local.json"
+    local.parent.mkdir()
+    other = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo fixture"}]}
+    initial = {"permissions": {"allow": ["Read"]}, "hooks": {"PostToolUse": [other]}}
+    local.write_text(json.dumps(initial))
+    before = local.read_bytes()
+    agent = ("--agent", "claude-code")
+    assert "requires --project" in invoke("init", *agent, "--apply", code=1)
+    assert "Preview only" in invoke("init", *agent, "--project")
+    assert local.read_bytes() == before
+
+    def fail(*_):
+        raise PermissionError("simulated settings replace failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail)
+        assert "simulated settings replace failure" in invoke(
+            "init", *agent, "--project", "--apply", code=1
+        )
+    assert local.read_bytes() == before and list(local.parent.iterdir()) == [local]
+    assert "installed" in invoke("init", *agent, "--project", "--apply")
+    assert "up to date" in invoke("status", *agent)
+    installed = local.read_bytes()
+    mtime = local.stat().st_mtime_ns
+    assert "up to date" in invoke("init", *agent, "--project", "--apply")
+    assert local.stat().st_mtime_ns == mtime
+    monkeypatch.setattr(installation.sys, "executable", str(tmp_path / "new Python"))
+    assert "update available" in invoke("status", *agent)
+    assert "Update" in invoke("init", *agent, "--project")
+    assert local.read_bytes() == installed
+    invoke("init", *agent, "--project", "--apply")
+    current = json.loads(local.read_bytes())
+    assert len(current["hooks"]["PostToolUse"]) == 2
+    current["permissions"]["deny"] = ["WebSearch"]
+    local.write_text(json.dumps(current))
+    assert "Preview only" in invoke("uninstall", *agent)
+    invoke("uninstall", *agent, "--apply")
+    initial["permissions"]["deny"] = ["WebSearch"]
+    assert json.loads(local.read_bytes()) == initial
+    assert "not installed" in invoke("uninstall", *agent, "--apply")
+
+    invoke("init", *agent, "--project", "--apply")
+    modified = json.loads(local.read_bytes())
+    modified["hooks"]["PostToolUse"][-1]["hooks"][0]["timeout"] = 10
+    local.write_text(json.dumps(modified))
+    before = local.read_bytes()
+    assert "Modified" in invoke("uninstall", *agent, "--apply", code=1)
+    assert local.read_bytes() == before
 
 
 @pytest.mark.parametrize("owned_first", [False, True])

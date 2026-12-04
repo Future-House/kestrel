@@ -1,12 +1,14 @@
-"""Discover projects and manage the bundled Pi adapter without editing Pi settings."""
+"""Discover projects and manage opt-in agent adapters."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
+import sys
 import tempfile
 from enum import StrEnum
 from pathlib import Path
@@ -25,10 +27,11 @@ _MANAGED = b"// Kestrel-managed Pi extension v1; sha256="
 
 class Agent(StrEnum):
     pi = "pi"
+    claude = "claude-code"
 
 
 AgentOption = Annotated[Agent, typer.Option(help="Agent to configure.")]
-ApplyOption = Annotated[bool, typer.Option(help="Authorize the displayed change to Pi.")]
+ApplyOption = Annotated[bool, typer.Option(help="Authorize the displayed configuration change.")]
 
 
 def pi_extension() -> None:
@@ -84,12 +87,18 @@ def _bundled_extension(approved: set[str]) -> bytes:
     return _managed_extension(_APPROVALS + approvals + b";\n" + body)
 
 
-def _read_installed(path: Path) -> bytes | None:
+def _read_regular(path: Path) -> bytes | None:
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError(f"Refusing to change a non-regular extension at {path}.")
-        current = path.read_bytes()
+            raise ValueError(f"Refusing to change a non-regular file at {path}.")
+        return path.read_bytes()
     except FileNotFoundError:
+        return None
+
+
+def _read_installed(path: Path) -> bytes | None:
+    current = _read_regular(path)
+    if current is None:
         return None
     header, sep, body = current.partition(b"\n")
     if not sep or not header.startswith(_MANAGED) or current != _managed_extension(body):
@@ -108,7 +117,9 @@ def _install(path: Path, desired: bytes, before: bytes | None) -> None:
             # Publish the complete file without clobbering a newly occupied path.
             os.link(temp, path)
         else:
-            _require_unchanged(path, before)
+            if _read_regular(path) != before:
+                raise ValueError(f"File changed during setup at {path}. Inspect it and retry.")
+            temp.chmod(stat.S_IMODE(path.stat().st_mode))
             temp.replace(path)
 
 
@@ -133,6 +144,112 @@ def pi_session_paths(paths: list[Path] | None = None) -> list[Path]:
     return found
 
 
+_CLAUDE_MARKER = " # kestrel-managed-claude-v1 sha256="
+
+
+def _sealed_claude_group(group: dict) -> dict:
+    digest = hashlib.sha256(json.dumps(group, sort_keys=True).encode()).hexdigest()
+    hook = group["hooks"][0]
+    return {**group, "hooks": [{**hook, "command": hook["command"] + _CLAUDE_MARKER + digest}]}
+
+
+def _claude_group(manifest: Path) -> dict:
+    command = shlex.join(
+        [
+            sys.executable,
+            "-m",
+            "kestrel.integrations.command_hooks",
+            "--harness",
+            "claude-code",
+            "--project",
+            str(manifest),
+            "--require-project-cwd",
+        ]
+    )
+    return _sealed_claude_group(
+        {
+            "matcher": "Write|Edit|MultiEdit",
+            "hooks": [{"type": "command", "command": command, "timeout": 5}],
+        }
+    )
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Claude settings contain duplicate keys.")
+    return result
+
+
+def _claude_settings(action: str, manifest: Path, *, apply: bool = False) -> None:
+    target = manifest.parent / ".claude" / "settings.local.json"
+    if target.parent.is_symlink():
+        raise ValueError(f"Refusing to use a symlinked settings directory at {target.parent}.")
+    before = _read_regular(target)
+    settings = (
+        json.loads(before, object_pairs_hook=_unique_json_object) if before is not None else {}
+    )
+    hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
+    groups = hooks.get("PostToolUse", []) if isinstance(hooks, dict) else None
+    if not isinstance(groups, list):
+        raise ValueError(f"Expected a Claude settings object with a hook list at {target}.")
+    owned = None
+    for index, group in enumerate(groups):
+        entries = group.get("hooks") if isinstance(group, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for hook in entries:
+            command = hook.get("command") if isinstance(hook, dict) else None
+            if not isinstance(command, str) or _CLAUDE_MARKER not in command:
+                continue
+            original, _, _ = command.rpartition(_CLAUDE_MARKER)
+            unsigned = {**group, "hooks": [{**hook, "command": original}]}
+            if owned is not None or group != _sealed_claude_group(unsigned):
+                raise ValueError(
+                    f"Modified or duplicate Kestrel hook at {target}. Inspect it first."
+                )
+            owned = index
+    desired = _claude_group(manifest)
+    current = groups[owned] if owned is not None else None
+    if action == "status":
+        state = (
+            "not installed"
+            if current is None
+            else ("up to date" if current == desired else "update available")
+        )
+        typer.echo(f"Claude Code hook: {state} ({target})")
+        return
+    if action == "remove":
+        if owned is None:
+            typer.echo(f"Claude Code hook is not installed: {target}")
+            return
+        groups.pop(owned)
+        if not groups:
+            hooks.pop("PostToolUse")
+        if not hooks:
+            settings.pop("hooks")
+        verb = "Remove"
+    else:
+        if current == desired:
+            typer.echo(f"Claude Code hook is up to date: {target}")
+            return
+        verb = "Install" if owned is None else "Update"
+        if owned is None:
+            groups.append(desired)
+        else:
+            groups[owned] = desired
+        settings.setdefault("hooks", {})["PostToolUse"] = groups
+        typer.echo(f"Authorize automatic audits and model-facing feedback for {manifest}.")
+    typer.echo(f"{verb} the Claude Code hook at {target}.")
+    if not apply:
+        typer.echo("Preview only. Repeat with --apply to authorize this change.")
+        return
+    _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
+    typer.echo(
+        f"Claude Code hook {'removed' if action == 'remove' else 'installed'}. Restart Claude Code."
+    )
+
+
 @app.command()
 def init(
     agent: AgentOption = Agent.pi,
@@ -141,7 +258,20 @@ def init(
         bool, typer.Option(help="Approve the nearest manifest for automatic audits.")
     ] = False,
 ) -> None:
-    """Preview or install the bundled adapter in the agent's user directory."""
+    """Preview or install the selected agent's adapter."""
+    if agent == Agent.claude:
+        try:
+            manifest = discover_project(Path.cwd())
+            if not project or manifest is None or manifest.is_symlink():
+                raise ValueError(
+                    "Claude Code setup requires --project and a regular kestrel.verify.json."
+                )
+            if not shutil.which("claude"):
+                raise ValueError("Claude Code was not found on PATH.")
+            _claude_settings("init", manifest, apply=apply)
+        except (OSError, ValueError) as error:
+            _abort(error)
+        return
     if not shutil.which(agent.value):
         _abort(ValueError("Pi was not found on PATH. Install Pi first, then retry."))
     try:
@@ -174,6 +304,16 @@ def init(
 @app.command()
 def status(agent: AgentOption = Agent.pi) -> None:
     """Report adapter installation, executable paths, and the nearest verification manifest."""
+    if agent == Agent.claude:
+        typer.echo(f"Claude Code executable: {shutil.which('claude') or 'not found on PATH'}")
+        try:
+            manifest = discover_project(Path.cwd())
+            typer.echo(f"Verification manifest: {manifest or 'none found'}")
+            if manifest:
+                _claude_settings("status", manifest)
+        except (OSError, ValueError) as error:
+            _abort(error)
+        return
     typer.echo(f"Pi executable: {shutil.which(agent.value) or 'not found on PATH'}")
     typer.echo(f"Kestrel executable: {shutil.which('kestrel') or 'not found on PATH'}")
     try:
@@ -201,8 +341,12 @@ def status(agent: AgentOption = Agent.pi) -> None:
 
 @app.command()
 def uninstall(agent: AgentOption = Agent.pi, apply: ApplyOption = False) -> None:
-    """Preview or remove the unmodified managed adapter, even if Pi is no longer installed."""
+    """Preview or remove the unmodified managed adapter."""
     try:
+        if agent == Agent.claude:
+            manifest = discover_project(Path.cwd())
+            _claude_settings("remove", manifest or Path.cwd() / PROJECT_MANIFEST, apply=apply)
+            return
         target = _target()
         current = _read_installed(target)
         if current is None:

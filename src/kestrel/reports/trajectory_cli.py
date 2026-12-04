@@ -6,12 +6,18 @@ from typing import Annotated
 
 import typer
 
-from kestrel.installation import pi_session_paths
-from kestrel.integrations.pi_session import read_pi_session
+from kestrel.integrations.session_inputs import (
+    ClaudeInput,
+    CodexInput,
+    GeminiInput,
+    read_saved_sessions,
+)
 from kestrel.reports.provenance import build_research_record, write_research_export
 from kestrel.verification.trajectory import read_pi_trajectory
 
-Sessions = Annotated[list[Path] | None, typer.Argument(help="Saved Pi sessions; defaults to cwd.")]
+Sessions = Annotated[
+    list[Path] | None, typer.Argument(help="Saved sessions; defaults to cwd's Pi logs.")
+]
 
 
 def findings_command(
@@ -19,12 +25,16 @@ def findings_command(
     json_output: Annotated[
         bool, typer.Option("--json", help="Emit private linked findings.")
     ] = False,
+    claude: ClaudeInput = False,
+    codex: CodexInput = False,
+    gemini: GeminiInput = False,
 ) -> None:
     """Review historical findings saved by Kestrel, including corrected findings."""
     try:
-        findings = build_research_record([read_pi_session(p) for p in pi_session_paths(sessions)])[
-            "findings"
-        ]
+        selected = read_saved_sessions(
+            sessions, claude=claude, codex=codex, gemini=gemini, separate=True
+        )
+        findings = build_research_record(selected)["findings"]
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if json_output:
@@ -42,12 +52,16 @@ def report_command(
     private: Annotated[
         bool, typer.Option(help="Include linked records and individual findings.")
     ] = False,
+    codex: CodexInput = False,
+    claude: ClaudeInput = False,
+    gemini: GeminiInput = False,
 ) -> None:
     """Export recorded research and a methods disclosure draft for review."""
     try:
-        write_research_export(
-            [read_pi_session(p) for p in pi_session_paths(sessions)], out, private=private
+        selected = read_saved_sessions(
+            sessions, claude=claude, codex=codex, gemini=gemini, separate=True
         )
+        write_research_export(selected, out, private=private)
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(out)

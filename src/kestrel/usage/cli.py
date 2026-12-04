@@ -1,4 +1,4 @@
-"""Resource reports from saved Pi observations."""
+"""Resource reports from saved agent observations."""
 
 import json
 from pathlib import Path
@@ -6,8 +6,13 @@ from typing import Annotated
 
 import typer
 
-from kestrel.installation import pi_session_paths
-from kestrel.integrations.pi_session import read_pi_session
+from kestrel.integrations.session_inputs import (
+    ClaudeInput,
+    CodexInput,
+    GeminiInput,
+    OpenCodeInput,
+    read_saved_sessions,
+)
 from kestrel.models.usage import CostKind
 from kestrel.usage.accounting import AdvisoryBudget, summarize_resources
 from kestrel.usage.efficiency import diagnose_efficiency, render_resources
@@ -15,7 +20,15 @@ from kestrel.usage.efficiency import diagnose_efficiency, render_resources
 app = typer.Typer(no_args_is_help=True)
 
 
-def _report(paths: list[Path] | None, budget_usd: float | None):
+def _report(
+    paths: list[Path] | None,
+    budget_usd: float | None,
+    *,
+    claude: bool = False,
+    codex: bool = False,
+    opencode: bool = False,
+    gemini: bool = False,
+):
     budgets = []
     if budget_usd is not None:
         budgets.append(
@@ -24,9 +37,10 @@ def _report(paths: list[Path] | None, budget_usd: float | None):
             )
         )
     try:
-        return summarize_resources(
-            (read_pi_session(path) for path in pi_session_paths(paths)), budgets=budgets
+        sessions = read_saved_sessions(
+            paths, claude=claude, codex=codex, opencode=opencode, gemini=gemini
         )
+        return summarize_resources(sessions, budgets=budgets)
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -35,7 +49,7 @@ def _report(paths: list[Path] | None, budget_usd: float | None):
 def usage_command(
     sessions: Annotated[
         list[Path] | None,
-        typer.Argument(help="Saved Pi sessions; defaults to this directory's logs."),
+        typer.Argument(help="Saved sessions; defaults to this directory's Pi logs."),
     ] = None,
     json_output: Annotated[
         bool, typer.Option("--json", help="Private structured resource report.")
@@ -44,9 +58,15 @@ def usage_command(
         float | None,
         typer.Option(min=0, help="Advisory catalog-estimated assistant USD threshold."),
     ] = None,
+    claude: ClaudeInput = False,
+    codex: CodexInput = False,
+    gemini: GeminiInput = False,
+    opencode: OpenCodeInput = False,
 ) -> None:
     """Summarize observed resources without a verification manifest."""
-    report = _report(sessions, budget_usd)
+    report = _report(
+        sessions, budget_usd, claude=claude, codex=codex, opencode=opencode, gemini=gemini
+    )
     typer.echo(report.model_dump_json(indent=2) if json_output else render_resources(report))
 
 
