@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from kestrel.cli import app
 from kestrel.verification import Project, audit
-from kestrel.verification.project_cli import project_registry
+from kestrel.verification.builtins import project_registry
 from kestrel.verification.protocols import computational_protocol
 from tests.test_scientific_verifiers import measurement, ref, reported
 
@@ -106,15 +106,17 @@ def test_computational_protocol_through_public_cli(tmp_path):
     assert [f["status"] for f in run_builtin(path)] == ["passed", "passed"]
 
 
-def test_dto_module_cli_is_loadable():
+def test_dto_cli_loads_an_explicit_registry():
     import os
 
     result = subprocess.run(
         [
             sys.executable,
             "-m",
-            "kestrel.verification.project_cli",
+            "kestrel",
+            "audit",
             str(EXAMPLES / "dto.json"),
+            "--json",
             "--registry",
             "project_verifiers:REGISTRY",
         ],

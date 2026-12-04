@@ -269,8 +269,15 @@ def summarize_resources(
     records: dict[tuple[str, str, str], ResourceRecord] = {}
     prefixes: dict[tuple[str, str], tuple[int, bool]] = {}
     collapsed = 0
+    has_fork = False
     for session in sessions:
         identity = (session.source_format, session.session_id)
+        has_fork |= session.has_parent_session
+        if has_fork and any(other != identity for other in prefixes):
+            raise ValueError(
+                "Cannot combine forked Pi sessions without double-counting copied history. "
+                "Select one session, or use report for separate session summaries."
+            )
         prefix = (session.complete_lines, session.ignored_partial_tail)
         previous = prefixes.get(identity)
         if previous is None or prefix[0] > previous[0]:
@@ -333,8 +340,8 @@ def summarize_resources(
             "nested, compaction and cumulative usage is excluded.",
             "Catalog estimates retain captured assumptions; "
             "historical rates and invoices are not reconstructed.",
-            "Different native session IDs are distinct; "
-            "cross-session fork ancestry requires an explicit mapping.",
+            "Known Pi forks are not combined with other sessions; "
+            "a single fork includes its captured ancestor history.",
             "Interval unions measure captured model intervals, "
             "not total researcher or project elapsed time.",
             "Audit and probe durations overlap; "

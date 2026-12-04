@@ -168,13 +168,13 @@ def test_pi_saved_user_bash_status_and_partial_tail(tmp_path, fields, failed):
     assert session.observations[0].usage is None
 
 
-def pi_environment(tmp_path, actions):
+def pi_environment(tmp_path, actions, *, managed=False):
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir()
     (agent_dir / "settings.json").write_text(
         json.dumps(
             {
-                "extensions": [str(PROVIDER), str(EXTENSION)],
+                "extensions": [str(PROVIDER)] if managed else [str(PROVIDER), str(EXTENSION)],
                 "defaultProvider": "kestrel-runtime-fixture",
                 "defaultModel": "scripted",
                 "quietStartup": True,
@@ -186,7 +186,7 @@ def pi_environment(tmp_path, actions):
         "HOME": str(tmp_path),
         "PI_CODING_AGENT_DIR": str(agent_dir),
         "PI_CODING_AGENT_SESSION_DIR": str(tmp_path / "sessions"),
-        "KESTREL_PROJECT": "kestrel.verify.json",
+        **({} if managed else {"KESTREL_PROJECT": "kestrel.verify.json"}),
         "KESTREL_SKIP_DOTENV": "1",
         "KESTREL_FIXTURE_ACTIONS": json.dumps(actions),
         "PYTHONPATH": str(ROOT / "src"),
@@ -245,6 +245,68 @@ def test_pi_environment_loading_lifecycle_tools_and_feedback(tmp_path):
     first = next(e["message"] for e in source if e.get("message", {}).get("role") == "toolResult")
     assert "Successfully wrote" in first["content"][0]["text"]
     assert "Kestrel verification" in first["content"][1]["text"]
+
+
+@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi 1.8")
+@pytest.mark.parametrize("approved", [False, True])
+def test_installed_pi_default_discovery_feedback_and_export(tmp_path, approved):
+    root = shutil.copytree(EXAMPLE, tmp_path / "study")
+    actions = [
+        {"name": "write", "input": {"path": "citation.json", "content": '{"quote":"invented"}'}},
+        {
+            "name": "edit",
+            "input": {
+                "path": "citation.json",
+                "edits": [
+                    {
+                        "oldText": "invented",
+                        "newText": "The analysis included 32 records after exclusions.",
+                    }
+                ],
+            },
+        },
+    ]
+    env = pi_environment(tmp_path, actions, managed=True)
+    env.pop("PI_CODING_AGENT_SESSION_DIR")
+    # The same acceptance check can exercise an installed wheel instead of the checkout.
+    if installed_bin := os.environ.get("KESTREL_TEST_INSTALLED_BIN"):
+        env.pop("PYTHONPATH")
+        env["PATH"] = installed_bin + os.pathsep + os.environ["PATH"]
+    settings = Path(env["PI_CODING_AGENT_DIR"]) / "settings.json"
+    before = settings.read_bytes()
+
+    def run(*args, code=0):
+        result = subprocess.run(args, cwd=root, env=env, text=True, capture_output=True, timeout=30)
+        assert result.returncode == code, (result.stdout, result.stderr)
+        return result.stdout
+
+    run("kestrel", "init")
+    target = settings.parent / "extensions" / "futurehouse-kestrel.ts"
+    assert not target.exists()
+    run("kestrel", "init", "--apply", *(["--project"] if approved else []))
+    assert target.is_file()
+    run("kestrel", "usage", code=2)
+    output = run("pi", "--offline", "--mode", "json", "Write and correct a synthetic quotation.")
+    findings = json.loads(run("kestrel", "findings", "--json"))
+    if approved:
+        assert [f["status"] for f in findings] == ["failed", "passed"]
+        assert "Kestrel verification (advisory)" in output
+    else:
+        assert findings == []
+        assert "Kestrel verification (advisory)" not in output
+    usage = json.loads(run("kestrel", "usage", "--json"))
+    assert usage["sessions"] == 1
+    assert usage["records"]
+    out = root / ".kestrel" / "export"
+    run("kestrel", "report", "--out", str(out), "--private")
+    assert (out / "methods.md").is_file()
+    report = json.loads((out / "research.json").read_text())
+    assert report["findings"] == findings
+    run("kestrel", "report", "--out", str(out), code=2)
+    assert json.loads((out / "research.json").read_text()) == report
+    run("kestrel", "uninstall", "--apply")
+    assert not target.exists()
+    assert settings.read_bytes() == before
 
 
 @pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi 1.8")
@@ -394,6 +456,15 @@ def test_pi_acp_client_path_not_zed_ui(tmp_path):
                 },
             }
         ],
+        managed=True,
+    )
+    subprocess.run(
+        ["kestrel", "init", "--apply", "--project"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        check=True,
+        timeout=15,
     )
     process = subprocess.Popen(
         [shutil.which("pi-acp")],

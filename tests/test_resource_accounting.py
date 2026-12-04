@@ -38,6 +38,24 @@ def session(*observations, identifier="session", partial=False):
     )
 
 
+def test_cli_does_not_aggregate_a_fork_with_copied_history(tmp_path):
+    from kestrel.cli import app as kestrel
+
+    paths = [tmp_path / name for name in ("original.jsonl", "fork.jsonl")]
+    for i, path in enumerate(paths):
+        header = {"type": "session", "version": 3, "id": str(i)}
+        if i:
+            header["parentSession"] = str(paths[0])
+        path.write_text(json.dumps(header) + "\n")
+    runner = CliRunner()
+    rejected = runner.invoke(kestrel, ["usage", *(str(p) for p in paths)])
+    assert rejected.exit_code == 2
+    assert "double-counting" in rejected.stderr
+    recovered = runner.invoke(kestrel, ["usage", str(paths[1]), "--json"])
+    assert recovered.exit_code == 0
+    assert json.loads(recovered.stdout)["sessions"] == 1
+
+
 def test_summary_missing_usage_is_not_complete_coverage():
     a = observation()
     a.usage.cost = CostAmount(amount=0, currency="USD", kind=CostKind.PROVIDER_OBSERVED)

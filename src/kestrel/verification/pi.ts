@@ -1,3 +1,5 @@
+const kestrelApprovedProjects = [];
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -5,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
+  const approved = new Set<string>(kestrelApprovedProjects);
   pi.registerFlag("kestrel-project", {
     type: "string",
     description: "Monitor declared evidence in this Kestrel verification project",
@@ -13,7 +16,19 @@ export default function (pi: ExtensionAPI) {
   // uses the same project selection without changing the host's launch command.
   const projectPath = (ctx: ExtensionContext) => {
     const config = pi.getFlag("kestrel-project") || process.env.KESTREL_PROJECT;
-    return typeof config === "string" && config ? resolve(ctx.cwd, config) : undefined;
+    if (typeof config === "string" && config) return resolve(ctx.cwd, config);
+    if (!approved.size || !ctx.isProjectTrusted()) return;
+    try {
+      for (let dir = realpathSync(ctx.cwd); ; dir = dirname(dir)) {
+        const manifest = resolve(dir, "kestrel.verify.json");
+        const entry = lstatSync(manifest, { throwIfNoEntry: false });
+        if (entry) return entry.isFile() && approved.has(manifest) ? manifest : undefined;
+        if (dir === homedir() || dir === dirname(dir) || existsSync(resolve(dir, ".git"))) return;
+      }
+    } catch {
+      // An inaccessible path must not activate automatic evidence reads.
+      return;
+    }
   };
   const record = (ctx: ExtensionContext, event: string, failed?: boolean) => {
     if (projectPath(ctx)) pi.appendEntry("kestrel.runtime/v1", { event, failed });
@@ -94,7 +109,10 @@ export default function (pi: ExtensionAPI) {
     // Pi's built-in file tools accept a leading @ as a file reference.
     let normalized = path.startsWith("@") ? path.slice(1) : path;
     if (normalized.startsWith("~/")) normalized = resolve(homedir(), normalized.slice(2));
-    if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);
+    if (normalized.startsWith("file://")) {
+      try { normalized = fileURLToPath(normalized); }
+      catch { return; }
+    }
     const absolute = resolve(ctx.cwd, normalized);
     const changed = relative(dirname(project), absolute);
     if (changed === ".." || changed.startsWith("../") || isAbsolute(changed)) return;

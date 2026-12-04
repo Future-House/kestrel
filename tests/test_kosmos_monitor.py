@@ -555,9 +555,13 @@ def test_run_agent_cli_prints_exact_receipt_before_polling(tmp_path, monkeypatch
         KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(fake, **kw)
     )
     dest = tmp_path / "log"
+    artifact = tmp_path / "artifact.json"
+    fixture = kosmos_probe_artifact_path()
+    artifact.write_bytes(fixture.read_bytes())
+    (tmp_path / "probe.json").write_bytes(fixture.with_name("probe.json").read_bytes())
     result = CliRunner().invoke(app, [
         "run-agent", "--agent", "kosmos", "--allow-paid-api", "--max-usd", "5",
-        "--max-wall-s", "1", "--artifact", str(kosmos_probe_artifact_path()),
+        "--max-wall-s", "1", "--artifact", str(artifact),
         "--complete-log-dir", str(dest), "--out", str(tmp_path / "result.json"),
     ])
     assert result.exit_code == 9, result.output

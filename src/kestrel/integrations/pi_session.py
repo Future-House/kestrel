@@ -201,6 +201,7 @@ def read_pi_session(path: Path) -> ObservedSession:
                 session_id = _text(entry.get("id"))
                 if entry.get("type") != "session" or entry.get("version") != 3 or not session_id:
                     raise ValueError("expected a Pi v3 session header")
+                has_parent = bool(entry.get("parentSession"))
                 continue
             entry_id = _text(entry.get("id"))
             kind = _text(entry.get("type"))
@@ -240,4 +241,5 @@ def read_pi_session(path: Path) -> ObservedSession:
         complete_lines=count,
         ignored_partial_tail=tail,
         observations=observations,
+        has_parent_session=has_parent,
     )

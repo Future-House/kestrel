@@ -62,10 +62,9 @@ def test_preview_install_repeat_status_and_remove(pi):
 def test_missing_pi_and_custom_agent_directory(pi, tmp_path, monkeypatch):
     custom = tmp_path / "Pi config"
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom))
-    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", "custom sessions")
     output = invoke("status")
     assert str(custom / "extensions") in output
-    assert "override: custom sessions" in output
+    assert str(custom / "sessions") in output
     invoke("init", "--apply")
     assert custom.is_dir()
     assert not pi.exists()

@@ -234,7 +234,9 @@ def test_cli_run_agent_exposes_aut_spend_cap():
     output = Text.from_ansi(r.output).plain
     assert "--max-usd" in output
     assert "--max-wall-s" in output
-    command = get_command(app).commands["run-agent"]
+    from kestrel.evaluation_cli import app as evaluation_app
+
+    command = get_command(evaluation_app).commands["run-agent"]
     options = {opt for param in command.params for opt in param.opts}
     assert {
         "--stop-if-usage-unposted", "--cancel-when-child", "--max-children",

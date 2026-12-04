@@ -1,11 +1,56 @@
 """CLI rendering for saved session reports."""
 
+import json
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from kestrel.installation import pi_session_paths
+from kestrel.integrations.pi_session import read_pi_session
+from kestrel.reports.provenance import build_research_record, write_research_export
 from kestrel.verification.trajectory import read_pi_trajectory
+
+Sessions = Annotated[list[Path] | None, typer.Argument(help="Saved Pi sessions; defaults to cwd.")]
+
+
+def findings_command(
+    sessions: Sessions = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Emit private linked findings.")
+    ] = False,
+) -> None:
+    """Review historical findings saved by Kestrel, including corrected findings."""
+    try:
+        findings = build_research_record([read_pi_session(p) for p in pi_session_paths(sessions)])[
+            "findings"
+        ]
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        typer.echo(json.dumps(findings, indent=2))
+    elif findings:
+        for finding in findings:
+            typer.echo(f"{finding['subject_id']}: {finding['status']} — {finding['detail']}")
+    else:
+        typer.echo("No recorded findings in the selected sessions. This is not a passing audit.")
+
+
+def report_command(
+    out: Annotated[Path, typer.Option(help="New local export directory.")],
+    sessions: Sessions = None,
+    private: Annotated[
+        bool, typer.Option(help="Include linked records and individual findings.")
+    ] = False,
+) -> None:
+    """Export recorded research and a methods disclosure draft for review."""
+    try:
+        write_research_export(
+            [read_pi_session(p) for p in pi_session_paths(sessions)], out, private=private
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(out)
 
 
 def trajectory_command(

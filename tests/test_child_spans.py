@@ -429,19 +429,18 @@ def test_structured_send_message_role_without_query_parse(tmp_path):
     assert "DO-NOT-USE-AS-ROLE" not in dumped
 
 
-def test_cli_probe_artifact_review_gate_and_relative_attachment():
+def test_cli_probe_artifact_review_gate_and_relative_attachment(tmp_path, monkeypatch):
+    from kestrel.integrations import kosmos
     from kestrel.integrations.kosmos import (
         KOSMOS_PROBE_ATTACHMENT_NAME,
         kosmos_cli_probe_artifact,
         kosmos_probe_artifact_path,
         kosmos_probe_attachment_path,
-        kosmos_probe_dir,
     )
     from kestrel.models.validate import validate_artifact_file
     from kestrel.recipes.verifier import review_gate
 
-    dest = kosmos_probe_dir()
-    dest.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(kosmos, "kosmos_probe_dir", lambda: tmp_path)
     blob = kosmos_probe_attachment_path()
     if not blob.is_file():
         blob.write_text('{"probe": true}\n', encoding="utf-8")

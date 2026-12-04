@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -67,6 +68,22 @@ def _managed_extension(body: bytes) -> bytes:
     return _MANAGED + hashlib.sha256(body).hexdigest().encode("ascii") + b"\n" + body
 
 
+_APPROVALS = b"const kestrelApprovedProjects = "
+
+
+def _approved_projects(current: bytes | None) -> set[str]:
+    first_line = (current or b"").partition(b"\n")[2].partition(b"\n")[0]
+    if not first_line.startswith(_APPROVALS):
+        return set()  # Older managed installations had no project approvals.
+    return set(json.loads(first_line[len(_APPROVALS) :].removesuffix(b";")))
+
+
+def _bundled_extension(approved: set[str]) -> bytes:
+    approvals = json.dumps(sorted(approved)).encode("ascii")
+    body = _PI_EXTENSION.read_bytes().removeprefix(_APPROVALS + b"[];\n")
+    return _managed_extension(_APPROVALS + approvals + b";\n" + body)
+
+
 def _read_installed(path: Path) -> bytes | None:
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -105,21 +122,46 @@ def _abort(error: Exception) -> NoReturn:
     raise typer.Exit(1)
 
 
+def pi_session_paths(paths: list[Path] | None = None) -> list[Path]:
+    """Select local Pi logs without looking outside the default cwd directory."""
+    if paths:
+        return paths
+    directory = _default_pi_session_dir(Path.cwd())
+    found = sorted(path for path in directory.glob("*.jsonl") if path.is_file())
+    if not found:
+        raise ValueError(f"No saved Pi sessions in {directory}. Supply a session path explicitly.")
+    return found
+
+
 @app.command()
-def init(agent: AgentOption = Agent.pi, apply: ApplyOption = False) -> None:
+def init(
+    agent: AgentOption = Agent.pi,
+    apply: ApplyOption = False,
+    project: Annotated[
+        bool, typer.Option(help="Approve the nearest manifest for automatic audits.")
+    ] = False,
+) -> None:
     """Preview or install the bundled adapter in the agent's user directory."""
     if not shutil.which(agent.value):
         _abort(ValueError("Pi was not found on PATH. Install Pi first, then retry."))
     try:
         target = _target()
         current = _read_installed(target)
-        desired = _managed_extension(_PI_EXTENSION.read_bytes())
+        approved = _approved_projects(current)
+        if project:
+            manifest = discover_project(Path.cwd())
+            if manifest is None or manifest.is_symlink():
+                raise ValueError("No regular kestrel.verify.json found for project approval.")
+            typer.echo(f"Authorize automatic audits and model-facing feedback for {manifest}.")
+            approved.add(str(manifest))
+        desired = _bundled_extension(approved)
         if current == desired:
             typer.echo(f"Pi extension is up to date: {target}")
             return
         action = "Install" if current is None else "Update"
         typer.echo(f"{action} the Pi extension at {target}.")
         typer.echo("This user-wide install leaves Pi settings and other extensions unchanged.")
+        typer.echo("Automatic audits require explicit project approval and Pi project trust.")
         if not apply:
             typer.echo("Preview only. Repeat with --apply to authorize this change.")
             return
@@ -142,14 +184,17 @@ def status(agent: AgentOption = Agent.pi) -> None:
         current = _read_installed(target)
         if current is None:
             state = "not installed"
-        elif current == _managed_extension(_PI_EXTENSION.read_bytes()):
+        elif current == _bundled_extension(_approved_projects(current)):
             state = "up to date"
         else:
             state = "differs from bundled version; run init to preview an update"
         typer.echo(f"Pi extension: {state} ({target})")
+        if manifest:
+            approved = str(manifest) in _approved_projects(current)
+            typer.echo(f"Automatic audit approval: {'approved' if approved else 'not approved'}")
         typer.echo(f"Default Pi session directory for this cwd: {_default_pi_session_dir(cwd)}")
         if session_dir := os.environ.get("PI_CODING_AGENT_SESSION_DIR"):
-            typer.echo(f"Pi session directory environment override: {session_dir}")
+            typer.echo(f"Custom Pi session directory: {session_dir}; select logs explicitly.")
     except (OSError, ValueError) as error:
         _abort(error)
 

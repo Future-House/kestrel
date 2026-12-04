@@ -1,10 +1,4 @@
-"""Resource handlers for root CLI registration by the integration owner.
-
-Until registration, use ``python -m kestrel.usage.cli usage SESSION... --json`` or
-``python -m kestrel.usage.cli efficiency SESSION...``. These commands need no scientific
-manifest. Project discovery should supply ObservedSession objects to summarize_resources;
-this module deliberately does not implement another session locator.
-"""
+"""Resource reports from saved Pi observations."""
 
 import json
 from pathlib import Path
@@ -12,6 +6,7 @@ from typing import Annotated
 
 import typer
 
+from kestrel.installation import pi_session_paths
 from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.usage import CostKind
 from kestrel.usage.accounting import AdvisoryBudget, summarize_resources
@@ -20,7 +15,7 @@ from kestrel.usage.efficiency import diagnose_efficiency, render_resources
 app = typer.Typer(no_args_is_help=True)
 
 
-def _report(paths: list[Path], budget_usd: float | None):
+def _report(paths: list[Path] | None, budget_usd: float | None):
     budgets = []
     if budget_usd is not None:
         budgets.append(
@@ -29,7 +24,9 @@ def _report(paths: list[Path], budget_usd: float | None):
             )
         )
     try:
-        return summarize_resources((read_pi_session(path) for path in paths), budgets=budgets)
+        return summarize_resources(
+            (read_pi_session(path) for path in pi_session_paths(paths)), budgets=budgets
+        )
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -37,8 +34,9 @@ def _report(paths: list[Path], budget_usd: float | None):
 @app.command("usage")
 def usage_command(
     sessions: Annotated[
-        list[Path], typer.Argument(help="Saved Pi sessions; all captured branches count.")
-    ],
+        list[Path] | None,
+        typer.Argument(help="Saved Pi sessions; defaults to this directory's logs."),
+    ] = None,
     json_output: Annotated[
         bool, typer.Option("--json", help="Private structured resource report.")
     ] = False,

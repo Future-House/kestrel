@@ -8,8 +8,7 @@ import sys
 import pytest
 
 from kestrel.verification import Project, Status, audit
-from kestrel.verification.builtins import BUILTINS
-from kestrel.verification.project_cli import project_registry
+from kestrel.verification.builtins import BUILTINS, project_registry
 from kestrel.verification.protocols import (
     computational_protocol,
     evaluation_protocol,
@@ -343,7 +342,7 @@ def test_trusted_extension_and_cli(tmp_path, monkeypatch):
             }
         )
     )
-    # Exercise the public module CLI with a module on the normal Python search path.
+    # Exercise the public CLI with a module on the normal Python search path.
     import os
 
     env = {**os.environ, "PYTHONPATH": str(tmp_path)}
@@ -351,8 +350,10 @@ def test_trusted_extension_and_cli(tmp_path, monkeypatch):
         [
             sys.executable,
             "-m",
-            "kestrel.verification.project_cli",
+            "kestrel",
+            "audit",
             str(project),
+            "--json",
             "--registry",
             "trusted_project:REGISTRY",
         ],
@@ -364,7 +365,7 @@ def test_trusted_extension_and_cli(tmp_path, monkeypatch):
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout)["findings"][0]["status"] == "pending"
     run = subprocess.run(
-        [sys.executable, "-m", "kestrel.verification.project_cli", str(project)],
+        [sys.executable, "-m", "kestrel", "audit", str(project), "--json"],
         env=env,
         capture_output=True,
         text=True,
