@@ -1,0 +1,198 @@
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from kestrel import installation
+
+
+@pytest.fixture
+def pi(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / ("pi.exe" if os.name == "nt" else "pi")
+    executable.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    root = home / ".pi" / "agent"
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_SESSION_DIR", raising=False)
+    return root
+
+
+def invoke(*args, code=0):
+    result = CliRunner().invoke(installation.app, list(args))
+    assert result.exit_code == code, (result.output, result.exception)
+    return result.output
+
+
+def test_preview_install_repeat_status_and_remove(pi):
+    settings = pi / "settings.json"
+    existing = pi / "extensions" / "existing.ts"
+    existing.parent.mkdir(parents=True)
+    settings.write_bytes(b'{"extensions":["./other.ts"],"theme":"dark"}\n')
+    existing.write_text("export default function () {}\n")
+    initial = {path: path.read_bytes() for path in pi.rglob("*") if path.is_file()}
+
+    assert "Preview only" in invoke("init", "--agent", "pi")
+    assert set(p for p in pi.rglob("*") if p.is_file()) == set(initial)
+    assert "not installed" in invoke("status")
+    assert "installed" in invoke("init", "--apply")
+    target = pi / "extensions" / "futurehouse-kestrel.ts"
+    installed = target.read_bytes()
+    assert installed.endswith(installation._PI_EXTENSION.read_bytes())
+    before = target.stat().st_mtime_ns
+    assert "up to date" in invoke("status")
+    assert "up to date" in invoke("init", "--apply")
+    assert target.stat().st_mtime_ns == before
+
+    assert "Preview only" in invoke("uninstall")
+    assert target.read_bytes() == installed
+    assert "removed" in invoke("uninstall", "--apply")
+    assert "not installed" in invoke("uninstall", "--apply")
+    assert {path: path.read_bytes() for path in pi.rglob("*") if path.is_file()} == initial
+
+
+def test_missing_pi_and_custom_agent_directory(pi, tmp_path, monkeypatch):
+    custom = tmp_path / "Pi config"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(custom))
+    monkeypatch.setenv("PI_CODING_AGENT_SESSION_DIR", "custom sessions")
+    output = invoke("status")
+    assert str(custom / "extensions") in output
+    assert "override: custom sessions" in output
+    invoke("init", "--apply")
+    assert custom.is_dir()
+    assert not pi.exists()
+    monkeypatch.setenv("PATH", str(tmp_path / "not-on-path"))
+    assert "not found on PATH" in invoke("status")
+    assert "Pi was not found" in invoke("init", "--apply", code=1)
+    assert "removed" in invoke("uninstall", "--apply")
+    assert "Invalid value" in invoke("init", "--agent", "claude", code=2)
+
+
+@pytest.mark.parametrize("owned_first", [False, True])
+def test_conflict_including_subsequent_edits_is_preserved(pi, owned_first):
+    target = pi / "extensions" / "futurehouse-kestrel.ts"
+    if owned_first:
+        invoke("init", "--apply")
+        edited = target.read_bytes() + b"// a user edit\n"
+    else:
+        target.parent.mkdir(parents=True)
+        edited = b"user-owned configuration"
+    target.write_bytes(edited)
+    for args in (("init", "--apply"), ("status",), ("uninstall", "--apply")):
+        assert "Unmanaged or modified" in invoke(*args, code=1)
+        assert target.read_bytes() == edited
+
+
+def test_symlink_is_not_adopted(pi, tmp_path):
+    invoke("init", "--apply")
+    target = pi / "extensions" / "futurehouse-kestrel.ts"
+    moved = target.rename(tmp_path / "moved.ts")
+    target.symlink_to(moved)
+    assert "non-regular" in invoke("uninstall", "--apply", code=1)
+    assert target.is_symlink() and moved.is_file()
+
+
+def test_failed_first_install_leaves_unrelated_configuration_intact(pi, monkeypatch):
+    pi.mkdir(parents=True)
+    settings = pi / "settings.json"
+    settings.write_bytes(b"{malformed agent settings")
+
+    def fail(*_):
+        raise PermissionError("simulated publish failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(installation.os, "link", fail)
+        assert "simulated publish failure" in invoke("init", "--apply", code=1)
+    assert list((pi / "extensions").iterdir()) == []
+    invoke("init", "--apply")
+    assert settings.read_bytes() == b"{malformed agent settings"
+
+
+def test_upgrade_preserves_previous_installation_on_failure(pi, tmp_path, monkeypatch):
+    invoke("init", "--apply")
+    target = pi / "extensions" / "futurehouse-kestrel.ts"
+    first = target.read_bytes()
+    new_bundle = tmp_path / "pi.ts"
+    new_bundle.write_bytes(b"export default function () {}\n")
+    monkeypatch.setattr(installation, "_PI_EXTENSION", new_bundle)
+    assert "differs from bundled version" in invoke("status")
+    assert "Update" in invoke("init")
+    assert target.read_bytes() == first
+
+    def fail(*_):
+        raise PermissionError("simulated replace failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail)
+        assert "simulated replace failure" in invoke("init", "--apply", code=1)
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_bytes() == first
+    invoke("init", "--apply")
+    assert target.read_bytes().endswith(new_bundle.read_bytes())
+    assert "up to date" in invoke("status")
+
+
+def test_project_discovery_prefers_closest_manifest_without_crossing_git_boundary(
+    pi, tmp_path, monkeypatch
+):
+    manifest_name = "kestrel.verify.json"
+    standalone = tmp_path / "study"
+    nested = standalone / "notes" / "figures"
+    nested.mkdir(parents=True)
+    assert installation.discover_project(nested) is None
+    outer_manifest = standalone / manifest_name
+    outer_manifest.touch()
+    assert installation.discover_project(nested) == outer_manifest
+    inner_manifest = nested.parent / manifest_name
+    inner_manifest.touch()
+    monkeypatch.chdir(nested)
+    assert str(inner_manifest) in invoke("status")
+
+    worktree = nested / "worktree"
+    child = worktree / "src"
+    child.mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: /external/.git/worktrees/research\n")
+    assert installation.discover_project(child) is None
+    worktree_manifest = worktree / manifest_name
+    worktree_manifest.touch()
+    assert installation.discover_project(child) == worktree_manifest
+
+    repository = nested / "repo"
+    (repository / ".git").mkdir(parents=True)
+    assert installation.discover_project(repository) is None
+    home = pi.parents[1]
+    child = home / "nested"
+    child.mkdir()
+    (home.parent / manifest_name).touch()
+    assert installation.discover_project(child) is None
+
+
+@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires opt-in and Pi 1.8")
+def test_pi_auto_discovers_and_unloads_managed_extension(tmp_path, monkeypatch):
+    executable = shutil.which("pi")
+    assert executable, "Install Pi before enabling KESTREL_TEST_PI"
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    monkeypatch.chdir(tmp_path)
+
+    def help_text():
+        return subprocess.run(
+            [executable, "--offline", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout
+
+    assert "--kestrel-project" not in help_text()
+    invoke("init", "--apply")
+    assert "--kestrel-project" in help_text()
+    invoke("uninstall", "--apply")
+    assert "--kestrel-project" not in help_text()
