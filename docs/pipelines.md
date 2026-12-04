@@ -4,8 +4,7 @@ A pipeline package is a directory of instructions and supporting files that a sc
 read, copy into another project, or give to an agent harness. Kestrel can import a package
 from an existing local project or create a new one, check it, and export a copy. The format
 is `kestrel.pipeline_package/v1`. It covers a linear sequence of stages, each starting in a
-fresh context. It is narrower than the open `kestrel.pipeline/v1` proposal in
-[architecture §12.2](architecture.md#122-pipeline-declaration-open), which remains open.
+fresh context.
 
 Status: import, creation, validation, pinning, export, stage-task compilation, and the
 stage/pipeline runner (`run_pipeline_stage`, `run_pipeline`, `kestrel pipeline run-stage`,
@@ -130,22 +129,16 @@ kestrel pipeline export .kestrel/pipelines/table-profile ~/projects/study/table-
 Export requires a valid package, a destination that does not exist (including dangling
 symlinks), an existing parent directory, and a destination that does not resolve inside the
 package. It copies only `README.md`, `SKILL.md`, the two metadata files, and the pinned files,
-then validates the copy before publishing it. A redacted evaluation or run record is a
-separate, proposed exchange ([architecture §12.3](architecture.md#123-canonical-run-and-exchange-open));
-export copies the instructions and supporting files, not an execution binding or a run receipt.
-For a [closed-loop study](architecture.md#closed-loop-evaluation-proposed), the external harness
-would own iteration, checkpointing and approvals; the package can still describe the stages
-and the handoffs needed to evaluate them.
+then validates the copy before publishing it. Export copies instructions and supporting
+files, not execution bindings or run receipts.
 
 ## Compare instruction variants
 
 Use `kestrel pipeline export` to create a separate candidate copy. Change only the registered
 instruction file, run `kestrel pipeline pin` on the copy, and compile the same stage with the
 same parameters and upstream handoffs for both arms. Save both manifests with their run records
-and compare under the registered grading and resource rules. The
-[offline prompt improvement example](usage.md#offline-prompt-improvement-with-gepa) uses this
-package flow without changing the source pipeline. Keep reserved inputs and grades outside the
-candidate workspace.
+and compare under the registered grading and resource rules. Keep reserved inputs and grades
+outside the candidate workspace.
 
 ## Kosmos stage tasks
 

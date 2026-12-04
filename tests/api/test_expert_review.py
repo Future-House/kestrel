@@ -1,21 +1,17 @@
 import json
 import signal
 import sys
-from base64 import b64encode
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from shutil import copytree
 from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
-from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from kestrel.api.app import Settings, create_app
 from kestrel.api.store import RunStore
 from kestrel.cli import app
 from kestrel.integrations.kosmos_archive import new_run_dir, publish_run
@@ -25,7 +21,7 @@ from kestrel.reviews.judge import judge
 from kestrel.reviews.models import EvidenceSelection, Rubric
 from kestrel.reviews.service import Reviews
 
-from .conftest import make_agent_run, make_artifact, write_run
+from .conftest import make_agent_run, make_artifact
 
 RUN = "run-a"
 LONG_ANSWER = "=1+1\n" + "🧪" * 36_000 + "\nEND OF ANSWER"
@@ -347,7 +343,8 @@ def test_provider_verbose_keeps_full_history_and_explicit_unavailable_output(run
 
     opened = reviews.open_review(run_id, "verbose", EvidenceSelection(), None)
     recorded = next(
-        i for i in opened["items"]
+        i
+        for i in opened["items"]
         if i["kind"] == "Trajectory history" and i["artifacts"][0]["available"]
     )
     artifact_id = recorded["artifacts"][0]["id"]
@@ -509,338 +506,6 @@ def test_live_judge_cli_requires_caps_and_retains_pending_rows(
     assert timed_out["counts"] == {"error": 2, "pending": 2 * (len(prompts) - 1)}
 
 
-def test_api_and_cli_share_workbook_confirmation(runs_dir, workspace_dir, tmp_path):
-    write_run(workspace_dir / "results", RUN)
-    review_path = f"/api/runs/{RUN}/expert-review"
-    with TestClient(create_app(Settings(runs_dir=runs_dir)), base_url="http://localhost") as client:
-        assert client.post(f"{review_path}/export", json={"rubric": RUBRIC}).status_code == 405
-    settings = Settings(workspace=workspace_dir, allow_writes=True, csrf_token="test-token")
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        assert client.post(f"{review_path}/export", json={"rubric": RUBRIC}).status_code == 403
-        headers = {"X-Kestrel-Token": "test-token"}
-        for options, expected in (
-            ({"mode": "lite"}, {"": "lite"}),
-            ({"mode": "verbose"}, {"": "verbose"}),
-            ({"include_verbose": True}, {"": "lite", "verbose/": "verbose"}),
-        ):
-            response = client.post(f"{review_path}/export", json=options, headers=headers)
-            assert response.status_code == 200
-            with ZipFile(BytesIO(response.content)) as bundle:
-                assert {n for n in bundle.namelist() if n.endswith(".xlsx")} == {
-                    f"{prefix}review.xlsx" for prefix in expected
-                }
-                for prefix, mode in expected.items():
-                    xlsx = bundle.read(f"{prefix}review.xlsx")
-                    with BytesIO(xlsx) as stream:
-                        wb = load_workbook(stream)
-                        assert wb["Package"]["B6"].value == "draft"
-                        assert wb["Package"]["B8"].value == mode
-                        alias = wb["Review"]["A2"].value
-                        links = [
-                            r[2].hyperlink.target
-                            for r in wb["Evidence"].iter_rows(min_row=2)
-                            if r[2].hyperlink
-                        ]
-                        assert all(f"{prefix}{link}" in bundle.namelist() for link in links)
-                    finished = _complete(xlsx, "Draft reviewer", alias, "1")
-                    checked = client.post(
-                        f"{review_path}/preview",
-                        headers=headers,
-                        json={"workbook": b64encode(finished).decode()},
-                    )
-                    assert checked.status_code == 200 and checked.json()["confirmation"]
-        response = client.post(f"{review_path}/export", json={"rubric": RUBRIC}, headers=headers)
-        assert response.status_code == 200, response.text if response.status_code != 200 else ""
-        xlsx, _ = _unpack(response.content)
-        wb = load_workbook(BytesIO(xlsx), read_only=True)
-        alias = wb["Review"]["A2"].value
-        wb.close()
-        file = tmp_path / "review.xlsx"
-        file.write_bytes(_complete(xlsx, "Shared reviewer", alias, "1"))
-        payload = {"workbook": b64encode(file.read_bytes()).decode()}
-        assert (
-            client.post(
-                "/api/runs/other/expert-review/preview", json=payload, headers=headers
-            ).status_code
-            == 400
-        )
-        response = client.post(f"{review_path}/preview", json=payload, headers=headers)
-        assert response.status_code == 200, response.text
-        preview = response.json()
-        runner = CliRunner()
-        saved = runner.invoke(
-            app,
-            [
-                "review",
-                "import",
-                str(file),
-                "--runs-dir",
-                str(workspace_dir / "results"),
-                "--confirm",
-                preview["confirmation"],
-            ],
-        )
-        assert saved.exit_code == 0, saved.output
-        response = client.get(f"{review_path}/summary?study=study&version=v1")
-        assert len(response.json()["history"]) == 1
-        duplicate = client.post(
-            f"{review_path}/confirm",
-            headers=headers,
-            json={**payload, "confirmation": preview["confirmation"]},
-        )
-        assert duplicate.status_code == 400
-        payload = {"workbook": b64encode(_complete(xlsx, "Second reviewer", alias, "0")).decode()}
-        token = client.post(f"{review_path}/preview", json=payload, headers=headers).json()
-        saved = client.post(
-            f"{review_path}/confirm",
-            headers=headers,
-            json={**payload, "confirmation": token["confirmation"]},
-        )
-        assert saved.status_code == 200
-        assert saved.json()["imported_at"].endswith("+00:00")
-
-
-@pytest.fixture
-def browser_client(workspace_dir, runs_dir, evidence, monkeypatch, request):
-    monkeypatch.setattr("kestrel.api.routes_reviews.getuser", lambda: "machine-reviewer")
-    root = workspace_dir / "results"
-    copytree(runs_dir, root, dirs_exist_ok=True, symlinks=True)
-    settings = Settings(
-        workspace=workspace_dir, allow_writes=True, csrf_token="test-token",
-        actor=getattr(request, "param", None),
-    )
-    with TestClient(create_app(settings), base_url="http://localhost") as client:
-        yield client, root
-
-
-EXPERT = f"/api/runs/{RUN}/expert-review"
-WRITE = {"X-Kestrel-Token": "test-token"}
-
-
-def test_browser_evidence_matches_workbook_and_blinds_lite(browser_client):
-    client, root = browser_client
-    selection = _selection().model_dump(mode="json")
-    (root / "active.html").write_text("<script>unsafe()</script>")
-    selection["final_outputs"] = [
-        {"path": "active.html", "label": "HTML report", "context": "Report"},
-    ]
-    denied = client.post(f"{EXPERT}/native/open", json={"selection": selection})
-    assert denied.status_code == 403
-    opened = client.post(f"{EXPERT}/native/open", headers=WRITE, json={"selection": selection})
-    assert opened.status_code == 200, opened.text[:200]
-    data = opened.json()
-    assert data["rubric"]["status"] == "draft"
-    assert "default_reviewer" not in data
-    base = f"{EXPERT}/native/{data['review_id']}/evidence"
-    files = []
-    for item in data["items"]:
-        url = f"{base}/{item['id']}"
-        body = client.get(url)
-        assert body.status_code == 200
-        files.append(body.content)
-        for artifact in item["artifacts"]:
-            response = client.get(url, params={"artifact": artifact["id"]})
-            if artifact["available"]:
-                assert response.status_code == 200
-                assert response.headers["content-type"] == "application/octet-stream"
-                assert response.headers["content-disposition"].startswith("attachment;")
-                if artifact["label"] == "HTML report":
-                    assert response.headers["content-disposition"].endswith('.bin"')
-                files.append(response.content)
-            else:
-                assert response.status_code == 404
-    assert any(i["truncated"] for i in data["items"])
-    assert all("source" not in i for i in data["items"])
-    assert {i["kind"] for i in data["items"]} == {
-        "Final output", "Stage-final output", "Final output artifact",
-    }
-    export = client.post(f"{EXPERT}/export", headers=WRITE, json={"selection": selection})
-    assert export.status_code == 200
-    _, workbook_files = _unpack(export.content)
-    assert sorted(files) == sorted(workbook_files.values())
-    assert any(json.loads(f).get("output", {}).get("answer") == LONG_ANSWER for f in files
-               if f.startswith(b'{"context":') and b'"answer"' in f)
-    payload = opened.content + b"\n".join(files)
-    for marker in (
-        b"sensitive-agent-variant", b"sensitive-harness", b"sensitive-model", b"TRACE END",
-        b"hidden automated judge detail", b"0.87", b"context dump", b"reference.json",
-        b"input.json",
-    ):
-        assert marker not in payload
-    assert client.get(f"{base}/I0000").status_code == 404
-    assert client.get(f"{base}/I0001?artifact=0").status_code == 404
-    assert client.get(f"{base}/I0001?artifact=stage.json").status_code == 422
-    assert client.get(f"{base.replace('/run-a/', '/other/')}/I0001").status_code == 400
-
-    verbose = client.post(f"{EXPERT}/native/open", headers=WRITE, json={"mode": "verbose"}).json()
-    base = f"{EXPERT}/native/{verbose['review_id']}/evidence"
-    assert any(
-        i["source"] == f"{RUN}/agent_runs/case-a/des-a/reference.json#/results/0/response"
-        and b"TRACE END" in client.get(f"{base}/{i['id']}").content
-        for i in verbose["items"] if i["kind"] == "Task trace"
-    )
-
-
-def test_browser_submissions_share_validation_and_workbook_revisions(browser_client):
-    client, root = browser_client
-    reviews = Reviews(RunStore(root))
-    key, bundle = reviews.export(RUN, "lite", Rubric.model_validate(RUBRIC), _selection())
-    xlsx, _ = _unpack(bundle)
-    reviewer = "Local scientist"
-    workbook = _complete(xlsx, reviewer, _alias(reviews, key), "0")
-    upload = {"workbook": b64encode(workbook).decode()}
-    imported = client.post(f"{EXPERT}/preview", headers=WRITE, json=upload).json()
-    first = client.post(f"{EXPERT}/confirm", headers=WRITE, json={
-        **upload, "confirmation": imported["confirmation"],
-    }).json()
-    assert client.get(f"{EXPERT}/native/rubrics").json() == [{"study_id": "study", "version": "v1"}]
-    opened = client.post(f"{EXPERT}/native/open", headers=WRITE, json={
-        "rubric": ["study", "v1"], "selection": _selection().model_dump(mode="json"),
-    }).json()
-    assert opened["rubric"]["status"] == "approved"
-    reference = _alias(reviews, opened["review_id"])
-    stage = next(i["id"] for i in opened["items"] if i["kind"] == "Stage-final output")
-    others = [stage, *(i["id"] for i in opened["items"] if i["id"] not in {stage, reference})]
-    submission = {
-        "review_id": opened["review_id"], "review_date": "2026-03-02",
-        "item_comments": {reference: "Overall evidence comment", stage: "Stage evidence comment"},
-        "rows": [
-            {"item": reference, "criterion": "quality", "score": "1", "comment": "New score"},
-            {"item": reference, "criterion": "clarity", "score": "invalid"},
-            {"item": others[0], "criterion": "quality", "score": "not_applicable"},
-            {"item": others[0], "criterion": "clarity", "score": "missing"},
-            {"item": others[1], "criterion": "quality", "score": None},
-        ],
-    }
-    preview = client.post(f"{EXPERT}/native/preview", headers=WRITE, json=submission).json()
-    assert preview["item_comments"] == submission["item_comments"]
-    single_card = client.post(f"{EXPERT}/native/preview", headers=WRITE, json={
-        **submission, "item_comments": {reference: "Comment"}, "rows": submission["rows"][:1],
-    }).json()
-    assert {row["item"] for row in single_card["rows"]} == {reference}
-    assert single_card["counts"] == {"scored": 1, "row_missing": 1}
-    unknown_comment = client.post(f"{EXPERT}/native/preview", headers=WRITE, json={
-        **submission, "item_comments": {"I0000": "Unknown evidence"},
-    })
-    assert unknown_comment.status_code == 400
-    assert preview["counts"] == dict(
-        scored=1, error=1, not_applicable=1, missing=1, unanswered=1,
-        row_missing=1,
-    )
-    workbook_row = next(r for r in imported["rows"] if r["status"] == "scored")
-    native_row = next(r for r in preview["rows"] if r["status"] == "scored")
-    for field in ("item_id", "evidence_sha256", "criterion"):
-        assert workbook_row[field] == native_row[field]
-    assert len(client.get(f"{EXPERT}/native/history").json()) == 1
-    confirm = {**submission, "confirmation": preview["confirmation"]}
-    stale = client.post(f"{EXPERT}/native/confirm", headers=WRITE, json={
-        **confirm, "item_comments": {reference: "Unpreviewed edit"},
-    })
-    assert stale.status_code == 400 and "preview is stale" in stale.text
-    saved = client.post(f"{EXPERT}/native/confirm", headers=WRITE, json=confirm)
-    assert saved.status_code == 200, saved.text
-    second = saved.json()
-    summary = client.get(f"{EXPERT}/summary?study=study&version=v1").json()
-    group = next(g for g in summary["groups"] if (
-        g["item"]["item_id"], g["item"]["evidence_sha256"], g["criterion"],
-    ) == (native_row["item_id"], native_row["evidence_sha256"], native_row["criterion"]))
-    assert group["human"]["score_distribution"] == {"0": 1, "1": 1}
-    llm = reviews.record("llm", "fixture", {
-        "export_id": opened["review_id"], "rows": [native_row],
-    }, "fixture-fingerprint")
-    assert client.get(f"{EXPERT}/native/history/{llm['submission_id']}").status_code == 400
-    history = client.get(f"{EXPERT}/native/history").json()
-    assert [r["surface"] for r in history] == ["browser", "workbook"]
-    assert [r["submission_id"] for r in history] == [
-        second["submission_id"], first["submission_id"],
-    ]
-    assert client.get(f"{EXPERT}/native/history?mode=verbose").json() == []
-    revision = client.get(f"{EXPERT}/native/history/{second['submission_id']}").json()
-    assert "reviewer" not in preview and "review_date" not in preview
-    assert revision["reviewer"] == "machine-reviewer"
-    assert revision["review_date"] == "2026-03-02"
-    assert revision["rows"] == preview["rows"]
-    assert revision["item_comments"] == submission["item_comments"]
-    original = client.get(f"{EXPERT}/native/history/{first['submission_id']}").json()
-    assert original["rows"] == imported["rows"]
-
-    def entries(review, item):
-        response = client.get(f"{EXPERT}/native/{review['review_id']}/entries/{item}")
-        assert response.status_code == 200, response.text
-        return response.json()
-
-    reference_entries = entries(opened, reference)
-    assert [entry["submission_id"] for entry in reference_entries] == [
-        second["submission_id"], first["submission_id"],
-    ]
-    assert reference_entries[0]["comment"] == "Overall evidence comment"
-    assert any(row["raw_score"] == "1" for row in reference_entries[0]["rows"])
-    assert all(not {"reviewer", "review_date"}.intersection(entry) for entry in reference_entries)
-    stage_entries = entries(opened, stage)
-    assert len(stage_entries) == 1 and stage_entries[0]["comment"] == "Stage evidence comment"
-    assert {row["status"] for row in stage_entries[0]["rows"]} == {"missing", "not_applicable"}
-    assert entries(opened, others[1]) == []  # Blank workbook and browser rows are not entries.
-
-    submission["review_date"] = "2026-03-03"
-    preview = client.post(f"{EXPERT}/native/preview", headers=WRITE, json=submission).json()
-    (root / "stage.json").write_text("changed evidence")
-    stale = client.post(f"{EXPERT}/native/confirm", headers=WRITE, json={
-        **submission, "confirmation": preview["confirmation"],
-    })
-    assert stale.status_code == 400 and "Source evidence changed" in stale.text
-    changed = client.post(f"{EXPERT}/native/preview", headers=WRITE, json=submission).json()
-    assert changed["changed_items"] and "confirmation" not in changed
-    alias = changed["changed_items"][0]
-    assert client.get(f"{EXPERT}/native/{opened['review_id']}/evidence/{alias}").status_code == 400
-    assert client.get(f"{EXPERT}/native/history").json() == history
-    reopened = client.post(f"{EXPERT}/native/open", headers=WRITE, json={
-        "rubric": ["study", "v1"], "selection": _selection().model_dump(mode="json"),
-    }).json()
-    changed_stage = next(i["id"] for i in reopened["items"] if i["kind"] == "Stage-final output")
-    assert entries(reopened, changed_stage) == []
-    assert entries(opened, stage) == stage_entries
-    assert entries(reopened, _alias(reviews, reopened["review_id"])) == reference_entries
-
-
-@pytest.mark.parametrize(
-    ("browser_client", "actor"),
-    [(None, "machine-reviewer"), ("Configured actor", "Configured actor")],
-    indirect=["browser_client"],
-)
-def test_verbose_browser_comments_are_unscored_and_capture_metadata(browser_client, actor):
-    client, root = browser_client
-    reviews = Reviews(RunStore(root))
-    opened = client.post(f"{EXPERT}/native/open", headers=WRITE, json={"mode": "verbose"}).json()
-    item = next(i["id"] for i in opened["items"] if i["kind"] == "Task trace")
-    payload = {"review_id": opened["review_id"], "review_date": "2026-03-02"}
-    url = f"{EXPERT}/native/preview"
-    assert client.post(url, headers=WRITE, json=payload).status_code == 400
-    payload["item_comments"] = {item: "The trace has a missing step."}
-    override = client.post(url, headers=WRITE, json={**payload, "reviewer": "Override"})
-    assert override.status_code == 400
-    rejected = client.post(url, headers=WRITE, json={
-        **payload, "rows": [{"item": item, "criterion": "trace", "score": "issue"}],
-    })
-    assert rejected.status_code == 400 and "comments only" in rejected.text
-    preview = client.post(url, headers=WRITE, json=payload).json()
-    assert preview["rows"] == [] and preview["counts"] == {}
-    assert preview["item_comments"] == payload["item_comments"]
-    confirmation = {**payload, "confirmation": preview["confirmation"]}
-    assert client.post(f"{EXPERT}/native/confirm", json=confirmation).status_code == 403
-    saved = client.post(f"{EXPERT}/native/confirm", headers=WRITE, json=confirmation).json()
-    record = reviews.submission(saved["submission_id"])
-    assert record["reviewer"] == actor
-    assert record["review_date"] == "2026-03-02"
-    assert record["rows"] == [] and record["counts"] == {}
-    assert client.get(f"{EXPERT}/native/{opened['review_id']}/entries/{item}").json() == [{
-        "submission_id": saved["submission_id"],
-        "comment": payload["item_comments"][item],
-        "rows": [],
-    }]
-    summary = reviews.summary("kestrel-default-review", "verbose-draft-v1")
-    assert all(group["human"]["responses"] == 0 for group in summary["groups"])
-
-
 def test_cli_exports_and_previews_with_no_api(tmp_path: Path, runs_dir):
     rubric = tmp_path / "rubric.json"
     rubric.write_text(json.dumps(RUBRIC))
@@ -873,8 +538,8 @@ def test_cli_exports_and_previews_with_no_api(tmp_path: Path, runs_dir):
     assert json.loads(result.stdout)["counts"]["error"] == 1
 
 
-def test_yaml_preserved_by_default_and_html_requires_opt_in(browser_client, tmp_path: Path):
-    client, root = browser_client
+def test_yaml_preserved_by_default_and_html_requires_opt_in(runs_dir, tmp_path: Path):
+    root = runs_dir
     (root / "report.html").write_text("<html><body><h1>Study report</h1></body></html>")
     (root / "summary.htm").write_text("<html><body>Short report</body></html>")
     (root / "bounds.yaml").write_text("study: S1\nseries: [GSE1]\n")
@@ -894,67 +559,6 @@ def test_yaml_preserved_by_default_and_html_requires_opt_in(browser_client, tmp_
         ],
     }
 
-    # Default export preserves .yaml/.yml but keeps .html/.htm as .bin.
-    default_export = client.post(f"{EXPERT}/export", headers=WRITE, json={"selection": selection})
-    assert default_export.status_code == 200
-    _, files_default = _unpack(default_export.content)
-    default_names = set(files_default)
-    assert any(n.endswith(".yaml") for n in default_names)
-    assert any(n.endswith(".yml") for n in default_names)
-    assert not any(n.endswith((".html", ".htm")) for n in default_names)
-    assert sum(1 for n in default_names if n.endswith(".bin")) == 2
-
-    # API opt-in preserves .html/.htm in both native downloads and workbook exports with links.
-    opened = client.post(
-        f"{EXPERT}/native/open",
-        headers=WRITE,
-        json={"selection": selection, "allow_html": True},
-    )
-    assert opened.status_code == 200, opened.text[:200]
-    opened_data = opened.json()
-    stage_item = next(i for i in opened_data["items"] if i["kind"] == "Stage-final output")
-    base = f"{EXPERT}/native/{opened_data['review_id']}/evidence/{stage_item['id']}"
-    dispositions = {}
-    for artifact in stage_item["artifacts"]:
-        resp = client.get(base, params={"artifact": artifact["id"]})
-        assert resp.status_code == 200
-        assert resp.headers["content-type"] == "application/octet-stream"
-        assert resp.headers["content-disposition"].startswith("attachment;")
-        dispositions[artifact["label"]] = resp.headers["content-disposition"]
-    assert dispositions["HTML report"].endswith('.html"')
-    assert dispositions["Short HTML"].endswith('.htm"')
-    assert dispositions["Bounds YAML"].endswith('.yaml"')
-    assert dispositions["Reading YML"].endswith('.yml"')
-
-    api_export = client.post(
-        f"{EXPERT}/export",
-        headers=WRITE,
-        json={"selection": selection, "allow_html": True},
-    )
-    assert api_export.status_code == 200
-    xlsx_html, files_html = _unpack(api_export.content)
-    assert any(n.endswith(".html") for n in files_html)
-    assert any(n.endswith(".htm") for n in files_html)
-    assert any(n.endswith(".yaml") for n in files_html)
-    assert any(n.endswith(".yml") for n in files_html)
-    wb = load_workbook(BytesIO(xlsx_html))
-    evidence_sheet = wb["Evidence"]
-    links = {
-        row[1].value: (row[2].value, row[2].hyperlink.target if row[2].hyperlink else None)
-        for row in evidence_sheet.iter_rows(min_row=2)
-    }
-    for label, suffix in (
-        ("HTML report", ".html"),
-        ("Short HTML", ".htm"),
-        ("Bounds YAML", ".yaml"),
-        ("Reading YML", ".yml"),
-    ):
-        rel, target = links[label]
-        assert rel is not None and rel.endswith(suffix)
-        assert target == rel
-        assert rel in files_html
-    wb.close()
-
     # CLI --allow-html preserves links and round-trips through review import.
     rubric_path = tmp_path / "rubric.json"
     rubric_path.write_text(json.dumps(RUBRIC))
@@ -962,38 +566,53 @@ def test_yaml_preserved_by_default_and_html_requires_opt_in(browser_client, tmp_
     evidence_path.write_text(json.dumps(selection))
     dest = tmp_path / "html-package.zip"
     runner = CliRunner()
-    res = runner.invoke(
-        app,
-        [
-            "review",
-            "export",
-            RUN,
-            "--rubric",
-            str(rubric_path),
-            "--evidence",
-            str(evidence_path),
-            "--allow-html",
-            "--out",
-            str(dest),
-            "--runs-dir",
-            str(root),
-        ],
-    )
+    args = [
+        "review",
+        "export",
+        RUN,
+        "--rubric",
+        str(rubric_path),
+        "--evidence",
+        str(evidence_path),
+        "--runs-dir",
+        str(runs_dir),
+    ]
+    default_path = tmp_path / "default-package.zip"
+    default = runner.invoke(app, [*args, "--out", str(default_path)])
+    assert default.exit_code == 0, default.output
+    _, default_files = _unpack(default_path.read_bytes())
+    assert any(n.endswith(".yaml") for n in default_files)
+    assert any(n.endswith(".yml") for n in default_files)
+    assert not any(n.endswith((".html", ".htm")) for n in default_files)
+    assert sum(n.endswith(".bin") for n in default_files) == 2
+
+    res = runner.invoke(app, [*args, "--allow-html", "--out", str(dest)])
     assert res.exit_code == 0, res.output
     cli_xlsx, cli_files = _unpack(dest.read_bytes())
-    assert any(n.endswith(".html") for n in cli_files)
-    assert any(n.endswith(".yaml") for n in cli_files)
-    wb_cli = load_workbook(BytesIO(cli_xlsx), read_only=True)
+    assert {Path(n).suffix for n in cli_files} >= {".html", ".htm", ".yaml", ".yml"}
+    wb_cli = load_workbook(BytesIO(cli_xlsx))
     alias = wb_cli["Review"]["A2"].value
+    links = {
+        row[1].value: (row[2].value, row[2].hyperlink.target if row[2].hyperlink else None)
+        for row in wb_cli["Evidence"].iter_rows(min_row=2)
+    }
     wb_cli.close()
+    for label, suffix in (
+        ("HTML report", ".html"),
+        ("Short HTML", ".htm"),
+        ("Bounds YAML", ".yaml"),
+        ("Reading YML", ".yml"),
+    ):
+        path, target = links[label]
+        assert path == target and path in cli_files and path.endswith(suffix)
     completed = tmp_path / "completed.xlsx"
     completed.write_bytes(_complete(cli_xlsx, "Reviewer", alias, "1"))
-    preview = runner.invoke(app, ["review", "import", str(completed), "--runs-dir", str(root)])
+    preview = runner.invoke(app, ["review", "import", str(completed), "--runs-dir", str(runs_dir)])
     assert preview.exit_code == 0, preview.output
     token = json.loads(preview.stdout)["confirmation"]
     confirmed = runner.invoke(
         app,
-        ["review", "import", str(completed), "--confirm", token, "--runs-dir", str(root)],
+        ["review", "import", str(completed), "--confirm", token, "--runs-dir", str(runs_dir)],
     )
     assert confirmed.exit_code == 0, confirmed.output
     assert json.loads(confirmed.stdout)["counts"]["scored"] == 1

@@ -1,4 +1,4 @@
-"""Usage endpoints are read-only projections of local records."""
+"""Usage projections from saved run and harvest records."""
 
 from __future__ import annotations
 
@@ -7,12 +7,8 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("fastapi")
-pytest.importorskip("httpx")
-
-from fastapi.testclient import TestClient
-
-from kestrel.api.app import Settings, create_app
+from kestrel.api.store import NotFound, RunStore
+from kestrel.api.usage import UsageStore
 
 
 def _write(path: Path, payload: object) -> None:
@@ -34,11 +30,8 @@ def _harvest(path: Path, session: str, *, project: str = "p", **manifest) -> Non
     )
 
 
-def _client(runs: Path, harvests: Path | None = None) -> TestClient:
-    return TestClient(
-        create_app(Settings(runs_dir=runs, kosmos_logs_dir=harvests)),
-        base_url="http://127.0.0.1",
-    )
+def _store(runs: Path, harvests: Path | None = None) -> UsageStore:
+    return UsageStore(RunStore(runs), harvests or runs)
 
 
 def test_harvests_union_siblings_and_preserve_execution_models(runs_dir: Path, tmp_path: Path):
@@ -55,8 +48,9 @@ def test_harvests_union_siblings_and_preserve_execution_models(runs_dir: Path, t
     for i in (1, 2):
         dest = root / "nested" / f"run-{i}"
         session = f"s{i}"
-        _harvest(dest, session, foreign_execution_ids=["foreign"],
-                 project_task_ids=["missing", "shared"])
+        _harvest(
+            dest, session, foreign_execution_ids=["foreign"], project_task_ids=["missing", "shared"]
+        )
         _write(
             dest / "usage_session.json",
             {
@@ -64,7 +58,9 @@ def test_harvests_union_siblings_and_preserve_execution_models(runs_dir: Path, t
                 "cost_usd": i,
                 "subagent_cost_usd": 999,
                 "executions": [
-                    child, child, {"execution_id": "foreign", "cost_usd": 100},
+                    child,
+                    child,
+                    {"execution_id": "foreign", "cost_usd": 100},
                     {"execution_id": "unlinked", "cost_usd": 100},
                     {"execution_id": f"s{3 - i}", "execution_type": "session", "cost_usd": 100},
                 ],
@@ -81,11 +77,9 @@ def test_harvests_union_siblings_and_preserve_execution_models(runs_dir: Path, t
             },
         )
         _write(dest / "conversation.json", {"messages": [{"content": "PRIVATE"}]})
-    api = _client(runs_dir, root)
-    response = api.get("/api/usage")
-    assert response.status_code == 200
-    assert "PRIVATE" not in response.text
-    index = response.json()
+    store = _store(runs_dir, root)
+    index = store.index()
+    assert "PRIVATE" not in json.dumps(index)
     assert [r["key"] for r in index["harvests"]] == ["nested/run-1", "nested/run-2"]
     assert index["projects"][0]["coverage"] == {
         "known_usd": 5,
@@ -93,9 +87,8 @@ def test_harvests_union_siblings_and_preserve_execution_models(runs_dir: Path, t
         "executions": 4,
         "conflicting_costs": 0,
     }
-    response = api.get("/api/usage/harvest", params={"key": "nested/run-1"})
-    assert "PRIVATE" not in response.text
-    detail = response.json()
+    detail = store.harvest("nested/run-1")
+    assert "PRIVATE" not in json.dumps(detail)
     assert detail["pipeline"] == "recorded-job"
     assert detail["usage_status"] == "completeness unknown"
     assert detail["coverage"]["known_usd"] == 3
@@ -122,8 +115,7 @@ def test_conflicting_and_cross_project_ids_are_omitted(runs_dir: Path, tmp_path:
     for i, project in enumerate(("p1", "p1", "p2")):
         path = tmp_path / str(i)
         related = "conflict" if project == "p1" else "other"
-        _harvest(path, f"session-{i}", project=project,
-                 project_task_ids=[related, "cross-project"])
+        _harvest(path, f"session-{i}", project=project, project_task_ids=[related, "cross-project"])
         _write(
             path / "usage_session.json",
             {
@@ -133,7 +125,7 @@ def test_conflicting_and_cross_project_ids_are_omitted(runs_dir: Path, tmp_path:
                 ]
             },
         )
-    projects = _client(runs_dir, tmp_path).get("/api/usage").json()["projects"]
+    projects = _store(runs_dir, tmp_path).index()["projects"]
     assert [p["cross_project_excluded"] for p in projects] == [1, 1]
     assert projects[0]["coverage"]["known_usd"] is None
     assert projects[0]["coverage"]["conflicting_costs"] == 1
@@ -149,36 +141,34 @@ def test_denied_missing_and_unposted_usage_are_distinct(runs_dir: Path, tmp_path
     _write(root / "bad/usage_session.json", None)
     _harvest(root / "unposted", "s3")
     _write(root / "unposted/usage_session.json", {"execution_id": "s3", "cost_usd": 0})
-    api = _client(runs_dir, root)
-    denied = api.get("/api/usage/harvest", params={"key": "denied"}).json()
+    store = _store(runs_dir, root)
+    denied = store.harvest("denied")
     assert (denied["status"], denied["usage_status"], denied["usage_http"]) == (
         "incomplete",
         "unavailable",
         403,
     )
     assert denied["executions"][0]["usd"] is None
-    bad = api.get("/api/usage/harvest", params={"key": "bad"}).json()
+    bad = store.harvest("bad")
     assert (bad["status"], bad["executions"], bad["coverage"]["known_usd"]) == (
         "unavailable",
         [],
         None,
     )
-    unposted = api.get("/api/usage/harvest", params={"key": "unposted"}).json()
+    unposted = store.harvest("unposted")
     assert (unposted["usage_status"], unposted["coverage"]["known_usd"]) == (
         "may not have posted",
         0,
     )
-    assert api.get("/api/usage/harvest", params={"key": "../secret.json"}).status_code == 404
-    assert _client(runs_dir).get("/api/usage").json()["harvest_scope"] == "available"
-    assert (
-        _client(runs_dir, root / "absent").get("/api/usage").json()["harvest_scope"]
-        == "unavailable"
-    )
+    with pytest.raises(NotFound):
+        store.harvest("../secret.json")
+    assert _store(runs_dir).index()["harvest_scope"] == "available"
+    assert _store(runs_dir, root / "absent").index()["harvest_scope"] == "unavailable"
 
 
 def test_usage_discovers_harvests_in_runs_by_default(runs_dir: Path):
     _harvest(runs_dir / "batches" / "example" / "harvest", "session-1")
-    index = _client(runs_dir).get("/api/usage").json()
+    index = _store(runs_dir).index()
     assert [h["key"] for h in index["harvests"]] == ["batches/example/harvest"]
 
 
@@ -199,11 +189,10 @@ def test_bench_usage_keeps_snapshot_scopes_and_redacts_payloads(runs_dir: Path):
         "by_model": [{"model": "test-model", "tokens": {"input": 1}}],
     }
     _write(result, raw)
-    api = _client(runs_dir)
-    response = api.get("/api/usage/bench/run-a")
-    assert response.status_code == 200
-    assert "PRIVATE" not in response.text
-    reference, variant = response.json()["groups"][0]["results"]
+    store = _store(runs_dir)
+    detail = store.bench("run-a")
+    assert "PRIVATE" not in json.dumps(detail)
+    reference, variant = detail["groups"][0]["results"]
     assert reference["status"] == "incomplete"
     assert reference["usage"]["elapsed_seconds"] == 2.5
     assert reference["usage"]["cost"]["kind"] == "estimate"
@@ -211,5 +200,6 @@ def test_bench_usage_keeps_snapshot_scopes_and_redacts_payloads(runs_dir: Path):
     assert reference["tasks"][0]["usage"] is None
     assert variant["usage"] is None
     result.unlink()
-    assert api.get("/api/usage/bench/run-a").json()["groups"][0]["unavailable"] is True
-    assert api.get("/api/usage/bench/absent").status_code == 404
+    assert store.bench("run-a")["groups"][0]["unavailable"] is True
+    with pytest.raises(NotFound):
+        store.bench("absent")

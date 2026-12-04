@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 # Verify name, license, and authorship before any public release. Do not publish automatically.
 name = "fhkestrel"
 version = "0.1.0.dev0"
-description = "Scientific artifact verification, evaluation, and review."
+description = "Scientific artifact verification and research trajectory analysis."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -15,7 +15,6 @@ dependencies = [
     "pydantic>=2.6",
     "pyyaml>=6",
     "typer>=0.12",
-    "openpyxl>=3.1,<4",
     "defusedxml>=0.7",
 ]
 classifiers = [
@@ -34,26 +33,19 @@ ldp = ["fhaviary>=0.30", "ldp>=1.11", "fhlmi>=1.10"]
 # pinned files are downloaded via huggingface_hub (>=2.4: httpx2 client factory used for the
 # host allowlist) and read by Kestrel (pyarrow for parquet).
 hf = ["huggingface_hub>=2.4,<3", "pyarrow>=14"]
-# Builder agent (M3): Aviary environment + LDP agent + LMI/LiteLLM clients + HF access.
-# Live model calls still require --allow-paid-api and an approved budget.
-builder = ["fhaviary>=0.30", "ldp>=1.11", "fhlmi>=1.10", "huggingface_hub>=2.4,<3", "pyarrow>=14"]
-# Optional local HTTP API (`python -m kestrel.api` / `kestrel serve`); loopback only.
-api = ["fastapi>=0.115", "uvicorn>=0.30"]
-# Optional Pi RPC chat engine (comparison arm only; never run against real Pi here). Pi itself
-# is an external npm tool (`npm i -g @earendil-works/pi-coding-agent`), not pip-installable;
-# this extra documents the opt-in and adds no Python deps. Kestrel's own chat engine is LDP
-# (`[ldp]` extra) behind the same `ChatEngine` interface.
-chat = []
 # Edison job as agent under test. Live calls still need --allow-paid-api and an approved budget.
 edison = ["edison-client>=0.18"]
 sql = ["psycopg[binary]>=3.2,<4"]
 # Optional development-only prompt search; offline reflection needs no provider SDK.
 gepa = ["gepa==0.1.4"]
+# Excel evidence export and import.
+review = ["openpyxl>=3.1,<4"]
 # Offline publication figures for saved-batch reports.
 reports = ["matplotlib>=3.8,<4"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
+    "httpx>=0.28,<1",
     "ruff>=0.6",
 ]
 
@@ -64,9 +56,17 @@ kestrel = "kestrel.cli:app"
 packages = ["src/kestrel"]
 
 [tool.hatch.build.targets.sdist]
-# Ship package code, public docs, and examples.
-only-include = ["src/kestrel", "README.md", "LICENSE", "pyproject.toml", "docs", "examples"]
-exclude = ["/docs/kestrel-validation-study.md"]
+only-include = [
+    "src/kestrel",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+    "docs/architecture.md",
+    "docs/usage.md",
+    "docs/pipelines.md",
+    "examples/verification",
+    "examples/pipelines/table-profile",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

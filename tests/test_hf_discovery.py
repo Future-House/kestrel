@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import itertools
-import json
 import random
 
-from kestrel.designers.base import DesignContext
+from kestrel.benchmarks.suite import load_suite
 from kestrel.models import DesignRequest
 from kestrel.recipes import hf_discovery as hd
-from kestrel.recipes.hf_client import RecordedHFClient
-from tests.test_builder import request
+from tests.conftest import FIXTURES
 
 MATCH = "fixtures/geo-series"
 OVERSIZE = "fixtures/metadata-atlas"
@@ -20,12 +18,19 @@ ALLOW = ["Apache-2.0", "CC-BY-4.0", "CC0-1.0", "MIT"]
 
 
 def metadata_request() -> DesignRequest:
-    return request().model_copy(
-        update={
-            "domain": "genomics",
-            "area": "metadata extraction",
-            "intent": "Extract GEO tissue, organism, and assay metadata from sample descriptions.",
-        }
+    return (
+        load_suite(FIXTURES / "recipe_suite")
+        .cases[0]
+        .designer_view()
+        .model_copy(
+            update={
+                "domain": "genomics",
+                "area": "metadata extraction",
+                "intent": (
+                    "Extract GEO tissue, organism, and assay metadata from sample descriptions."
+                ),
+            }
+        )
     )
 
 
@@ -153,117 +158,3 @@ def test_file_flags_script_only_compressed_and_oversize():
     )
     assert any("over_byte_budget" in f for f in hd.file_flags([("d.parquet", 10**9)], 100))
     assert hd.file_flags([("d.parquet", 10)], 100) == []
-
-
-# ---------------------------------------------------------------- tools on a recorded client
-
-
-def _session(tmp_path):
-    from kestrel.builder.core import BuilderSession
-    from kestrel.sandbox import NullSandbox
-
-    root = tmp_path / "hf"
-    root.mkdir()
-    (root / "candidates.json").write_text(json.dumps([c.model_dump() for c in cands()]))
-    sha = "a" * 40
-    for repo_id, filename, card in (
-        (OVERSIZE, "archive.csv.gz", CARD),
-        (SCRIPT_ONLY, "loader.py", "Dataset loading script."),
-    ):
-        repo = root / repo_id.replace("/", "__")
-        revision = repo / sha
-        revision.mkdir(parents=True)
-        (repo / "refs.json").write_text(json.dumps({"main": sha}))
-        (revision / "info.json").write_text(
-            json.dumps(
-                {
-                    "repo_id": repo_id,
-                    "sha": sha,
-                    "license": "mit",
-                    "files": [{"path": filename, "size": 100}],
-                }
-            )
-        )
-        (revision / "README.md").write_text(card)
-        if repo_id == SCRIPT_ONLY:
-            (repo / "convert.json").write_text(
-                json.dumps(
-                    {
-                        "ref": "refs/convert/parquet",
-                        "sha": "b" * 40,
-                        "files": [{"path": "train.parquet", "size": 100}],
-                    }
-                )
-            )
-    return BuilderSession(
-        metadata_request().designer_view(),
-        DesignContext(pools={}, work_dir=tmp_path),
-        client=RecordedHFClient(root),
-        sandbox=NullSandbox(),
-        work_dir=tmp_path / "s",
-    )
-
-
-def test_hf_discover_returns_funnel_and_a_ranked_shortlist(tmp_path):
-    s = _session(tmp_path)
-    raw = s.call("hf_discover", {})
-    out = json.loads(raw)
-    from kestrel.builder.core import MAX_RESULT_CHARS
-
-    assert len(raw) <= MAX_RESULT_CHARS
-    assert out["plan"]["filters"] and out["funnel"][0]["name"] == "candidates"
-    ids = [c["repo_id"] for c in out["shortlist"]]
-    assert ids[0] == MATCH and OVERSIZE not in ids
-    assert all(c["license"] in {a.lower() for a in ALLOW} for c in out["shortlist"])
-    assert s.call("hf_discover", {}) == s.call("hf_discover", {})  # deterministic
-
-
-def test_tool_json_stays_valid_under_the_size_cap():
-    from kestrel.builder.core import MAX_RESULT_CHARS, _tool_json
-
-    fat = {
-        "plan": {
-            "filters": [["biology", "task_categories:question-answering"]] * 9,
-            "keywords": ["x"] * 40,
-        },
-        "funnel": [{"name": "candidates", "remaining": 2000, "dropped": 0, "examples": ["a/b"] * 3}]
-        * 9,
-        "ranked_candidates": 15,
-        "shortlist": [
-            {
-                "repo_id": f"owner/dataset-{i}",
-                "license": "cc-by-4.0",
-                "downloads": 10,
-                "size": ["n<1K"],
-                "tasks": ["question-answering"],
-                "formats": ["parquet"],
-                "matched": ["gene", "phenotype"],
-                "description": "x" * 400,
-            }
-            for i in range(30)
-        ],
-        "next": "read the card",
-    }
-    raw = _tool_json(fat)
-    parsed = json.loads(raw)
-    assert len(raw) <= MAX_RESULT_CHARS
-    assert parsed.get("truncated") is True
-    assert isinstance(parsed["shortlist"], list)
-
-
-def test_hf_read_card_flags_llm_labels_and_unreadable_layout(tmp_path):
-    s = _session(tmp_path)
-    out = s.call("hf_read_card", {"repo_id": OVERSIZE})
-    head = json.loads(out.split("\n\n--- card ---")[0])
-    assert any(f["flag"] == "model_generated_labels" for f in head["card_flags"])
-    assert any(n.startswith("main_data_compressed") for n in head["file_notes"])
-
-
-def test_hf_read_card_script_only_repo_offers_pinned_parquet_conversion(tmp_path):
-    s = _session(tmp_path)
-    head = json.loads(s.call("hf_read_card", {"repo_id": SCRIPT_ONLY}).split("\n\n---")[0])
-    assert any(n.startswith("script_only") for n in head["file_notes"])
-    conv = head["parquet_conversion"]
-    assert len(conv["resolved_sha"]) == 40 and conv["ref"] == "refs/convert/parquet"
-    assert any(f["path"].endswith(".parquet") for f in conv["files"])
-    assert "license" in conv["note"]

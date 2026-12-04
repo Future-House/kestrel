@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from rich.text import Text
 from typer.main import get_command
 from typer.testing import CliRunner
 
@@ -26,36 +27,6 @@ from kestrel.reports import render
 from tests.conftest import SUITE_DIR
 
 runner = CliRunner()
-
-
-def test_serve_defaults_to_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import kestrel.api.__main__ as api_main
-
-    monkeypatch.chdir(tmp_path)
-    calls = []
-    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(api_main.parse_args(argv)) or 0)
-    result = runner.invoke(app, ["serve"])
-    assert result.exit_code == 0, result.output
-    assert not (tmp_path / ".kestrel").exists()
-    assert calls[0].workspace is None and calls[0].chat is None
-    assert not calls[0].allow_writes and not calls[0].allow_chat
-
-
-def test_serve_requires_explicit_live_chat_permission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import kestrel.api.__main__ as api_main
-
-    calls = []
-    monkeypatch.setattr(api_main, "main", lambda argv: calls.append(api_main.parse_args(argv)) or 0)
-    args = ["serve", "--workspace", str(tmp_path), "--allow-writes", "--chat", "ldp"]
-    rejected = runner.invoke(app, args)
-    assert rejected.exit_code == 2
-    assert "add --allow-chat" in rejected.output
-    allowed = runner.invoke(app, [*args, "--allow-chat"])
-    assert allowed.exit_code == 0, allowed.output
-    assert calls[0].workspace == tmp_path and calls[0].chat == "ldp"
-    assert calls[0].allow_writes and calls[0].allow_chat
 
 
 @pytest.fixture(scope="module")
@@ -260,8 +231,9 @@ def test_cli_report_no_write_is_read_only(run_dir):
 def test_cli_run_agent_exposes_aut_spend_cap():
     r = runner.invoke(app, ["run-agent", "--help"])
     assert r.exit_code == 0
-    assert "--max-usd" in r.output
-    assert "--max-wall-s" in r.output
+    output = Text.from_ansi(r.output).plain
+    assert "--max-usd" in output
+    assert "--max-wall-s" in output
     command = get_command(app).commands["run-agent"]
     options = {opt for param in command.params for opt in param.opts}
     assert {

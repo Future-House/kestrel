@@ -29,6 +29,7 @@ from kestrel.reviews.comparability import (
 )
 from kestrel.reviews.evidence import EvidenceFile, Item, ReviewError, collect
 from kestrel.reviews.models import (
+    MAX_ROWS,
     Criterion,
     EvidenceSelection,
     Mode,
@@ -40,7 +41,6 @@ from kestrel.reviews.models import (
     review_rows,
     reviewer_metadata,
 )
-from kestrel.reviews.workbook import MAX_ROWS, package, parse
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS rubrics (
@@ -161,9 +161,7 @@ class Reviews:
         manifest, aliases = self._snapshot(
             run_id, mode, rubric, selection, allow_html=allow_html
         )
-        data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rubric)
-        self._store_manifest(manifest, rubric)
-        return manifest["export_id"], data
+        return self._export_workbook(manifest, aliases, rubric)
 
     def export_comparison(
         self,
@@ -180,9 +178,7 @@ class Reviews:
         manifest["comparison_artifact"] = artifact.model_dump(mode="json")
         if audit is not None:
             manifest.update(comparison_outcomes=outcomes, coverage=audit)
-        data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rubric)
-        self._store_manifest(manifest, rubric)
-        return manifest["export_id"], data
+        return self._export_workbook(manifest, aliases, rubric)
 
     def export_synthetic(
         self,
@@ -210,8 +206,13 @@ class Reviews:
         manifest["synthetic_build_sha256"] = build_sha
         manifest["synthetic_sample_size"] = sample_size
         manifest["synthetic_seed"] = seed
-        data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rb)
-        self._store_manifest(manifest, rb)
+        return self._export_workbook(manifest, aliases, rb)
+
+    def _export_workbook(self, manifest, aliases, rubric: Rubric) -> tuple[str, bytes]:
+        from kestrel.reviews.workbook import package
+
+        data, manifest["evidence_sheet_sha256"] = package(manifest, aliases, rubric)
+        self._store_manifest(manifest, rubric)
         return manifest["export_id"], data
 
     def _synthetic_items(
@@ -553,6 +554,8 @@ class Reviews:
         )
 
     def _preview(self, workbook: bytes, run_id: str | None = None):
+        from kestrel.reviews.workbook import parse
+
         manifest, reviewer, reviewed_at, rows = parse(
             workbook, lambda key: self.manifest(key, run_id)
         )

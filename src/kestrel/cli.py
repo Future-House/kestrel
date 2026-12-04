@@ -13,9 +13,9 @@ import typer
 import yaml
 
 from kestrel import RESULTS_DIR, __version__
-from kestrel.api.workspace import DEFAULT_WORKSPACE
 from kestrel.designers.comparison_cli import app as design_app
 from kestrel.recipes.hf_cli import app as hf_app
+from kestrel.recipes.models import Recipe, SourceKind
 from kestrel.verification.cli import app as verification_app
 
 app = typer.Typer(
@@ -57,12 +57,6 @@ recipe_app = typer.Typer(
 review_app = typer.Typer(
     help="Expert review packages, submissions, and recipe approval.", no_args_is_help=True
 )
-workspace_app = typer.Typer(
-    help="Workspaces: where a scientist's suites, runs, and history live.", no_args_is_help=True
-)
-config_app = typer.Typer(help="User config (~/.kestrel/config.yaml).", no_args_is_help=True)
-app.add_typer(workspace_app, name="workspace")
-app.add_typer(config_app, name="config")
 app.add_typer(design_app, name="design")
 app.add_typer(hf_app, name="hf")
 app.add_typer(recipe_app, name="recipe")
@@ -170,14 +164,7 @@ def _write_batch_index(
             )
 
 
-def _registry(
-    llm_replay: Path | None,
-    llm_model: str | None,
-    builder: dict | None = None,
-):
-    """Default designers plus ``kestrel-builder``, which stays unavailable (recorded with a
-    reason) unless a builder model is configured and ``--allow-paid-api`` is given."""
-    from kestrel.builder import BuilderBudget, KestrelBuilderDesigner
+def _registry(llm_replay: Path | None, llm_model: str | None):
     from kestrel.designers import ReplayLLMClient, default_registry
     from kestrel.designers.generic_llm import LiteLLMClient
 
@@ -188,185 +175,13 @@ def _registry(
         if llm_replay
         else (LiteLLMClient(llm_model) if llm_model else None)
     )
-    reg = default_registry(client, live_llm=bool(llm_model))
-    b = builder or {}
-    hf = None
-    if b.get("model"):
-        if b.get("hf_fixture"):
-            from kestrel.recipes.hf_client import RecordedHFClient
-
-            hf = RecordedHFClient(b["hf_fixture"])
-        else:  # constructing it makes no network call; requests happen only during design
-            from kestrel.recipes.hf_client import LiveHFClient
-
-            hf = LiveHFClient(max_bytes=b["budget"].max_bytes_sampled)
-    reg["kestrel-builder"] = KestrelBuilderDesigner(
-        model=b.get("model"),
-        judge_model=b.get("judge_model"),
-        aut_model=b.get("aut_model"),
-        client=hf,
-        budget=b.get("budget") or BuilderBudget(),
-    )
-    return reg
+    return default_registry(client, live_llm=bool(llm_model))
 
 
 @app.command()
 def version() -> None:
     """Print the Kestrel version."""
     typer.echo(__version__)
-
-
-@app.command()
-def serve(
-    runs_dir: Path = Path(RUNS_DIR),
-    host: str = "127.0.0.1",
-    port: int = 8765,
-    dev_origin: Annotated[
-        list[str] | None,
-        typer.Option(help="Allow a loopback HTTP origin for an external client (repeatable)."),
-    ] = None,
-    kosmos_logs_dir: Annotated[
-        Path | None, typer.Option(help="Local Kosmos harvests and indexed batch results.")
-    ] = None,
-    workspace: Annotated[
-        Path | None,
-        typer.Option(
-            help="Serve a workspace (suites, variants, history, events). Read-only unless "
-            "--allow-writes."
-        ),
-    ] = None,
-    allow_writes: Annotated[
-        bool,
-        typer.Option(help="Enable writes (needs --workspace or --chat; token + origin checks)."),
-    ] = False,
-    chat: Annotated[
-        str | None,
-        typer.Option(
-            help="Chat engine: 'replay' (offline), 'ldp', or 'pi'. Disabled by default. "
-            "Live sessions require --allow-chat and explicit per-session budget confirmation."
-        ),
-    ] = None,
-    allow_chat: Annotated[
-        bool,
-        typer.Option(help="Permit LIVE chat (spends model tokens)."),
-    ] = False,
-) -> None:
-    """Serve the loopback API (needs the api extra; read-only by default)."""
-    from kestrel.api.__main__ import LOOPBACK_BIND, main
-
-    if host not in LOOPBACK_BIND:
-        raise typer.BadParameter(f"--host must be a loopback address {LOOPBACK_BIND}")
-    if not 0 < port < 65536:
-        raise typer.BadParameter("--port out of range")
-    argv = ["--runs-dir", str(runs_dir), "--host", host, "--port", str(port)]
-    for origin in dev_origin or []:
-        argv += ["--dev-origin", origin]
-    if kosmos_logs_dir is not None:
-        argv += ["--kosmos-logs-dir", str(kosmos_logs_dir)]
-    if workspace:
-        argv += ["--workspace", str(workspace)]
-    if allow_writes:
-        argv += ["--allow-writes"]
-    if chat:
-        argv += ["--chat", chat]
-    if allow_chat:
-        argv += ["--allow-chat"]
-    raise typer.Exit(main(argv))
-
-
-# ============================================================== workspace / config
-
-
-@workspace_app.command("init")
-def workspace_init(
-    directory: Annotated[Path, typer.Argument(help="New workspace directory.")] = DEFAULT_WORKSPACE,
-    name: Annotated[str | None, typer.Option(help="Workspace name (default: dir name).")] = None,
-) -> None:
-    """Create a workspace (default: .kestrel/workspace)."""
-    from kestrel.api.workspace import WorkspaceError, init_workspace
-
-    try:
-        root = init_workspace(directory, name)
-    except WorkspaceError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(1) from None
-    typer.echo(f"Workspace created: {root}")
-    typer.echo(f"Next: kestrel workspace new-suite --from <suite> --workspace {root}")
-
-
-@workspace_app.command("new-suite")
-def workspace_new_suite(
-    source: Annotated[Path, typer.Option("--from", help="Suite directory to copy.")],
-    workspace: Annotated[Path, typer.Option(help="Workspace directory.")] = DEFAULT_WORKSPACE,
-    name: Annotated[str | None, typer.Option(help="Directory name (default: suite_id).")] = None,
-) -> None:
-    """Copy a suite (e.g. a fixture suite) into the workspace; fixtures are copy-on-edit."""
-    from kestrel.api.workspace import Workspace, WorkspaceError
-
-    try:
-        dest = Workspace(workspace).new_suite(source, name)
-    except WorkspaceError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(1) from None
-    typer.echo(f"Copied suite -> {dest}")
-
-
-@workspace_app.command("list")
-def workspace_list(
-    workspace: Annotated[Path, typer.Argument(help="Workspace directory.")] = DEFAULT_WORKSPACE,
-) -> None:
-    """List suites, cases, variant sets and runs in a workspace."""
-    from kestrel.api.workspace import Workspace, WorkspaceError
-
-    try:
-        ws = Workspace(workspace)
-    except WorkspaceError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(1) from None
-    typer.echo(f"workspace {ws.manifest.name} ({ws.root})  runs: {ws.run_count()}")
-    for d in ws.suite_dirs():
-        o = ws.suite_overview(d)
-        if o.error:
-            typer.echo(f"  suite {o.suite_id}: ERROR {o.error}")
-            continue
-        typer.echo(f"  suite {o.suite_id}  v{o.version} [{o.provenance}]  cases: {len(o.cases)}")
-        for c in o.cases:
-            typer.echo(f"    case {c['case_id']:36s} {c['split']}")
-        for v in o.variant_sets:
-            typer.echo(f"    variants {v}")
-
-
-@config_app.command("get")
-def config_get(key: Annotated[str, typer.Argument(help="actor")]) -> None:
-    """Print a config value (nothing if unset)."""
-    from kestrel.api.config import ConfigError, get_value
-
-    try:
-        v = get_value(key)
-    except ConfigError as exc:
-        raise typer.BadParameter(str(exc)) from None
-    if v is None:
-        typer.echo(f"{key} is not set", err=True)
-        raise typer.Exit(1)
-    typer.echo(v)
-
-
-@config_app.command("set")
-def config_set(
-    key: Annotated[str, typer.Argument(help="actor")],
-    value: Annotated[str, typer.Argument(help="e.g. expert:<handle>")],
-) -> None:
-    """Set a config value (actor: stamped on your approvals; never defaulted)."""
-    from kestrel.api.config import ConfigError, set_value
-
-    try:
-        p = set_value(key, value)
-    except ConfigError as exc:
-        raise typer.BadParameter(str(exc)) from None
-    typer.echo(f"{key} set in {p}")
-
-
-# ============================================================== runs
 
 
 @runs_app.command("list")
@@ -576,27 +391,11 @@ def bench_run(
         Path | None,
         typer.Option(help="Source cache for offline re-replay of recipe-built artifacts."),
     ] = None,
-    builder_model: Annotated[
-        str | None, typer.Option(help="Generator model for kestrel-builder (LiteLLM id).")
-    ] = None,
-    judge_model: Annotated[
-        str | None, typer.Option(help="Judge model in this study (must differ; recorded).")
-    ] = None,
-    aut_model: Annotated[
-        str | None, typer.Option(help="Model of the agent under test (must differ; recorded).")
-    ] = None,
-    builder_max_steps: int = 30,
-    builder_max_usd: float = 2.0,
-    builder_max_tokens: int = 400_000,
-    builder_max_wall_s: float = 900.0,
-    builder_hf_fixture: Annotated[
-        Path | None, typer.Option(help="Recorded-HF directory for the builder (offline).")
-    ] = None,
     max_usd: Annotated[
         float | None,
         typer.Option(
             "--max-usd",
-            help="AUT provider-USD cap (not the builder budget). Default $5 on paid Edison/Kosmos.",
+            help="AUT provider-USD cap. Default $5 on paid Edison/Kosmos.",
         ),
     ] = None,
     max_wall_s: Annotated[
@@ -613,7 +412,6 @@ def bench_run(
 ) -> None:
     """Run designers on suite cases, validate artifacts, run checks and variant tests."""
     from kestrel.bench import run_bench
-    from kestrel.builder import BuilderBudget
     from kestrel.metrics import AggregationPolicy
 
     if baseline:
@@ -636,22 +434,7 @@ def bench_run(
         run_id=run_id,
         seed=seed,
         imports_dir=imports_dir,
-        registry=_registry(
-            llm_replay,
-            llm_model,
-            {
-                "model": builder_model,
-                "judge_model": judge_model,
-                "aut_model": aut_model,
-                "hf_fixture": builder_hf_fixture,
-                "budget": BuilderBudget(
-                    max_steps=builder_max_steps,
-                    max_usd=builder_max_usd,
-                    max_tokens=builder_max_tokens,
-                    max_wall_s=builder_max_wall_s,
-                ),
-            },
-        ),
+        registry=_registry(llm_replay, llm_model),
         allow_paid_api=allow_paid_api,
         aut_max_usd=max_usd,
         aut_max_wall_s=max_wall_s,
@@ -1413,7 +1196,7 @@ def schema(
         str,
         typer.Argument(
             help="artifact | request | run | agent-runs-manifest | variant-set | profile | "
-            "prereg | recipe | agent-spec | chat-events | api-events | usage | child-span | "
+            "prereg | recipe | agent-spec | usage | child-span | "
             "handoff | stage-graph | non-inferiority | batch | evidence | "
             "secondary-decision-policy | dev-feedback"
         ),
@@ -1464,17 +1247,10 @@ def schema(
         from kestrel.models.batch import BatchRun
 
         models["batch"] = BatchRun
-    if kind in ("agent-spec", "chat-events", "api-events"):
-        from kestrel.api.protocol import ApiEventsSchema, ChatProtocolSchema
+    if kind == "agent-spec":
         from kestrel.models import AgentSpec
 
-        models.update(
-            {
-                "agent-spec": AgentSpec,
-                "chat-events": ChatProtocolSchema,
-                "api-events": ApiEventsSchema,
-            }
-        )
+        models["agent-spec"] = AgentSpec
     if kind == "recipe":
         from kestrel.recipes import Recipe
 
@@ -1798,14 +1574,19 @@ def prereg_check(
 # ============================================================== recipes
 
 
-def _hf_client(hf_fixture: Path | None, offline: bool):
+def _hf_client(hf_fixture: Path | None, offline: bool, recipe: Recipe | None = None):
     from kestrel.recipes.hf_client import LiveHFClient, RecordedHFClient
 
+    if recipe is not None and not any(source.kind == SourceKind.HF for source in recipe.sources):
+        return None
     if hf_fixture is not None:
         return RecordedHFClient(hf_fixture)
     if offline:
         return None
-    return LiveHFClient()  # network: needs the `hf` extra; only reached without --offline
+    try:
+        return LiveHFClient()
+    except ImportError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 _ALLOWLIST_HELP = "Licenses that need no review (repeatable; default: DesignContext allowlist)."
@@ -1848,7 +1629,7 @@ def recipe_lock(
     locked = lock_recipe(
         r,
         cache_dir=cache,
-        client=_hf_client(hf_fixture, offline),
+        client=_hf_client(hf_fixture, offline, r),
         offline=offline,
         local_root=local_root or recipe.resolve().parent,
     )
@@ -1907,7 +1688,7 @@ def recipe_replay(
         r,
         license_allowlist=allow,
         cache_dir=cache,
-        client=_hf_client(hf_fixture, offline),
+        client=_hf_client(hf_fixture, offline, r),
         offline=offline,
         sandbox=select_sandbox(sandbox) if sandbox else None,
         recipe_uri=os.path.relpath(recipe.resolve(), out.parent.resolve()),
@@ -2118,9 +1899,9 @@ def review_import(
     harvest_root: Path | None = None,
 ) -> None:
     """Preview a workbook, or save it after confirmation."""
-    from kestrel.reviews.workbook import MAX_WORKBOOK
-
     with _review_store(runs_dir, harvest_root) as reviews:
+        from kestrel.reviews.workbook import MAX_WORKBOOK
+
         with workbook.open("rb") as source:
             data = source.read(MAX_WORKBOOK + 1)
         result = reviews.confirm(data, confirm) if confirm else reviews.preview(data)

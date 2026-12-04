@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from kestrel.cli import app
@@ -454,7 +455,7 @@ def test_cli_monitor_help_and_requires_paid_caps():
     runner = CliRunner()
     help_r = runner.invoke(app, ["kosmos", "monitor", "--help"])
     assert help_r.exit_code == 0
-    out = help_r.output
+    out = Text.from_ansi(help_r.output).plain
     assert "--state" in out
     assert "--session-id" in out
     assert "--project-id" in out
@@ -480,8 +481,8 @@ def test_cli_monitor_help_and_requires_paid_caps():
             "30",
         ],
     )
-    assert missing.exit_code != 0
-    assert "allow-paid-api" in (missing.output + str(missing.exception)).lower()
+    assert missing.exit_code == 2
+    assert "allow-paid-api" in Text.from_ansi(missing.output).plain.lower()
 
 
 @pytest.mark.parametrize("exc", [RuntimeError, SystemExit])

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from kestrel.cli import app
@@ -342,8 +343,9 @@ def test_kosmos_stage_to_python_stage_chain_and_checkpoint_replay(tmp_path: Path
 def test_pipeline_recovery_cli_exposes_resume_and_finalize() -> None:
     result = CliRunner().invoke(app, ["pipeline", "run-stage", "--help"])
     assert result.exit_code == 0
+    output = Text.from_ansi(result.output).plain
     for option in ("--resume-state", "--continuation", "--ttl-seconds", "--finalize"):
-        assert option in result.output
+        assert option in output
 
 
 @pytest.fixture

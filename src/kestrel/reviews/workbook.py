@@ -7,16 +7,20 @@ from io import BytesIO
 from itertools import islice
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from openpyxl import Workbook, load_workbook
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, Cell
-from openpyxl.utils.exceptions import InvalidFileException
-from openpyxl.worksheet.hyperlink import Hyperlink
-
 from kestrel.reviews.evidence import ReviewError
-from kestrel.reviews.models import Rubric, digest, encoded, review_rows, reviewer_metadata
+from kestrel.reviews.models import MAX_ROWS, Rubric, digest, encoded, review_rows, reviewer_metadata
+
+try:
+    from openpyxl import DEFUSEDXML, Workbook, load_workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, Cell
+    from openpyxl.utils.exceptions import InvalidFileException
+    from openpyxl.worksheet.hyperlink import Hyperlink
+except ModuleNotFoundError as exc:
+    if exc.name != "openpyxl":
+        raise
+    raise ReviewError("Workbook processing requires the fhkestrel[review] extra.") from exc
 
 MAX_WORKBOOK = 12 * 1024 * 1024
-MAX_ROWS = 20_000
 MAX_SHEET_TEXT_BYTES = 16 * 1024 * 1024
 _SCHEMA = "kestrel.review_workbook/v1"
 _HEADERS = ("Item", "Criterion", "Score", "Comment")
@@ -208,6 +212,8 @@ def _rows(sheet, columns):
 
 def parse(data, get_manifest):
     """Read reviewer-editable cells; report row errors without dropping their values."""
+    if not DEFUSEDXML:
+        raise ReviewError("Workbook import requires defusedxml enabled by openpyxl.")
     try:
         _check_zip(data)
         wb = load_workbook(BytesIO(data), read_only=True, keep_links=False, data_only=False)

@@ -1,5 +1,0 @@
-# RECORDED REPLAY (synthetic): a turn that fails part-way through.
-{"type":"assistant_delta","turn_id":"$turn","message_id":"m1","text":"Let me look at the case files"}
-{"type":"tool_call","turn_id":"$turn","id":"c1","name":"read","args_summary":"suites/bench/cases/missing.yaml","state":"error","result_summary":"ENOENT: no such file"}
-{"type":"error","turn_id":"$turn","code":"engine_error","message":"The agent process stopped responding (replay of a recorded failure).","recoverable":true}
-{"type":"turn_end","turn_id":"$turn","reason":"error"}

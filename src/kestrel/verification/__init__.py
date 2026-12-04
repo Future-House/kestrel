@@ -114,7 +114,7 @@ class Audit(StrictModel):
     protocol_sha256: str
     changed_path: str | None
     findings: list[Finding]
-    elapsed_seconds: float
+    elapsed_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 def _capture(root: Path, name: str) -> tuple[Evidence, bytes]:

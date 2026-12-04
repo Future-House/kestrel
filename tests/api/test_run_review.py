@@ -3,22 +3,18 @@
 import json
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+import pytest
 
-from kestrel.api.app import Settings, create_app
+from kestrel.api.run_review import run_review
+from kestrel.api.store import NotFound, RunStore
 from kestrel.models.batch import BatchItem, BatchRun
 
 from .conftest import make_agent_run
 
 
-def test_synthetic_catalog_fixture_is_browsable():
+def test_synthetic_run_projection():
     runs = Path(__file__).resolve().parents[1] / "fixtures" / "run_catalog"
-    with TestClient(create_app(Settings(runs_dir=runs)), base_url="http://localhost") as client:
-        catalog = client.get("/api/run-catalog").json()["runs"]
-        assert any(run["run_id"] == "batch:demo-synthetic:demo-synthetic" for run in catalog)
-        review = client.get("/api/runs/batch:demo-synthetic:demo-synthetic/review")
-    assert review.status_code == 200
-    body = review.json()
+    body = run_review(RunStore(runs), "batch:demo-synthetic:demo-synthetic", runs)
     kinds = {n["kind"] for n in body["nodes"]}
     assert {"run", "task", "session", "message", "tool_call", "execution"} <= kinds
     task = next(n for n in body["nodes"] if n["kind"] == "task")
@@ -35,18 +31,7 @@ def test_synthetic_catalog_fixture_is_browsable():
     assert set(body["provenance"]) <= {"case", "replicate", "agent", "agent version"}
 
 
-def test_project_chat_and_default_run_catalog(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    with TestClient(
-        create_app(Settings(runs_dir=tmp_path / "runs", chat="replay", allow_writes=True)),
-        base_url="http://localhost",
-    ) as client:
-        assert client.get("/api/session").json()["workspace"] == tmp_path.name
-        assert client.get("/api/chat").json()["engine"] == "replay"
-        assert client.get("/api/run-catalog").json()["runs"] == []
-
-
-def test_batch_catalog_requires_a_matching_local_result(runs_dir, tmp_path):
+def test_batch_review_requires_a_matching_local_result(runs_dir, tmp_path):
     harvest_root = tmp_path / "harvest"
     batch_dir = harvest_root / "batches" / "offline"
     batch_dir.mkdir(parents=True)
@@ -72,22 +57,15 @@ def test_batch_catalog_requires_a_matching_local_result(runs_dir, tmp_path):
         ],
     )
     (batch_dir / "batch.json").write_text(batch.model_dump_json())
-    with TestClient(
-        create_app(Settings(runs_dir=runs_dir, kosmos_logs_dir=harvest_root)),
-        base_url="http://localhost",
-    ) as client:
-        catalog = client.get("/api/run-catalog").json()["runs"]
-        assert [run["run_id"] for run in catalog] == ["run-a", "batch:offline:result"]
-        assert "group" not in catalog[0]
-        assert catalog[1]["group"] == "offline/case-a" and catalog[1]["label"] == "result"
-        response = client.get("/api/runs/batch:offline:result/review")
-        assert response.status_code == 200
-        assert "/previous/" not in response.text and "PRIVATE_SOURCE" not in response.text
-        review = response.json()
-        assert review["provenance"]["replicate"] == "1"
-        assert review["nodes"][0]["label"] == "offline/case-a/result"
-        assert review["nodes"][1]["score"] == 0.5
-        assert client.get("/api/runs/batch:offline:alias/review").status_code == 404
+    store = RunStore(runs_dir)
+    review = run_review(store, "batch:offline:result", harvest_root)
+    assert "/previous/" not in json.dumps(review) and "PRIVATE_SOURCE" not in json.dumps(review)
+    assert review["provenance"]["replicate"] == "1"
+    assert review["nodes"][0]["label"] == "offline/case-a/result"
+    assert review["nodes"][1]["score"] == 0.5
+    for key in ("alias", "mismatch"):
+        with pytest.raises(NotFound):
+            run_review(store, f"batch:offline:{key}", harvest_root)
 
 
 def test_projection_catalog_trace_and_attribution(runs_dir, tmp_path):
@@ -104,7 +82,9 @@ def test_projection_catalog_trace_and_attribution(runs_dir, tmp_path):
         harvest,
         "manifest.json",
         {
-            "persona_id": "persona-1", "project_id": "p1", "session_id": "s1",
+            "persona_id": "persona-1",
+            "project_id": "p1",
+            "session_id": "s1",
             "project_task_ids": ["job-1", "job-2"],
         },
     )
@@ -164,64 +144,53 @@ def test_projection_catalog_trace_and_attribution(runs_dir, tmp_path):
         },
     }
     write(results, "reference.json", result)
-    with TestClient(
-        create_app(Settings(runs_dir=runs_dir, kosmos_logs_dir=root)), base_url="http://localhost"
-    ) as client:
-        assert [r["run_id"] for r in client.get("/api/runs?catalog=true").json()["runs"]] == [
-            "run-a"
-        ]
-        response = client.get("/api/runs/run-a/review")
-        assert response.status_code == 200
-        assert str(tmp_path) not in response.text
-        assert "PRIVATE_SOURCE" not in response.text
-        assert "999" not in response.text
-        data = response.json()
-        assert len({n["id"] for n in data["nodes"]}) == len(data["nodes"])
-        nodes = {n["label"]: n for n in data["nodes"]}
-        assert nodes["persona-1"]["kind"] == "persona"
-        assert nodes["des-a"]["metrics"][0]["metric_id"] == "integrity.schema_valid"
-        assert nodes["run-a"]["score"] is None
-        def activity_text(kind: str) -> str:
-            return " ".join(
-                a["text"]
-                for n in data["nodes"]
-                if n["kind"] == kind
-                for a in n.get("activity") or []
-            )
+    store = RunStore(runs_dir)
+    data = run_review(store, "run-a", root)
+    encoded = json.dumps(data)
+    assert str(tmp_path) not in encoded
+    assert "PRIVATE_SOURCE" not in encoded
+    assert "999" not in encoded
+    assert len({n["id"] for n in data["nodes"]}) == len(data["nodes"])
+    nodes = {n["label"]: n for n in data["nodes"]}
+    assert nodes["persona-1"]["kind"] == "persona"
+    assert nodes["des-a"]["metrics"][0]["metric_id"] == "integrity.schema_valid"
+    assert nodes["run-a"]["score"] is None
 
-        assert "PRIVATE_MESSAGE" in activity_text("message")
-        assert "PRIVATE_ARGUMENTS" in activity_text("tool_call")
-        call = next(n for n in data["nodes"] if n["kind"] == "tool_call")
-        assert nodes["tool 1"]["parent"] == call["id"]
-        assert nodes["tool 2"]["parent"] == nodes["s1"]["id"]
-        assert "TOOL_OUTPUT" in activity_text("message")
-        assert "PRIVATE_ANSWER" in activity_text("task")
-        for n in data["nodes"]:
-            if n["kind"] in {"message", "tool_call"}:
-                assert n["execution"] is n["score"] is None
-        assert nodes["s1"]["execution"]["usd"] == 0
-        assert nodes["job-1"]["execution"]["usd"] == 2
-        assert nodes["job-2"]["execution"]["usd"] is None
-        assert nodes["unlinked"]["execution"] is None
-        assert {link["kind"] for link in data["links"]} >= {
-            "usage_membership",
-            "matched session and project",
-            "recorded_tool_call",
-            "tool_response",
-        }
-        assert client.get("/api/runs/arbitrary-provider-run/review").status_code == 404
+    def activity_text(kind: str) -> str:
+        return " ".join(
+            a["text"] for n in data["nodes"] if n["kind"] == kind for a in n.get("activity") or []
+        )
 
-        # A subsequent harvest at the same path can no longer substantiate this task.
-        write(harvest, "manifest.json", {"project_id": "p1", "session_id": "s2"})
-        assert all(
-            n["kind"] != "session" for n in client.get("/api/runs/run-a/review").json()["nodes"]
-        )
-        # A link to another directory is not a substitute, even inside the harvest root.
-        result["results"][0]["response"]["trace"]["session_id"] = "s2"
-        alias = root / "alias"
-        alias.symlink_to(harvest, target_is_directory=True)
-        result["results"][0]["response"]["trace"]["kosmos_log_dir"] = str(alias)
-        write(results, "reference.json", result)
-        assert all(
-            n["kind"] != "session" for n in client.get("/api/runs/run-a/review").json()["nodes"]
-        )
+    assert "PRIVATE_MESSAGE" in activity_text("message")
+    assert "PRIVATE_ARGUMENTS" in activity_text("tool_call")
+    call = next(n for n in data["nodes"] if n["kind"] == "tool_call")
+    assert nodes["tool 1"]["parent"] == call["id"]
+    assert nodes["tool 2"]["parent"] == nodes["s1"]["id"]
+    assert "TOOL_OUTPUT" in activity_text("message")
+    assert "PRIVATE_ANSWER" in activity_text("task")
+    for n in data["nodes"]:
+        if n["kind"] in {"message", "tool_call"}:
+            assert n["execution"] is n["score"] is None
+    assert nodes["s1"]["execution"]["usd"] == 0
+    assert nodes["job-1"]["execution"]["usd"] == 2
+    assert nodes["job-2"]["execution"]["usd"] is None
+    assert nodes["unlinked"]["execution"] is None
+    assert {link["kind"] for link in data["links"]} >= {
+        "usage_membership",
+        "matched session and project",
+        "recorded_tool_call",
+        "tool_response",
+    }
+    with pytest.raises(NotFound):
+        run_review(store, "arbitrary-provider-run", root)
+
+    # A subsequent harvest at the same path can no longer substantiate this task.
+    write(harvest, "manifest.json", {"project_id": "p1", "session_id": "s2"})
+    assert all(n["kind"] != "session" for n in run_review(store, "run-a", root)["nodes"])
+    # A link to another directory is not a substitute, even inside the harvest root.
+    result["results"][0]["response"]["trace"]["session_id"] = "s2"
+    alias = root / "alias"
+    alias.symlink_to(harvest, target_is_directory=True)
+    result["results"][0]["response"]["trace"]["kosmos_log_dir"] = str(alias)
+    write(results, "reference.json", result)
+    assert all(n["kind"] != "session" for n in run_review(store, "run-a", root)["nodes"])

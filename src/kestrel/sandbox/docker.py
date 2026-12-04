@@ -1,20 +1,17 @@
-"""Docker backend (preferred where Docker is available). **Untested on the development machine
-(no Docker installed there); the command line is unit-tested, execution tests skip without
-Docker.**
+"""Run recipe code in a non-root container with no network or child processes.
 
-``docker run`` with: ``--network none``, ``--read-only`` root filesystem, inputs and code
-mounted ``:ro``, the output dir the only writable mount, a small ``noexec`` tmpfs at ``/tmp``,
-``--cap-drop ALL``, ``--security-opt no-new-privileges``, ``--pids-limit``, ``--memory`` (=
-``--memory-swap``), ``--cpus 1``, ``--ulimit fsize/nofile/core``, a non-root user, and no
-environment beyond ``SANDBOX_ENV`` (Docker does not forward host variables unless asked).
-The image should be pinned by digest (``python:3.12-slim@sha256:...``); an unpinned tag is
-recorded as such in ``DockerSandbox.image_pinned``.
+Use a trusted Python image with ``/usr/bin/env`` and ``/usr/local/bin/python``, preferably
+pinned by digest. The output bind mount and a bounded tmpfs are writable. The PID cap
+prevents creating more processes or threads; it does not prevent replacing the process
+inside the container.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -42,22 +39,23 @@ def docker_argv(
     code: Path,
     output: Path,
     limits: SandboxLimits,
-    pids_limit: int = 16,
+    user: str = NOBODY,
 ) -> list[str]:
     mem = f"{limits.memory_mb}m"
     fsize = max(limits.max_file_bytes, limits.max_stdout_bytes)
     argv = [docker, "run", "--rm", "--name", name, "--network", "none", "--read-only"]
     argv += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
-    argv += ["--pids-limit", str(pids_limit), "--memory", mem, "--memory-swap", mem, "--cpus", "1"]
+    argv += ["--pids-limit", "1", "--memory", mem, "--memory-swap", mem, "--cpus", "1"]
     argv += ["--ulimit", f"fsize={fsize}:{fsize}"]
     argv += ["--ulimit", f"nofile={limits.max_open_files}:{limits.max_open_files}"]
     argv += ["--ulimit", "core=0:0", "--ulimit", f"cpu={limits.cpu_time_s}:{limits.cpu_time_s}"]
-    argv += ["--user", NOBODY, "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"]
+    argv += ["--user", user, "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m"]
     argv += ["-v", f"{inputs}:/kestrel/inputs:ro", "-v", f"{code}:/kestrel/code:ro"]
     argv += ["-v", f"{output}:/kestrel/output:rw", "-w", "/kestrel/output"]
-    for k, v in sorted(SANDBOX_ENV.items()):
-        argv += ["-e", f"{k}={v}"]
-    argv += [image, "python", "-S", "-s", "-B", "/kestrel/code/main.py"]
+    # Docker also injects image and container defaults, so clear the environment inside it.
+    argv += ["--entrypoint", "/usr/bin/env", image, "-i"]
+    argv += [f"{k}={v}" for k, v in sorted(SANDBOX_ENV.items())]
+    argv += ["/usr/local/bin/python", "-S", "-s", "-B", "/kestrel/code/main.py"]
     argv += ["/kestrel/inputs", "/kestrel/output"]
     return argv
 
@@ -94,7 +92,12 @@ class DockerSandbox:
         if not ok or not self.docker:
             raise SandboxUnavailable(reason)
         ws = make_workspace(job)
-        ws.output.chmod(0o777)  # the container runs as nobody
+        # Native Linux bind mounts preserve ownership so the caller must own generated files.
+        if sys.platform == "linux" and os.geteuid() != 0:
+            user = f"{os.geteuid()}:{os.getegid()}"
+        else:
+            user = NOBODY
+            ws.output.chmod(0o777)
         name = f"kestrel-sbx-{uuid.uuid4().hex[:12]}"
         argv = docker_argv(
             docker=self.docker,
@@ -104,6 +107,7 @@ class DockerSandbox:
             code=ws.code,
             output=ws.output,
             limits=job.limits,
+            user=user,
         )
         docker = self.docker
 

@@ -1,4 +1,4 @@
-"""Fixtures for the local API: a temp runs dir with hand-built, schema-valid runs."""
+"""Fixtures for saved research records: a temp runs dir with hand-built, schema-valid runs."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from kestrel.models import (
 )
 from kestrel.models.results import GradeStatus
 from kestrel.models.run import AgentRunsManifest, BenchRun
-from tests.conftest import SUITE_DIR as FIXTURE_SUITE
 
 
 def make_artifact(case_id: str = "case-a", designer: str = "des-a") -> EvaluationArtifact:
@@ -170,32 +169,13 @@ def runs_dir(tmp_path: Path) -> Path:
     root.mkdir()
     write_run(root, "run-a")
     # A secret next to (outside) the runs dir that traversal must never reach.
-    (tmp_path / "secret.json").write_text('{"token": "do-not-serve"}')
+    (tmp_path / "secret.json").write_text('{"token": "outside-run-root"}')
     return root
-
-
-# ---------------------------------------------------------------- workspace fixtures
-ACTOR = "expert:tester"
-
-
-@pytest.fixture
-def workspace_dir(tmp_path: Path) -> Path:
-    """A workspace holding a copy of the (synthetic) design-bench suite, outside any checkout."""
-    from kestrel.api.workspace import Workspace, init_workspace
-
-    root = init_workspace(tmp_path / "ws")
-    Workspace(root).new_suite(FIXTURE_SUITE, "bench")
-    return root
-
-
-@pytest.fixture
-def variants_rel() -> str:
-    return "suites/bench/variants/toy-science-agent.variants.yaml"
 
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """API tests are offline: any non-loopback connect attempt fails the test."""
+    """Saved-record tests are offline: any non-loopback connect attempt fails the test."""
     import socket
 
     real = socket.socket.connect

@@ -10,9 +10,7 @@ import yaml
 from typer.testing import CliRunner
 
 from kestrel.bench import run_bench
-from kestrel.builder import KestrelBuilderDesigner
 from kestrel.cli import app
-from kestrel.designers import DesignContext
 from kestrel.feedback import DEV_FEEDBACK_SCHEMA_VERSION, DevFeedbackPacket, build_dev_feedback
 from kestrel.models import ReviewStatus
 from kestrel.models.common import Split
@@ -22,7 +20,6 @@ from kestrel.recipes.hf_client import RecordedHFClient
 from kestrel.recipes.hf_discovery import Candidate
 from kestrel.recipes.hf_tools import discover_datasets
 from kestrel.recipes.verifier import replay_and_verify
-from kestrel.sandbox import NullSandbox
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SUITE_DIR = FIXTURES / "evaluation_design"
@@ -322,41 +319,12 @@ def test_verifier_checks_replayed_choice_answers(kind, option_mapping, answer, s
         assert any("options" in check for check in result.artifact.review.failed_checks)
 
 
-def test_stage0_scripted_k_and_c3_parity_into_bench(tmp_path: Path) -> None:
-    """Offline parity: scripted K and CLI-driven C3 produce the same task digest in bench."""
-    pytest.importorskip("ldp")
-    from kestrel.builder.agents import ScriptedBuilderAgent
-
+def test_external_recipe_replay_preserves_checked_tasks_in_bench(tmp_path: Path) -> None:
     raw = load_recipe(RECIPE_FILE).canonical()
     raw["sources"][0]["file_sha256"] = {}
     raw["sources"][0]["content_sha256"] = None
     draft_yaml = yaml.safe_dump(raw, sort_keys=False)
 
-    # Arm K: scripted LDP/Aviary builder over RecordedHFClient.
-    script = [
-        ("hf_read_card", {"repo_id": REPO_ID, "revision": "main"}),
-        (
-            "hf_sample_rows",
-            {"repo_id": REPO_ID, "revision": PINNED_SHA, "path": "data/train.jsonl", "n": 3},
-        ),
-        ("submit_recipe", {"recipe_yaml": draft_yaml}),
-    ]
-    task_brief = "Shared task brief and schema."
-
-    class BriefCheckingAgent(ScriptedBuilderAgent):
-        async def get_asv(self, agent_state, obs):
-            if agent_state.index == 0:
-                assert obs[0].content.startswith(task_brief)
-            return await super().get_asv(agent_state, obs)
-
-    k_designer = KestrelBuilderDesigner(
-        agent=BriefCheckingAgent(script, name="stage0-script"),
-        task_brief=task_brief,
-        client=RecordedHFClient(HF_FIXTURE),
-        sandbox=NullSandbox(),
-    )
-
-    # Arm C3: CLI check + operator replay -> recipe-import directory.
     c3_draft = tmp_path / "c3_draft.yaml"
     c3_draft.write_text(draft_yaml, encoding="utf-8")
     c3_cache = tmp_path / "c3_cache"
@@ -397,33 +365,22 @@ def test_stage0_scripted_k_and_c3_parity_into_bench(tmp_path: Path) -> None:
     )
     assert rep.exit_code == 0, rep.output
 
-    # Run both K and C3 (via recipe-import) in the same dev bench run.
-    from kestrel.designers import default_registry
-
-    reg = {**default_registry(), "kestrel-builder": k_designer}
     run_dir = run_bench(
         RECIPE_SUITE_DIR,
         runs_dir=tmp_path / "runs",
-        run_id="stage0-parity",
+        run_id="recipe-import",
         split="dev",
-        designers=["kestrel-builder", "recipe-import"],
+        designers=["recipe-import"],
         imports_dir=imports_dir,
-        registry=reg,
         hf_cache_dir=c3_cache,
     )
-    k_art_path = run_dir / "artifacts" / chk_data["case_id"] / "kestrel-builder.json"
-    c3_art_path = run_dir / "artifacts" / chk_data["case_id"] / "recipe-import.json"
+    artifact_path = run_dir / "artifacts" / chk_data["case_id"] / "recipe-import.json"
     from kestrel.models import EvaluationArtifact
 
-    k_art = EvaluationArtifact.model_validate_json(k_art_path.read_text(encoding="utf-8"))
-    c3_art = EvaluationArtifact.model_validate_json(c3_art_path.read_text(encoding="utf-8"))
-    assert artifact_task_digest(k_art) == artifact_task_digest(c3_art) == chk_data["task_digest"]
-    assert k_art.review is not None and k_art.review.status.value == "verified"
-    assert c3_art.review is not None and c3_art.review.status.value == "verified"
-
-    # Dev feedback export succeeds on this parity run with zero held-out leaks.
+    artifact = EvaluationArtifact.model_validate_json(artifact_path.read_bytes())
+    assert artifact_task_digest(artifact) == chk_data["task_digest"]
+    assert artifact.review is not None and artifact.review.status == ReviewStatus.VERIFIED
     fb_res = runner.invoke(app, ["runs", "feedback", str(run_dir)])
     assert fb_res.exit_code == 0, fb_res.output
     fb = DevFeedbackPacket.model_validate_json(fb_res.output)
-    assert set(fb.cases[0].designers) == {"kestrel-builder", "recipe-import"}
-    _ = DesignContext(pools={}, work_dir=tmp_path)
+    assert set(fb.cases[0].designers) == {"recipe-import"}

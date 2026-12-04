@@ -65,6 +65,31 @@ def test_audit_records_defects_missing_evidence_and_recovery(tmp_path):
     assert recovered["findings"][0]["evidence"] != initial["findings"][0]["evidence"]
 
 
+@pytest.mark.parametrize("invalid_seconds", [-1, float("inf"), float("nan")])
+def test_trajectory_rejects_invalid_audit_timing_and_keeps_valid_records(tmp_path, invalid_seconds):
+    good = {**_run(EXAMPLE / "kestrel.verify.json"), "elapsed_seconds": 0.25}
+    bad = {**good, "elapsed_seconds": invalid_seconds}
+    entries = [{"type": "session", "version": 3, "id": "test"}]
+    for payload, entry_id, parent in [(bad, "bad", None), (good, "good", "bad")]:
+        entries.append(
+            {
+                "type": "custom",
+                "id": entry_id,
+                "parentId": parent,
+                "customType": "kestrel.audit/v1",
+                "data": {"audit": payload},
+            }
+        )
+    session = tmp_path / "session.jsonl"
+    session.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    result = CliRunner().invoke(app, ["verify", "trajectory", str(session), "--publication"])
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)["summary"]
+    assert summary["monitor_outcomes"] == {"unavailable": 1, "checked": 1}
+    assert summary["audit_seconds_sum"] == 0.25
+    assert summary["finding_counts"] == {"passed": 2}
+
+
 def test_bad_scope_path_and_evidence_do_not_pass(tmp_path):
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
     project = root / "kestrel.verify.json"

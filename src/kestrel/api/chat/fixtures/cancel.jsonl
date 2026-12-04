@@ -1,6 +1,0 @@
-# RECORDED REPLAY (synthetic): a long turn that waits until the user presses Cancel.
-{"type":"assistant_delta","turn_id":"$turn","message_id":"m1","text":"Scanning every case file for capability tags… "}
-{"type":"tool_call","turn_id":"$turn","id":"c1","name":"bash","args_summary":"kestrel bench list --suite suites/bench","state":"running","result_summary":null}
-{"_control":"wait_cancel"}
-{"_when":"cancelled","type":"tool_call","turn_id":"$turn","id":"c1","name":"bash","args_summary":"kestrel bench list --suite suites/bench","state":"error","result_summary":"cancelled by user"}
-{"_when":"cancelled","type":"turn_end","turn_id":"$turn","reason":"cancelled"}

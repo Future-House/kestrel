@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from kestrel.cli import app
@@ -560,6 +561,7 @@ def test_cli_schema_batch() -> None:
 def test_cli_run_agent_help_lists_repeats() -> None:
     result = CliRunner().invoke(app, ["run-agent", "--help"])
     assert result.exit_code == 0
-    assert "--repeats" in result.output
-    assert "--out-dir" in result.output
-    assert "--max-batch-usd" in result.output
+    output = Text.from_ansi(result.output).plain
+    assert "--repeats" in output
+    assert "--out-dir" in output
+    assert "--max-batch-usd" in output

@@ -131,7 +131,7 @@ def test_docker_argv_isolation_flags(tmp_path):
         "--read-only",
         "--cap-drop ALL",
         "--security-opt no-new-privileges",
-        "--pids-limit 16",
+        "--pids-limit 1",
         "--memory 256m --memory-swap 256m",
         "--user 65534:65534",
         f"{tmp_path / 'i'}:/kestrel/inputs:ro",
@@ -140,8 +140,15 @@ def test_docker_argv_isolation_flags(tmp_path):
     ):
         assert flag in s, flag
     assert sum(1 for a in argv if a.endswith(":rw")) == 1
-    envs = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
-    assert all(e.startswith("PYTHON") for e in envs)  # no host env, no tokens
+    assert "-e" not in argv
+    start = argv.index("--entrypoint")
+    assert argv[start : start + 4] == [
+        "--entrypoint", "/usr/bin/env", "python:3.12-slim@sha256:abc", "-i"
+    ]
+    end = argv.index("/usr/local/bin/python")
+    assert set(argv[start + 4 : end]) == {
+        "PYTHONHASHSEED=0", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"
+    }
     assert DockerSandbox("python:3.12-slim").image_pinned is False
 
 
