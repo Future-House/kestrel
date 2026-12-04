@@ -43,7 +43,7 @@ from kestrel.designers import DesignContext, EvalDesigner, default_registry
 from kestrel.designers.base import DesignerUnavailable
 from kestrel.metrics import AggregationPolicy, MetricContext, compute_metrics
 from kestrel.metrics.profile import MetricProfile, metrics_for_request
-from kestrel.models import DesignOutcome, DesignRequest, DesignStatus, stable_hash
+from kestrel.models import DesignOutcome, DesignRequest, DesignStatus, Split, stable_hash
 from kestrel.models.common import sha256_text
 from kestrel.models.run import (
     AgentRunsManifest,
@@ -57,8 +57,9 @@ from kestrel.models.validate import validate_artifact_file
 from kestrel.mutations import resolve_agent
 from kestrel.recipes.verifier import check_replay, review_gate
 from kestrel.reports import write_report
-from kestrel.variants.approval import intervention_summary
+from kestrel.variants.approval import intervention_summary, load_variant_set, read_log
 from kestrel.variants.detection import detect_variants
+from kestrel.variants.service import design_view
 
 
 def environment_metadata(root: Path) -> dict[str, Any]:
@@ -188,6 +189,53 @@ def _snapshot(src: Path, run_dir: Path, rel: str, suite_root: Path) -> InputFile
     )
 
 
+def _snapshot_dev_variants(
+    vpath: Path, vlog: Path | None, run_dir: Path, suite_root: Path
+) -> tuple[InputFile, InputFile | None, dict[str, Any]]:
+    """Snapshot dev-split variants and matching log entries so held-out variants stay sealed."""
+    proj = design_view(load_variant_set(vpath, require_logged=False))
+    dev_ids = {v.id for v in proj.variants}
+    dest = run_dir / "inputs" / "variants" / vpath.name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    body = yaml.safe_dump(proj.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+    dest.write_text(body, encoding="utf-8")
+    try:
+        vsource = vpath.resolve().relative_to(suite_root.resolve()).as_posix()
+    except ValueError:
+        vsource = str(vpath)
+    vs_input = InputFile(
+        path=dest.relative_to(run_dir).as_posix(),
+        source=f"<dev projection of {vsource}>",
+        sha256="sha256:" + hashlib.sha256(dest.read_bytes()).hexdigest(),
+    )
+
+    log_input: InputFile | None = None
+    entries = [e for e in read_log(vpath) if e.target in dev_ids]
+    if vlog and vlog.exists():
+        ldest = run_dir / "inputs" / "variants" / vlog.name
+        ltext = "".join(e.model_dump_json() + "\n" for e in entries)
+        ldest.write_text(ltext, encoding="utf-8")
+        try:
+            lsource = vlog.resolve().relative_to(suite_root.resolve()).as_posix()
+        except ValueError:
+            lsource = str(vlog)
+        log_input = InputFile(
+            path=ldest.relative_to(run_dir).as_posix(),
+            source=f"<dev projection of {lsource}>",
+            sha256="sha256:" + hashlib.sha256(ldest.read_bytes()).hexdigest(),
+        )
+    counts: dict[str, int] = {}
+    for e in entries:
+        counts[e.action] = counts.get(e.action, 0) + 1
+    summary = {
+        "log": (vlog.relative_to(suite_root).as_posix() if vlog else ""),
+        "manual_interventions": len(entries),
+        "by_action": counts,
+        "actors": sorted({e.actor for e in entries}),
+    }
+    return vs_input, log_input, summary
+
+
 def snapshot_inputs(
     suite: Suite,
     cases: list[DesignRequest],
@@ -196,6 +244,7 @@ def snapshot_inputs(
     profile: MetricProfile | None,
     profile_path: str | Path | None,
     prereg_path: str | Path | None,
+    split: str = "all",
 ) -> RunInputs:
     """Copy everything the run read (besides pools/expert files) into ``run_dir/inputs``."""
     from kestrel.variants.approval import log_path
@@ -212,6 +261,11 @@ def snapshot_inputs(
     agent = suite.manifest.agent
     vpath = suite.variants_path
     vlog = log_path(vpath) if vpath else None
+    if vpath and split == Split.DEV.value:
+        vs_input, log_input, _ = _snapshot_dev_variants(vpath, vlog, run_dir, root)
+    else:
+        vs_input = snap(vpath, f"variants/{vpath.name}") if vpath else None
+        log_input = snap(vlog, f"variants/{vlog.name}") if vlog and vlog.exists() else None
     prof = None
     if profile_path is not None:
         prof = snap(Path(profile_path), "metric_profile" + Path(profile_path).suffix)
@@ -232,8 +286,8 @@ def snapshot_inputs(
             if agent and agent.spec
             else None
         ),
-        variant_set=snap(vpath, f"variants/{vpath.name}") if vpath else None,
-        variant_log=snap(vlog, f"variants/{vlog.name}") if vlog and vlog.exists() else None,
+        variant_set=vs_input,
+        variant_log=log_input,
         metric_profile=prof,
         preregistration=(
             snap(Path(prereg_path), "preregistration" + Path(prereg_path).suffix)
@@ -286,6 +340,8 @@ def run_bench(
         raise KeyError(f"Unknown designers {unknown}; known: {sorted(registry)}")
     cases = suite.select(split, case_ids)
     variants = suite.variants() if run_variants else []
+    if split == Split.DEV.value:
+        variants = [v for v in variants if v.split == Split.DEV]
 
     prereg_record = None
     if prereg_path is not None:
@@ -325,7 +381,13 @@ def run_bench(
     run_dir.mkdir(parents=True, exist_ok=True)
     # Snapshot inputs before anything runs, so the copies are what was loaded and checked.
     inputs = snapshot_inputs(
-        suite, cases, run_dir, profile=profile, profile_path=profile_path, prereg_path=prereg_path
+        suite,
+        cases,
+        run_dir,
+        profile=profile,
+        profile_path=profile_path,
+        prereg_path=prereg_path,
+        split=split,
     )
 
     ctx = DesignContext(
@@ -418,13 +480,23 @@ def run_bench(
     vpath = suite.variants_path
     variant_set = None
     if vpath:
-        summary = intervention_summary(vpath)
-        summary["log"] = Path(summary["log"]).relative_to(suite.root).as_posix()
-        variant_set = {
-            "path": vpath.relative_to(suite.root).as_posix(),
-            "sha256": _file_sha(vpath),
-            **summary,
-        }
+        if split == Split.DEV.value:
+            from kestrel.variants.approval import log_path
+
+            _, _, summary = _snapshot_dev_variants(vpath, log_path(vpath), run_dir, suite.root)
+            variant_set = {
+                "path": vpath.relative_to(suite.root).as_posix(),
+                "sha256": inputs.variant_set.sha256 if inputs.variant_set else None,
+                **summary,
+            }
+        else:
+            summary = intervention_summary(vpath)
+            summary["log"] = Path(summary["log"]).relative_to(suite.root).as_posix()
+            variant_set = {
+                "path": vpath.relative_to(suite.root).as_posix(),
+                "sha256": _file_sha(vpath),
+                **summary,
+            }
     environment = environment_metadata(Path(suite_path))
     run = BenchRun.model_validate(
         {

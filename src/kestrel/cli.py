@@ -15,6 +15,7 @@ import yaml
 from kestrel import RESULTS_DIR, __version__
 from kestrel.api.workspace import DEFAULT_WORKSPACE
 from kestrel.designers.comparison_cli import app as design_app
+from kestrel.recipes.hf_cli import app as hf_app
 from kestrel.verification.cli import app as verification_app
 
 app = typer.Typer(
@@ -63,6 +64,7 @@ config_app = typer.Typer(help="User config (~/.kestrel/config.yaml).", no_args_i
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(config_app, name="config")
 app.add_typer(design_app, name="design")
+app.add_typer(hf_app, name="hf")
 app.add_typer(recipe_app, name="recipe")
 app.add_typer(review_app, name="review")
 stages_app = typer.Typer(
@@ -387,6 +389,44 @@ def runs_list(
             f"cases: {r.n_dev_cases} dev / {r.n_heldout_cases} held-out  "
             f"designers: {', '.join(r.designers) or '-'}"
         )
+
+
+@runs_app.command("feedback")
+def runs_feedback(
+    run: Annotated[str, typer.Argument(help="Run id or path to a BenchRun directory.")],
+    runs_dir: Annotated[Path, typer.Option(help="Runs directory.")] = Path(RUNS_DIR),
+    out: Annotated[Path | None, typer.Option(help="Write dev feedback JSON to this file.")] = None,
+    case: Annotated[
+        list[str] | None, typer.Option("--case", help="Restrict to dev case id(s).")
+    ] = None,
+    designer: Annotated[
+        list[str] | None, typer.Option("--designer", help="Restrict to designer name(s).")
+    ] = None,
+    metric: Annotated[
+        list[str] | None, typer.Option("--metric", help="Restrict to non-heldout metric id(s).")
+    ] = None,
+) -> None:
+    """Export a split-safe dev-only feedback packet (kestrel.dev_feedback/v1)."""
+    from kestrel.bench import resolve_run_dir
+    from kestrel.feedback import build_dev_feedback
+    from kestrel.models.run import load_bench_run
+
+    try:
+        rdir = resolve_run_dir(run, runs_dir)
+        bench_run = load_bench_run(json.loads((rdir / "run.json").read_text(encoding="utf-8")))
+        packet = build_dev_feedback(
+            bench_run, case_ids=case, designers=designer, metrics=metric
+        )
+    except Exception as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(1) from None
+    payload = packet.model_dump_json(indent=2) + "\n"
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload, encoding="utf-8")
+        typer.echo(f"dev feedback -> {out} ({len(packet.cases)} dev case(s))")
+    else:
+        typer.echo(payload.rstrip())
 
 
 @runs_app.command("acquisitions")
@@ -1360,7 +1400,8 @@ def schema(
         typer.Argument(
             help="artifact | request | run | agent-runs-manifest | variant-set | profile | "
             "prereg | recipe | agent-spec | chat-events | api-events | usage | child-span | "
-            "handoff | stage-graph | non-inferiority | batch | evidence | secondary-decision-policy"
+            "handoff | stage-graph | non-inferiority | batch | evidence | "
+            "secondary-decision-policy | dev-feedback"
         ),
     ] = "artifact",
 ) -> None:
@@ -1433,6 +1474,10 @@ def schema(
 
         models["synthetic-spec"] = SyntheticSpec
         models["synthetic-build"] = SyntheticBuildRecord
+    if kind == "dev-feedback":
+        from kestrel.feedback import DevFeedbackPacket
+
+        models["dev-feedback"] = DevFeedbackPacket
     if kind not in models:
         raise typer.BadParameter(f"unknown schema {kind!r}")
     typer.echo(json.dumps(models[kind].model_json_schema(), indent=2))
@@ -1472,6 +1517,23 @@ def designers_prepare(
         q = benchmark_agent_user_query(c.designer_view())
         (out / f"{c.case_id}.json").write_text(json.dumps(q, indent=2))
     typer.echo(f"Wrote Benchmark-Agent user queries to {out}")
+
+
+@designers_app.command("skill")
+def designers_skill(
+    out: Annotated[
+        Path | None, typer.Option(help="Write the portable SKILL.md to this file.")
+    ] = None,
+) -> None:
+    """Print or export Kestrel's portable recipe-designer SKILL.md for external coding agents."""
+    skill_path = Path(__file__).resolve().parent / "skills" / "recipe_designer" / "SKILL.md"
+    text = skill_path.read_text(encoding="utf-8")
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        typer.echo(f"skill -> {out}")
+    else:
+        typer.echo(text.rstrip())
 
 
 # ============================================================== variants
@@ -1848,6 +1910,66 @@ def recipe_replay(
         typer.echo(f"  FAILED {x}")
     for x in rv.open_items:
         typer.echo(f"  OPEN   {x}")
+
+
+@recipe_app.command("check")
+def recipe_check(
+    recipe: Annotated[
+        Path, typer.Argument(help="Draft or locked recipe YAML (kestrel.recipe/v1).")
+    ],
+    cache: Annotated[Path, typer.Option(help="Source cache directory.")] = Path(".kestrel/cache"),
+    offline: Annotated[bool, typer.Option(help="Use only the cache; never the network.")] = False,
+    hf_fixture: Annotated[
+        Path | None, typer.Option(help="Recorded-HF directory instead of the Hub (offline).")
+    ] = None,
+    license: Annotated[list[str] | None, typer.Option(help=_ALLOWLIST_HELP)] = None,
+    sandbox: Annotated[
+        str | None, typer.Option(help="Sandbox for python steps: docker | seatbelt | none.")
+    ] = None,
+    case_id: Annotated[
+        str | None, typer.Option(help="Optional expected case_id to verify against.")
+    ] = None,
+    locked_out: Annotated[
+        Path | None, typer.Option(help="Optional path to write the locked recipe YAML.")
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print structured JSON diagnostics.")
+    ] = False,
+) -> None:
+    """Validate, lock, dry-replay, and verify a recipe without writing approvals."""
+    from kestrel.designers import DesignContext
+    from kestrel.recipes.hf_tools import check_recipe_yaml
+    from kestrel.sandbox import select_sandbox
+
+    allow = (
+        frozenset(license)
+        if license
+        else DesignContext(pools={}, work_dir=Path(".")).license_allowlist
+    )
+    res = check_recipe_yaml(
+        recipe.read_text(encoding="utf-8"),
+        cache_dir=cache,
+        client=_hf_client(hf_fixture, offline),
+        offline=offline,
+        license_allowlist=allow,
+        sandbox=select_sandbox(sandbox) if sandbox else None,
+        expected_case_id=case_id,
+        locked_out=locked_out,
+    )
+    if as_json:
+        typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(f"status: {res['status']}  tasks: {res.get('task_count', 0)}")
+        if res.get("recipe_sha256"):
+            typer.echo(f"recipe_sha256: {res['recipe_sha256']}")
+        if res.get("task_digest"):
+            typer.echo(f"task_digest: {res['task_digest']}")
+        for x in res.get("failed_checks", []):
+            typer.echo(f"  FAILED {x}")
+        for x in res.get("open_items", []):
+            typer.echo(f"  OPEN   {x}")
+    if not res["ok"]:
+        raise typer.Exit(1)
 
 
 # ============================================================== expert review

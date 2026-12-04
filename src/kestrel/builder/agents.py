@@ -48,10 +48,19 @@ class ScriptedBuilderAgent(Agent[ScriptState]):
 
 
 def make_live_agent(
-    model: str, *, temperature: float = 0.0, max_tokens: int = 4096
+    model: str,
+    *,
+    temperature: float | None = 0.0,
+    max_tokens: int = 4096,
+    max_model_retries: int | None = None,
 ):  # pragma: no cover - live API
     from ldp.agent import SimpleAgent
     from lmi.config import LLMConfig, ModelSpec
 
-    spec = ModelSpec.from_name(model, temperature=temperature, max_tokens=max_tokens)
+    overrides = {"max_tokens": max_tokens}
+    if temperature is not None:
+        overrides["temperature"] = temperature
+    if max_model_retries is not None:
+        overrides["max_retries"] = max_model_retries
+    spec = ModelSpec.from_name(model, **overrides)
     return SimpleAgent(llm_config=LLMConfig(models=[spec]), sys_prompt=BUILDER_SYSTEM_PROMPT)

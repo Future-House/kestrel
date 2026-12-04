@@ -123,7 +123,7 @@ def test_session_budgets(tmp_path):
         def tokens(self):
             return 0
 
-    s = session(tmp_path / "b", meter=Spender())
+    s = session(tmp_path / "b", meter=Spender(), budget=BuilderBudget(max_usd=5))
     assert s.call("hf_search", {"query": "x"}).startswith("STOPPED")
     assert "cost" in s.log.stop_reason
 

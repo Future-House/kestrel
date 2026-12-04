@@ -27,10 +27,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from kestrel.execution.graders import grade_exact
 from kestrel.models import (
+    AgentResponse,
     DataProvenance,
     EvalTask,
     EvaluationArtifact,
+    GraderKind,
     ManualIntervention,
     ReviewRecord,
     ReviewStatus,
@@ -146,6 +149,14 @@ def verify_replay(
     for t in artifact.tasks:
         if probs := ground_truth_problems(t):
             failed.append(f"ground_truth: {t.task_id}: {'; '.join(probs)}")
+        # Unlike multiple_choice, exact_match does not translate positions or letter labels.
+        # Use the same normalization and aliases as execution to test the declared answer set.
+        if (
+            t.grader.kind == GraderKind.EXACT_MATCH
+            and t.options is not None
+            and not any(grade_exact(t, AgentResponse(answer=o)).passed for o in t.options)
+        ):
+            failed.append(f"ground_truth: {t.task_id}: exact_match accepts none of the options")
         if answer_leaked(t):
             failed.append(f"leakage: {t.task_id}: reference appears verbatim in prompt/context")
     pairs = [

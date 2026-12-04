@@ -38,11 +38,9 @@ from kestrel.recipes.models import (
     COMMIT_SHA,
     Recipe,
     RecipeAuthor,
-    RowFormat,
     UnpinnedSourceError,
     parse_recipe_yaml,
 )
-from kestrel.recipes.steps import read_rows
 
 BUILDER_VERSION = "kestrel-builder/0.1.0"
 PROMPT_ID = "kestrel-builder/system/v4"
@@ -186,6 +184,7 @@ class BuilderSession:
         budget: BuilderBudget | None = None,
         meter: BudgetMeter | None = None,
         generator_model: str | None = None,
+        task_brief: str | None = None,
         clock=time.monotonic,
     ):
         if request.agent_spec is not None and request.agent_spec.adapter is not None:
@@ -199,6 +198,7 @@ class BuilderSession:
         self.budget = budget or BuilderBudget()
         self.meter = meter or NullMeter()
         self.generator_model = generator_model
+        self.task_brief = task_brief
         self.clock = clock
         self.t0 = clock()
         self.steps = 0
@@ -220,8 +220,8 @@ class BuilderSession:
             return f"budget: max_steps {b.max_steps} reached"
         if self.clock() - self.t0 > b.max_wall_s:
             return f"budget: wall time > {b.max_wall_s}s"
-        if self.meter.usd() > b.max_usd:
-            return f"budget: cost {self.meter.usd():.4f} USD > {b.max_usd}"
+        if self.meter.usd() >= b.max_usd:
+            return f"budget: cost {self.meter.usd():.4f} USD >= {b.max_usd}"
         if self.meter.tokens() > b.max_tokens:
             return f"budget: {self.meter.tokens()} tokens > {b.max_tokens}"
         if len(self.log.submissions) >= b.max_submissions and self.accepted is None:
@@ -294,56 +294,26 @@ class BuilderSession:
             keywords: Words to rank by (matched on whole words in name, tags, description).
             limit: Shortlist size (<= 25).
         """
-        from kestrel.recipes import hf_discovery as hd
+        from kestrel.recipes.hf_tools import discover_datasets
 
-        lister = getattr(self.client, "list_candidates", None)
-        if lister is None:
+        if getattr(self.client, "list_candidates", None) is None:
             return "ERROR: this HF client cannot list candidates; use hf_search"
-        req = self.request
-        d0, t0 = hd.suggest_plan(req.domain or "", req.area or "", req.intent or "")
-        domains = [x for x in (domain_tags or d0) if x][:4]
-        tasks = [x for x in (task_categories or t0) if x][:4]
-        terms = list(keywords or self.default_keywords())
-        plan = hd.plan_filters(domains, tasks)
-        cands: list[hd.Candidate] = []
-        for filt in plan:
-            cands += lister(filt, 1000)
-        policy = hd.DiscoveryPolicy(license_allowlist=sorted(self.ctx.license_allowlist))
-        kept, stages = hd.prefilter(cands, policy)
-        top = hd.rank(kept, terms, top=min(int(limit), 25))
-        shortlist = [
-            {
-                "repo_id": c.repo_id,
-                "license": c.license,
-                "downloads": c.downloads,
-                "size": c.size_categories,
-                "tasks": c.task_categories,
-                "formats": c.formats,
-                "matched": hit,
-                "description": c.description[:80],
-            }
-            for c, _score, hit in top
-        ]
-        return _tool_json(
-            {
-                "plan": {"filters": plan, "keywords": terms},
-                "funnel": [st.model_dump() for st in stages],
-                "ranked_candidates": len(top),
-                "shortlist": shortlist,
-                "next": "read the card of the 2-3 most promising datasets with hf_read_card "
-                "(it flags model-generated labels, script-only repos, oversize files).",
-            }
+        out = discover_datasets(
+            self.client,
+            domain_tags=domain_tags,
+            task_categories=task_categories,
+            keywords=keywords,
+            request=self.request,
+            license_allowlist=self.ctx.license_allowlist,
+            limit=limit,
         )
+        return _tool_json(out)
 
     def default_keywords(self) -> list[str]:
         """Request-derived ranking words: area, capability ids/tags/descriptions and intent."""
-        from kestrel.recipes.hf_discovery import intent_terms
+        from kestrel.recipes.hf_tools import request_keywords
 
-        req = self.request
-        parts = [req.area or "", req.domain or "", req.intent or ""]
-        for c in req.required_capabilities:
-            parts += [c.id, " ".join(c.tags), c.description]
-        return intent_terms(" ".join(p.replace("_", " ").replace("-", " ") for p in parts))
+        return request_keywords(self.request)
 
     def hf_search(self, query: str, limit: int = 10) -> str:
         """Search Hugging Face Hub datasets by keyword. The Hub matches keywords against
@@ -355,29 +325,9 @@ class BuilderSession:
             query: Short keyword query.
             limit: Maximum number of results (<= 20).
         """
-        limit = min(int(limit), 20)
-        hits = self.client.search(query, limit=limit)
-        note = None
-        words = [w for w in re.split(r"[\s,;]+", query.strip().lower()) if len(w) > 2]
-        if not hits and len(words) > 1:
-            pool: dict[str, Any] = {}
-            for w in dict.fromkeys(words[:6]):
-                for h in self.client.search(w, limit=limit):
-                    pool.setdefault(h.repo_id, h)
+        from kestrel.recipes.hf_tools import search_datasets
 
-            def score(h: Any) -> int:
-                hay = " ".join([h.repo_id, " ".join(h.tags), h.description or ""]).lower()
-                return sum(w in hay for w in words)
-
-            hits = sorted(pool.values(), key=lambda h: (-score(h), h.repo_id))[:limit]
-            note = f"no exact match for {query!r}; results are per-word matches ranked by overlap"
-        out = [
-            {**h.model_dump(), "tags": h.tags[:8], "description": (h.description or "")[:160]}
-            for h in hits
-        ]
-        if note:
-            return json.dumps({"note": note, "results": out}, indent=1)
-        return json.dumps(out, indent=1)
+        return json.dumps(search_datasets(self.client, query, limit=limit), indent=1)
 
     def report_no_suitable_data(self, reason: str) -> str:
         """End the episode honestly when, after searching, no real openly licensed dataset
@@ -397,35 +347,15 @@ class BuilderSession:
             repo_id: Dataset repository id, e.g. 'org/name'.
             revision: Branch, tag, or commit SHA; the resolved SHA is returned (pin it).
         """
-        from kestrel.recipes import hf_discovery as hd
+        from kestrel.recipes.hf_tools import format_card_text, read_dataset_card
 
-        info = self.client.info(repo_id, revision)
-        card = self.client.card(repo_id, info.sha)
-        files = [f.model_dump() for f in info.files][:200]
-        file_notes = hd.file_flags(
-            [(f.path, f.size) for f in info.files], self.budget.max_bytes_sampled
+        data = read_dataset_card(
+            self.client,
+            repo_id,
+            revision=revision,
+            max_bytes=self.budget.max_bytes_sampled,
         )
-        head: dict[str, Any] = {
-            "repo_id": repo_id,
-            "resolved_sha": info.sha,
-            "license": info.license,
-            "gated": info.gated,
-            "card_flags": hd.card_flags(card),
-            "file_notes": file_notes,
-        }
-        if any(n.startswith("script_only") for n in file_notes):
-            conv = getattr(self.client, "convert_branch", lambda _r: None)(repo_id)
-            if conv is not None:
-                head["parquet_conversion"] = {
-                    "ref": conv.ref,
-                    "resolved_sha": conv.sha,
-                    "files": [f.model_dump() for f in conv.files][:60],
-                    "note": "Hub-generated parquet copy; sample/pin it with this SHA as the "
-                    "revision. Its own card has no license: use the license above (main "
-                    "branch).",
-                }
-        head["files"] = files
-        return json.dumps(head, indent=1) + "\n\n--- card ---\n" + card[:4000]
+        return format_card_text(data)
 
     def hf_sample_rows(self, repo_id: str, revision: str, path: str, n: int = 5) -> str:
         """Download one data file at a pinned commit and show its first rows.
@@ -436,25 +366,34 @@ class BuilderSession:
             path: File path in the repository (jsonl, json, csv, or parquet).
             n: Number of rows to show (counts against the row budget).
         """
+        from kestrel.recipes.hf_tools import format_of, sample_dataset_rows
+
         if not COMMIT_SHA.match(revision or ""):
             return f"REFUSED: revision {revision!r} is not a 40-hex commit SHA; read the card first"
-        fmt = _format_of(path)
-        if fmt is None:
+        if format_of(path) is None:
             return f"ERROR: unsupported file type {path!r} (jsonl, json, csv, parquet)"
         n = max(0, int(n))
         if self.rows_sampled + n > self.budget.max_rows_sampled:
             return f"REFUSED: row budget ({self.budget.max_rows_sampled}) would be exceeded"
-        file = self._download(repo_id, revision, path)
-        rows = read_rows(file, fmt)
+        payload, file = sample_dataset_rows(
+            self.client,
+            repo_id,
+            revision,
+            path,
+            cache_dir=self.cache_dir,
+            n=n,
+            max_bytes=self.budget.max_bytes_sampled,
+            downloader=self._download,
+        )
         self.rows_sampled += n
         name = _safe_name(repo_id, path)
         self.inputs[name] = file
         return json.dumps(
             {
-                "total_rows": len(rows),
-                "columns": sorted(rows[0]) if rows else [],
+                "total_rows": payload["total_rows"],
+                "columns": payload["columns"],
                 "sandbox_input_name": name,
-                "rows": rows[:n],
+                "rows": payload["rows"],
             },
             indent=1,
             default=str,
@@ -614,18 +553,6 @@ class _BudgetedClient:
         return getattr(self.s.client, item)
 
 
-def _format_of(path: str) -> RowFormat | None:
-    for ext, fmt in (
-        (".jsonl", RowFormat.JSONL),
-        (".json", RowFormat.JSON),
-        (".csv", RowFormat.CSV),
-        (".parquet", RowFormat.PARQUET),
-    ):
-        if path.endswith(ext):
-            return fmt
-    return None
-
-
 RECIPE_GUIDE = """Recipe format (YAML, schema kestrel.recipe/v1). Submit it with submit_recipe.
 Prefer purely declarative recipes (filter steps + map + grader). A `python` step is only for
 transformations that filters cannot express; avoid it otherwise.
@@ -682,6 +609,12 @@ shows them, including nested fields like context.contexts)."""
 
 
 def initial_prompt(session: BuilderSession) -> str:
+    if session.task_brief is not None:
+        return session.task_brief + (
+            "\n\nUse hf_discover or hf_search, hf_read_card, and hf_sample_rows to inspect "
+            "candidates. Submit YAML via submit_recipe or explain why no source fits via "
+            "report_no_suitable_data."
+        )
     req = session.request
     return (
         "You build an evaluation for a scientist's agent from real, openly licensed datasets "

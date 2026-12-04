@@ -56,6 +56,8 @@ class Availability:
 
 
 # Names that must never appear on a DesignContext (agent behaviour / validation signals).
+DEFAULT_LICENSE_ALLOWLIST: frozenset[str] = frozenset({"CC0-1.0", "CC-BY-4.0", "MIT", "Apache-2.0"})
+
 FORBIDDEN_CONTEXT_FIELDS = frozenset(
     {
         "agent",
@@ -81,9 +83,7 @@ class DesignContext:
     imports_dir: Path | None = None
     seed: int = 0
     allow_paid_api: bool = False
-    license_allowlist: frozenset[str] = field(
-        default_factory=lambda: frozenset({"CC0-1.0", "CC-BY-4.0", "MIT", "Apache-2.0"})
-    )
+    license_allowlist: frozenset[str] = field(default_factory=lambda: DEFAULT_LICENSE_ALLOWLIST)
 
     def __post_init__(self) -> None:
         bad = {f.name for f in fields(self)} & FORBIDDEN_CONTEXT_FIELDS

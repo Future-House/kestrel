@@ -600,6 +600,36 @@ scores must be reported separately from real held-out benchmarks because passing
 controls does not establish real-world validity. See `src/kestrel/examples/synthetic_example.py`
 for a standalone offline example.
 
+### Coding-agent designer CLI tools and development feedback
+
+External coding agents can call the same deterministic Hub discovery, SHA-pinned sampling, and
+recipe-verification functions used by `KestrelBuilderDesigner`, without installing LDP or Aviary:
+
+```sh
+kestrel designers skill --out SKILL.md
+kestrel hf discover --request request.yaml --limit 15
+kestrel hf card owner/dataset --revision main
+kestrel hf sample owner/dataset <40-hex-sha> data/train.parquet --n 5
+kestrel recipe check draft.yaml --json --locked-out locked.yaml
+```
+
+All `kestrel hf` and `kestrel recipe check` commands support `--hf-fixture <dir>` for offline
+verification against recorded snapshots. `recipe check` validates, locks, dry-replays, and reports
+structured verifier diagnostics without writing approvals; the operator still replays and gates the
+artifact of record. When an `exact_match` task declares `options` or `options_field`, at least one
+replayed option must earn credit under the grader's normalization and aliases. If the prompt asks
+for letters, declare the letters as options and use letter references; `exact_match` does not
+translate a choice position into a letter.
+
+To share development-only results with an external proposer without exposing held-out cases,
+held-out variants, raw responses, or metric `evidence` payloads, export a `kestrel.dev_feedback/v1`
+packet:
+
+```sh
+kestrel runs feedback <run_id_or_dir> --out dev_feedback.json
+kestrel schema dev-feedback
+```
+
 ## Run an agent
 
 For a local run, supply a runnable artifact. Use `--agent toy` for the

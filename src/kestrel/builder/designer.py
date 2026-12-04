@@ -75,8 +75,10 @@ class KestrelBuilderDesigner(EvalDesigner):
         sandbox=None,
         budget: BuilderBudget | None = None,
         meter=None,
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         max_tokens_per_call: int = 4096,
+        max_model_retries: int | None = None,
+        task_brief: str | None = None,
     ):
         self.model = model
         self.judge_model = judge_model
@@ -86,7 +88,10 @@ class KestrelBuilderDesigner(EvalDesigner):
         self.sandbox = sandbox
         self.budget = budget or BuilderBudget()
         self.meter = meter
+        self.task_brief = task_brief
         self.sampling = {"temperature": temperature, "max_tokens_per_call": max_tokens_per_call}
+        if max_model_retries is not None:
+            self.sampling["max_model_retries"] = max_model_retries
         self.info = DesignerInfo(
             name="kestrel-builder",
             version=BUILDER_VERSION,
@@ -144,6 +149,7 @@ class KestrelBuilderDesigner(EvalDesigner):
             self.model,
             temperature=self.sampling["temperature"],
             max_tokens=self.sampling["max_tokens_per_call"],
+            max_model_retries=self.sampling.get("max_model_retries"),
         )
 
     def design(self, request: DesignRequest, ctx: DesignContext) -> EvaluationArtifact:
@@ -177,6 +183,7 @@ class KestrelBuilderDesigner(EvalDesigner):
             budget=self.budget,
             meter=meter,
             generator_model=self.model,
+            task_brief=self.task_brief,
         )
         t0 = time.perf_counter()
         env = BuilderEnv(session)

@@ -131,9 +131,14 @@ provenance, deterministic grades, mutation testing, suite execution, and review 
 install requires neither an agent framework nor a model client. The `[builder]` extra provides
 LDP/Aviary as the optional default for researchers who need a designer.
 
-- An **external designer** can submit a `kestrel.recipe/v1` file for operator-controlled locking,
-  replay, and review. `kestrel bench` can load the resulting artifact through `recipe-import`.
-  A trusted in-process designer can implement `EvalDesigner` and supply a registry to `run_bench`.
+- An **external designer** can use the shared deterministic Hub and verifier CLI tools
+  (`kestrel hf discover|search|card|sample`, `kestrel recipe check --json`, and the portable skill
+  from `kestrel designers skill`) to draft a `kestrel.recipe/v1` file for operator-controlled
+  locking, replay, and review. `kestrel bench` loads the resulting artifact through `recipe-import`.
+  External proposers inspecting development runs should read only a `kestrel.dev_feedback/v1`
+  projection (`kestrel runs feedback`), which omits held-out cases, held-out variants, raw agent
+  outputs, and raw metric `evidence` payloads. A trusted in-process designer can implement
+  `EvalDesigner` and supply a registry to `run_bench`.
 - An **external AUT** keeps its existing harness and connects through `AgentUnderTest`; the
   runner passes `TaskInput` and receives `AgentResponse`. The projection omits the reference
   and grader fields but does not isolate the agent's process or workspace.
@@ -181,9 +186,10 @@ The [offline comparison](usage.md#offline-prompt-improvement-with-gepa) uses pin
 `HandoffManifest`. It retains original metrics, run records, and candidate history. There is no
 new pipeline format or optimizer worker. Real confirmation requires separately controlled
 inputs, graders, and execution. Restricting the adapter's case map is an interface boundary,
-not filesystem isolation. An [offline split probe](integration-experiments.md#offline-probes)
-found held-out variant exposure in `kestrel bench`, so a dev split flag alone is insufficient
-to protect reserved assets.
+not filesystem isolation. `kestrel bench run --split dev` now filters execution, `run.json`, and `inputs/variants/` snapshots
+to development variants only, and `kestrel runs feedback` exports a dev-only `kestrel.dev_feedback/v1`
+packet. These are interface boundaries rather than filesystem isolation; keep confirmatory suites
+in a separately permissioned workspace.
 
 ### Closed-loop readiness
 
