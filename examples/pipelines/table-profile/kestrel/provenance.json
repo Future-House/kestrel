@@ -35,6 +35,42 @@
       "path": "stages/profile-table.md",
       "before": "sha256:7a4f524aaa0c027a0b1dc3434b99a64e249153121adace8fb701754b3bd9ca92",
       "after": "sha256:e32afb213f193528c04f09810e2a656cab0fcbe3cfd54fab7d66c1ebede60dde"
+    },
+    {
+      "utc": "2026-12-06T23:38:32Z",
+      "path": "checks/kestrel.verify.json",
+      "before": null,
+      "after": "sha256:f1803ba45aa7c4b49ddb7e0f4ce4186c90de9f413c47a1e3693a4fccb7de4cd1"
+    },
+    {
+      "utc": "2026-12-06T23:38:32Z",
+      "path": "checks/review-evidence.json",
+      "before": null,
+      "after": "sha256:202199ce355821b614b4830556bfea10f803572381f11e4fba870c04fe6780b6"
+    },
+    {
+      "utc": "2026-12-06T23:38:32Z",
+      "path": "checks/review-rubric.json",
+      "before": null,
+      "after": "sha256:1a73375fe1f10979aeb2dfa5c3507704e29117028ca06b048bca3b2403c0c9b7"
+    },
+    {
+      "utc": "2026-12-06T23:38:32Z",
+      "path": "scripts/check_profile.py",
+      "before": "sha256:9b9e53596afbcee175aa015b3f992f642cb0fa2efe074d72e38ec1bd4b903816",
+      "after": "sha256:17c534263174404bf37ceb3b8d732ed2f01b28d4ade8992973257db5287e218f"
+    },
+    {
+      "utc": "2026-12-06T23:38:32Z",
+      "path": "scripts/table_verifiers.py",
+      "before": null,
+      "after": "sha256:ea1399e489bf16b81249739d23432438ca20b977e0b954885a656f7a70a521e5"
+    },
+    {
+      "utc": "2026-12-06T23:38:32Z",
+      "path": "scripts/table_workflow.py",
+      "before": null,
+      "after": "sha256:e14effe0211ea57146ad97a736cba80394b40808e95d04e78e4fb5534dac54e4"
     }
   ]
 }

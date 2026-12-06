@@ -8,7 +8,8 @@ stages:
 - stage_id: profile-table
   description: Profile each column of the table. A person can check the output with
     `python files/scripts/check_profile.py files/data/measurements.csv column_profile.json`,
-    which needs only the Python standard library.
+    which needs only the Python standard library. The portable `profile` command in
+    `files/scripts/table_workflow.py` writes the same JSON format.
   instructions:
   - stages/profile-table.md
   parameters: []
@@ -19,7 +20,9 @@ stages:
   produces:
   - column_profile.json
 - stage_id: write-summary
-  description: Describe the profile in plain language.
+  description: Describe the profile in plain language. Run `python files/scripts/table_workflow.py
+    summary column_profile.json summary.md` to produce the deterministic example output,
+    and repeat with `check-summary` to check it.
   instructions:
   - stages/write-summary.md
   parameters: []
@@ -31,6 +34,11 @@ stages:
   - summary.md
 include:
 - scripts/check_profile.py
+- scripts/table_workflow.py
+- scripts/table_verifiers.py
+- checks/kestrel.verify.json
+- checks/review-evidence.json
+- checks/review-rubric.json
 requirements:
   services: []
   packages: []
@@ -39,12 +47,27 @@ requirements:
   - Python 3 to run the optional check script
   data: []
 files:
+- path: checks/kestrel.verify.json
+  sha256: sha256:f1803ba45aa7c4b49ddb7e0f4ce4186c90de9f413c47a1e3693a4fccb7de4cd1
+  bytes: 752
+- path: checks/review-evidence.json
+  sha256: sha256:202199ce355821b614b4830556bfea10f803572381f11e4fba870c04fe6780b6
+  bytes: 321
+- path: checks/review-rubric.json
+  sha256: sha256:1a73375fe1f10979aeb2dfa5c3507704e29117028ca06b048bca3b2403c0c9b7
+  bytes: 480
 - path: data/measurements.csv
   sha256: sha256:d287324521e00f0293357af1db62f2b7bc5451ac44ea0a5560013429b5da1e07
   bytes: 114
 - path: scripts/check_profile.py
-  sha256: sha256:9b9e53596afbcee175aa015b3f992f642cb0fa2efe074d72e38ec1bd4b903816
-  bytes: 1382
+  sha256: sha256:17c534263174404bf37ceb3b8d732ed2f01b28d4ade8992973257db5287e218f
+  bytes: 1530
+- path: scripts/table_verifiers.py
+  sha256: sha256:ea1399e489bf16b81249739d23432438ca20b977e0b954885a656f7a70a521e5
+  bytes: 757
+- path: scripts/table_workflow.py
+  sha256: sha256:e14effe0211ea57146ad97a736cba80394b40808e95d04e78e4fb5534dac54e4
+  bytes: 1879
 - path: stages/profile-table.md
   sha256: sha256:e32afb213f193528c04f09810e2a656cab0fcbe3cfd54fab7d66c1ebede60dde
   bytes: 568

@@ -2480,6 +2480,30 @@ def _build_cli_stage_executor(
     )
 
 
+@pipeline_app.command("handoff-report")
+def pipeline_handoff_report(
+    receipt: Annotated[Path, typer.Argument(help="Consumer stage_run.json.")],
+    name: Annotated[str, typer.Argument(help="Consumed artifact name.")],
+    audit: Annotated[
+        Path | None, typer.Option(help="Saved audit JSON in its project root.")
+    ] = None,
+    review_submission: Annotated[
+        str | None, typer.Option(help="Stored human review submission ID.")
+    ] = None,
+    runs_dir: Path = Path(RUNS_DIR),
+) -> None:
+    """Report version linkage for one supplied Python handoff without gating advancement."""
+    from kestrel.pipelines.handoff_report import handoff_report
+
+    try:
+        result = handoff_report(
+            receipt, name, audit_path=audit, review_submission=review_submission, runs_dir=runs_dir
+        )
+        typer.echo(json.dumps(result, indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        _pipeline_fail(exc)
+
+
 @pipeline_app.command("run-stage")
 def pipeline_run_stage(
     package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],

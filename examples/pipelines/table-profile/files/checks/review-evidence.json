@@ -1,0 +1,10 @@
+{
+  "stage_outputs": [
+    {
+      "path": "upstream/handoffs/profile-table/column_profile.json",
+      "label": "Column profile",
+      "context": "Compare the profile to the measurement table before summarizing it.",
+      "inputs": [{"path": "pkg/files/data/measurements.csv", "label": "Synthetic table"}]
+    }
+  ]
+}

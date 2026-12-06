@@ -16,8 +16,10 @@ import json
 import shutil
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -191,6 +193,12 @@ StageExecutorFactory = Callable[
 StageExecutor = AgentUnderTest | PythonStageExecutor | StageExecutorFactory | str
 
 
+class SuppliedHandoff(StrictModel):
+    producer_stage: str
+    manifest_path: str
+    artifact_path: str
+
+
 class StageRunRecord(StrictModel):
     """Structured receipt for one executed or skipped pipeline stage."""
 
@@ -210,6 +218,10 @@ class StageRunRecord(StrictModel):
     upstream_handoffs: dict[str, str] = Field(
         default_factory=dict,
         description="Consumed upstream stage_id -> sha256 of its handoff.json.",
+    )
+    supplied_handoffs: dict[str, SuppliedHandoff] = Field(
+        default_factory=dict,
+        description="Frozen sources of verified temporary copies passed to a Python executor.",
     )
     log_dir: str | None = None
     freeze_dir: str | None = None
@@ -505,9 +517,7 @@ def run_pipeline_stage(
         handoffs=handoff_dirs,
         extra_inputs=extra_inputs,
     )
-    upstream_digests = {
-        sid: sha256_file(hdir / HANDOFF_FILENAME) for sid, hdir in sorted(handoff_dirs.items())
-    }
+    upstream_digests = stage_task.upstream_handoffs
 
     out_root = Path(output_dir).resolve()
     log_dir = out_root / stage_id / "log"
@@ -597,6 +607,7 @@ def run_pipeline_stage(
     provenance: dict[str, JsonValue] = {}
     session_id: str | None = None
     producer = "kestrel"
+    supplied: dict[str, SuppliedHandoff] = {}
 
     if resolved is None:
         assert saved is not None
@@ -633,18 +644,40 @@ def run_pipeline_stage(
             "executor_version": resolved.version,
             "stage_kind": "python",
         }
-        ctx = StageContext(
-            pipeline_id=manifest.pipeline_id,
-            stage_id=stage_id,
-            run_id=rid,
-            params=params_dict,
-            inputs=_stage_attachment_paths(stage_task),
-            input_checksums=dict(stage_task.input_checksums),
-            output_dir=log_dir,
-            produces=tuple(stage.produces),
-        )
         try:
-            response, usage = resolved.execute(ctx)
+            with ExitStack() as stack:
+                inputs = _stage_attachment_paths(stage_task)
+                staged = {}
+                if stage.consumes:
+                    workspace = Path(stack.enter_context(
+                        TemporaryDirectory(prefix="kestrel-input-")
+                    ))
+                    for item in stage.consumes:
+                        source = inputs[item.name]
+                        copy = workspace / item.name
+                        shutil.copyfile(source, copy)
+                        if sha256_file(copy) != stage_task.input_checksums[item.name]:
+                            raise PipelineError(
+                                f"handoff input {item.name!r} changed before staging"
+                            )
+                        inputs[item.name] = copy
+                        staged[item.name] = SuppliedHandoff(
+                            producer_stage=item.stage,
+                            manifest_path=str(handoff_dirs[item.stage] / HANDOFF_FILENAME),
+                            artifact_path=str(source),
+                        )
+                ctx = StageContext(
+                    pipeline_id=manifest.pipeline_id,
+                    stage_id=stage_id,
+                    run_id=rid,
+                    params=params_dict,
+                    inputs=inputs,
+                    input_checksums=dict(stage_task.input_checksums),
+                    output_dir=log_dir,
+                    produces=tuple(stage.produces),
+                )
+                supplied = staged
+                response, usage = resolved.execute(ctx)
         except Exception as exc:
             status = "failed"
             error = f"{type(exc).__name__}: {exc}"
@@ -764,6 +797,7 @@ def run_pipeline_stage(
         parameters=params_dict,
         input_checksums=dict(stage_task.input_checksums),
         upstream_handoffs=upstream_digests,
+        supplied_handoffs=supplied,
         log_dir=str(log_dir),
         freeze_dir=str(handoff_path.parent) if handoff_path is not None else None,
         handoff_path=str(handoff_path) if handoff_path is not None else None,

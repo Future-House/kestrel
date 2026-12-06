@@ -340,6 +340,71 @@ def test_kosmos_stage_to_python_stage_chain_and_checkpoint_replay(tmp_path: Path
     )
 
 
+def test_python_handoff_isolated_from_source_replacement(tmp_path: Path) -> None:
+    pkg = _make_package(tmp_path)
+    extra = tmp_path / "case.json"
+    extra.write_text("{}")
+    params = {"CASE_ID": "case-01"}
+    upstream = run_pipeline_stage(
+        pkg, "extract", executor=PythonStageExecutor(lambda _: _stage1_entries()),
+        output_dir=tmp_path / "upstream", params=params, extra_inputs={"case_input.json": extra},
+    )
+    frozen = Path(upstream.freeze_dir)
+    source = frozen / "stage1_out.json"
+    a = source.read_bytes()
+    staged = []
+
+    def transform(ctx):
+        source.write_text('{"items": [9]}')
+        staged.append(ctx.inputs["stage1_out.json"])
+        return _python_transform(ctx)
+
+    downstream = run_pipeline_stage(
+        pkg, "transform", executor=PythonStageExecutor(transform),
+        output_dir=tmp_path / "downstream", params=params, handoffs={"extract": frozen},
+    )
+    assert downstream.status == "completed"
+    actual = json.loads((Path(downstream.freeze_dir) / "stage2_out.json").read_bytes())
+    assert actual == {"case": "case-01", "sum": 6, "n": 3}
+    assert not staged[0].exists()
+    assert downstream.supplied_handoffs["stage1_out.json"].artifact_path == str(source)
+
+    source.write_bytes(a)
+    retry = tmp_path / "retry"
+
+    def interrupted(ctx):
+        staged.append(ctx.inputs["stage1_out.json"])
+        assert staged[-1].read_bytes() == a
+        raise KeyboardInterrupt
+
+    def run(executor):
+        return run_pipeline_stage(
+            pkg, "transform", executor=executor, output_dir=retry,
+            params=params, handoffs={"extract": frozen},
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        run(PythonStageExecutor(interrupted))
+    assert not staged[-1].exists()
+    assert not list(retry.rglob("stage_run.json"))
+    assert not (retry / "handoffs").exists()
+    assert run(PythonStageExecutor(_python_transform)).status == "completed"
+    assert len(list(retry.rglob("stage_run.json"))) == 1
+    assert len(list(retry.rglob(HANDOFF_FILENAME))) == 1
+
+    retry = tmp_path / "changed-before-staging"
+
+    def change_during_setup(*_):
+        source.write_text('{"items": [9]}')
+        return PythonStageExecutor(lambda _: pytest.fail("changed bytes were supplied"))
+
+    rejected = run(change_during_setup)
+    assert rejected.status == "failed"
+    assert "changed before staging" in rejected.error
+    assert rejected.supplied_handoffs == {}
+    assert not (retry / "handoffs").exists()
+
+
 def test_pipeline_recovery_cli_exposes_resume_and_finalize() -> None:
     result = CliRunner().invoke(app, ["pipeline", "run-stage", "--help"])
     assert result.exit_code == 0

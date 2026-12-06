@@ -140,6 +140,111 @@ same parameters and upstream handoffs for both arms. Save both manifests with th
 and compare under the registered grading and resource rules. Keep reserved inputs and grades
 outside the candidate workspace.
 
+## Inspect and replay a reviewed handoff
+
+For a local Python consumer, `run-stage` and `run` copy consumed handoff files into a private
+temporary directory and verify each copy against the compiled checksum before supplying its
+path to the executor. Bundled and runtime inputs are unchanged. The stage receipt records the
+frozen source in `supplied_handoffs`, the bytes in `input_checksums`, and the digest of the
+manifest that declared them in `upstream_handoffs`. The temporary copies are removed when
+execution unwinds; a hard kill can leave files in the system temporary directory. Keep the
+native freeze and use a fresh output directory for each attempt because a later run at the
+same path can replace the frozen bytes. A supplied copy does not establish that the callable
+read it, read all of it, or used it correctly. This evidence is not available for agent
+executors or older stage receipts.
+
+`kestrel pipeline handoff-report CONSUMER_STAGE_RUN_JSON ARTIFACT_NAME` reports one supplied
+input. `artifact.frozen_bytes_status` and `artifact.manifest_status` check whether the original
+references still match on disk; `supplied` and `confirmed_read` describe the execution evidence,
+not the current files. Pass `--audit AUDIT_JSON` to join `kestrel audit --json` findings by path
+and checksum. Save the audit JSON in its verification manifest's directory so relative evidence
+paths resolve correctly. For each finding, use its `status` only for the version identified by
+`version_status`. A matching finding may still be `failed`, `unverified`, or `error`.
+
+To review a pipeline output with the `review` extra, use `review export pipeline:RELATIVE_RECEIPT`
+with `--runs-dir` and an evidence selection containing `stage_outputs`. The receipt must be a
+completed `stage_run.json` under `--runs-dir`, and each selected output must match its receipt
+when exported and when the workbook is imported. Pass `--review-submission ID --runs-dir DIR`
+to `handoff-report` to compare a saved human submission with the supplied version. `matching`
+means the selected file was the primary artifact of a response and its stored digest matches;
+`different_version` means the response was about the same path with different bytes. `missing`
+means no submission was selected, or the selected submission has no response on that output.
+The report includes the original item snapshot, including any reviewed input files, but matching
+the primary artifact does not validate companion evidence, the judgment, or reviewer independence.
+The report does not search the review store, restore missing bytes, or block advancement.
+If the frozen path was reused, recover and verify the older bytes before repeating a check
+or rerunning a stage. An explicitly exported review ZIP can contain a copy of its evidence.
+
+### Run the table-profile example
+
+Run from the repository root with Kestrel and its `review` extra installed. The comparison uses
+one frozen `column_profile.json` for both summary runs. The same standard-library checker tests
+column order, missing counts, and ranges. Compare its verdicts separately from `cost_usd`,
+`total_tokens`, and `elapsed_seconds` in the consumer receipts. The local elapsed measurement
+covers the Python callable and writing its returned outputs, excluding input staging and the
+freeze.
+
+```bash
+WORK=$(mktemp -d)
+kestrel pipeline export examples/pipelines/table-profile "$WORK/pkg"
+cd "$WORK"
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$PWD/pkg/files/scripts"
+cp pkg/files/checks/kestrel.verify.json .
+kestrel pipeline run-stage pkg profile-table --output-dir upstream \
+  --executor python:table_workflow:profile_stage
+kestrel audit kestrel.verify.json --registry table_verifiers:REGISTRY --json > audit.json
+kestrel review export pipeline:upstream/profile-table/log/stage_run.json --runs-dir . \
+  --rubric pkg/files/checks/review-rubric.json \
+  --evidence pkg/files/checks/review-evidence.json --out review.zip
+```
+
+Extract `review.xlsx` from `review.zip`. Check the packaged profile against the CSV, fill in the
+reviewer, date, score, and comment, then preview and confirm the import. Use the returned
+`submission_id` as `REVIEW_ID` below.
+
+```bash
+kestrel review import review.xlsx --runs-dir .
+kestrel review import review.xlsx --runs-dir . --confirm "$CONFIRMATION"
+```
+
+Prepare a baseline that reads the wrong missing-count key, then fix only that key in a copy. Both
+runs consume the original frozen profile, and only `write-summary` runs again.
+
+```bash
+kestrel pipeline export pkg baseline-pkg
+python - <<'PY'
+from pathlib import Path
+path = Path("baseline-pkg/files/scripts/table_workflow.py")
+path.write_text(path.read_text().replace('MISSING_COUNT_KEY = "n_missing"',
+                                         'MISSING_COUNT_KEY = "missing"'))
+PY
+kestrel pipeline pin baseline-pkg
+PYTHONPATH="$PWD/baseline-pkg/files/scripts" kestrel pipeline run-stage baseline-pkg write-summary \
+  --output-dir baseline --handoff profile-table=upstream/handoffs/profile-table \
+  --executor python:table_workflow:summary_stage
+kestrel pipeline export baseline-pkg candidate-pkg
+cp pkg/files/scripts/table_workflow.py candidate-pkg/files/scripts/table_workflow.py
+kestrel pipeline pin candidate-pkg
+PYTHONPATH="$PWD/candidate-pkg/files/scripts" kestrel pipeline run-stage candidate-pkg write-summary \
+  --output-dir candidate --handoff profile-table=upstream/handoffs/profile-table \
+  --executor python:table_workflow:summary_stage
+PROFILE=upstream/handoffs/profile-table/column_profile.json
+python pkg/files/scripts/table_workflow.py check-summary "$PROFILE" baseline/handoffs/write-summary/summary.md
+python pkg/files/scripts/table_workflow.py check-summary "$PROFILE" candidate/handoffs/write-summary/summary.md
+kestrel pipeline handoff-report baseline/write-summary/log/stage_run.json column_profile.json \
+  --audit audit.json --review-submission "$REVIEW_ID" --runs-dir . > baseline-handoff.json
+```
+
+The baseline check exits 1 because it reports zero missing values for `temperature_c` and `ph`;
+the candidate check exits 0. The report links the passing table check and the review to the
+profile supplied to the baseline, which isolates the discrepancy to the summary in this example.
+The native freeze, stage receipt, audit JSON, and review export already contain the checksums for
+a manual join. The report makes the join explicit, including when the same path was later reused.
+`tests/test_reviewed_handoff.py` exercises that replacement with identical faulty summary text:
+the new profile fails its table check, the summary is faithful to the new profile, and the old
+review still applies only to the old profile.
+
 ## Kosmos stage tasks
 
 ```bash

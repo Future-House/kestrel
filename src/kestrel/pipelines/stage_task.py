@@ -13,9 +13,10 @@ from pathlib import Path
 
 from pydantic import Field
 
+from kestrel.api.files import sha256_bytes
 from kestrel.models import TaskInput
 from kestrel.models.common import StrictModel
-from kestrel.models.handoff import load_handoff
+from kestrel.models.handoff import HandoffManifest
 from kestrel.pipelines.package import FILES_DIR, PipelineError, _safe_name, require_valid
 from kestrel.stages.promote import HANDOFF_FILENAME, sha256_file
 
@@ -25,19 +26,13 @@ class StageTask(StrictModel):
     stage_id: str
     task: TaskInput
     input_checksums: dict[str, str] = Field(
-        description="Attachment name -> sha256 for every file given to the stage."
+        description="Attachment name -> sha256 verified during task compilation."
     )
+    upstream_handoffs: dict[str, str] = Field(default_factory=dict)
 
 
-def _handoff_file(stage: str, directory: Path, name: str) -> tuple[Path, str]:
-    directory = Path(directory).resolve()
-    manifest = load_handoff(directory / HANDOFF_FILENAME)
-    if manifest.stage_id != stage:
-        raise PipelineError(
-            f"{directory}/{HANDOFF_FILENAME} is for stage {manifest.stage_id!r}, not {stage!r}"
-        )
-    if manifest.n_pending:
-        raise PipelineError(f"stage {stage!r} handoff has {manifest.n_pending} pending items")
+def _handoff_file(directory: Path, manifest: HandoffManifest, name: str) -> tuple[Path, str]:
+    stage = manifest.stage_id
     out = next((o for o in manifest.outputs if o.name == name), None)
     if out is None or not out.sha256:
         raise PipelineError(f"stage {stage!r} handoff does not pin {name!r}")
@@ -74,7 +69,7 @@ def build_stage_task(
     manifest = require_valid(pkg)
     stage = manifest.stage(stage_id)
     params = dict(params or {})
-    handoffs = dict(handoffs or {})
+    handoffs = {sid: Path(directory).resolve() for sid, directory in (handoffs or {}).items()}
     runtime = {str(k): Path(v) for k, v in (extra_inputs or {}).items()}
 
     declared = {p.name for p in stage.parameters}
@@ -126,12 +121,24 @@ def build_stage_task(
             )
         attachments.append({"path": str(path), "name": safe})
         checksums[safe] = digest
+    upstream = {}
+    upstream_digests = {}
+    for sid, directory in sorted(handoffs.items()):
+        path = directory / HANDOFF_FILENAME
+        raw = path.read_bytes()
+        frozen = HandoffManifest.model_validate_json(raw)
+        if frozen.stage_id != sid:
+            raise PipelineError(f"{path} is for stage {frozen.stage_id!r}, not {sid!r}")
+        if frozen.n_pending:
+            raise PipelineError(f"stage {sid!r} handoff has {frozen.n_pending} pending items")
+        upstream[sid] = frozen
+        upstream_digests[sid] = sha256_bytes(raw)
     for c in stage.consumes:
         if c.name in checksums:
             raise PipelineError(
                 f"stage {stage_id!r}: consumed output {c.name!r} collides with an input"
             )
-        path, digest = _handoff_file(c.stage, handoffs[c.stage], c.name)
+        path, digest = _handoff_file(handoffs[c.stage], upstream[c.stage], c.name)
         attachments.append({"path": str(path), "name": c.name})
         checksums[c.name] = digest
 
@@ -146,4 +153,5 @@ def build_stage_task(
         stage_id=stage_id,
         task=task,
         input_checksums=checksums,
+        upstream_handoffs=upstream_digests,
     )

@@ -1,0 +1,26 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Check the supplied column profile against the synthetic measurement table.",
+  "protocol": {
+    "id": "table-profile-correspondence",
+    "version": 1,
+    "requirements": [
+      {
+        "id": "matches-table",
+        "obligation": "The profile must preserve row count, column order, missing counts, and numeric ranges.",
+        "applies_to": "column-profile",
+        "verifier": "table_profile/v1"
+      }
+    ]
+  },
+  "subjects": [
+    {
+      "id": "profile-table-output",
+      "kind": "column-profile",
+      "evidence": {
+        "table": "pkg/files/data/measurements.csv",
+        "profile": "upstream/handoffs/profile-table/column_profile.json"
+      }
+    }
+  ]
+}

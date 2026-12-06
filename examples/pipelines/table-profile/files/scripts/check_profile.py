@@ -9,10 +9,10 @@ import json
 import sys
 
 
-def expected_profile(csv_path):
-    with open(csv_path, newline="", encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-        fields = list(rows[0].keys()) if rows else []
+def profile_table(stream):
+    reader = csv.DictReader(stream)
+    rows = list(reader)
+    fields = list(rows[0]) if rows else []
     columns = {}
     for name in fields:
         values = [r[name] for r in rows if r[name] != ""]
@@ -28,6 +28,15 @@ def expected_profile(csv_path):
     return {"n_rows": len(rows), "columns": columns}
 
 
+def expected_profile(csv_path):
+    with open(csv_path, newline="", encoding="utf-8") as stream:
+        return profile_table(stream)
+
+
+def matches_profile(want, got):
+    return got == want and list(got["columns"]) == list(want["columns"])
+
+
 def main(argv):
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)
@@ -35,7 +44,7 @@ def main(argv):
     want = expected_profile(argv[1])
     with open(argv[2], encoding="utf-8") as fh:
         got = json.load(fh)
-    if got != want or list(got.get("columns", {})) != list(want["columns"]):
+    if not matches_profile(want, got):
         print("profile differs from the table", file=sys.stderr)
         return 1
     print("profile matches the table")

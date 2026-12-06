@@ -1,0 +1,15 @@
+{
+  "study_id": "table-profile-example",
+  "version": "v1",
+  "status": "approved",
+  "approved_by": "table-profile example",
+  "criteria": [
+    {
+      "id": "correspondence",
+      "instructions": "Compare row count, column order, missing counts, and ranges with the supplied CSV. Explain any discrepancy or cite one spot check.",
+      "scale": {"0": "At least one value differs", "1": "Values match"},
+      "scale_type": "ordinal",
+      "require_comment": true
+    }
+  ]
+}

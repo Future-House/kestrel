@@ -8,7 +8,7 @@ This directory holds the instructions and files for this pipeline. Run the stage
 
 ### 1. `profile-table`
 
-Profile each column of the table. A person can check the output with `python files/scripts/check_profile.py files/data/measurements.csv column_profile.json`, which needs only the Python standard library.
+Profile each column of the table. A person can check the output with `python files/scripts/check_profile.py files/data/measurements.csv column_profile.json`, which needs only the Python standard library. The portable `profile` command in `files/scripts/table_workflow.py` writes the same JSON format.
 
 - Instructions (send as one message, in this order): `files/stages/profile-table.md`
 - Input `measurements.csv`: `files/data/measurements.csv`
@@ -16,7 +16,7 @@ Profile each column of the table. A person can check the output with `python fil
 
 ### 2. `write-summary`
 
-Describe the profile in plain language.
+Describe the profile in plain language. Run `python files/scripts/table_workflow.py summary column_profile.json summary.md` to produce the deterministic example output, and repeat with `check-summary` to check it.
 
 - Instructions (send as one message, in this order): `files/stages/write-summary.md`
 - Input `column_profile.json`: output of stage `profile-table`
@@ -25,6 +25,11 @@ Describe the profile in plain language.
 ## Supporting files
 
 - `files/scripts/check_profile.py`
+- `files/scripts/table_workflow.py`
+- `files/scripts/table_verifiers.py`
+- `files/checks/kestrel.verify.json`
+- `files/checks/review-evidence.json`
+- `files/checks/review-rubric.json`
 
 Scripts are copied for reference and optional use. Read one before running it.
 

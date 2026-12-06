@@ -348,7 +348,20 @@ def collect(
             return artifact, snapshot, original.parent
         return _record(root, original, EvaluationArtifact), original, None
 
-    if run_id.startswith("batch:"):
+    pipeline_pins = None
+    if run_id.startswith("pipeline:"):
+        from kestrel.pipelines.stage_runner import STAGE_RUN_SCHEMA_VERSION, StageRunRecord
+
+        receipt = _record(store.root, Path(run_id.removeprefix("pipeline:")), StageRunRecord)
+        if (receipt is None or receipt.schema_version != STAGE_RUN_SCHEMA_VERSION
+                or receipt.status != "completed" or receipt.freeze_dir is None):
+            raise ReviewError("expected a completed pipeline stage receipt under --runs-dir")
+        if not selection.stage_outputs or selection.final_outputs or override:
+            raise ReviewError("select explicit stage_outputs for a pipeline review")
+        pipeline_pins = {
+            Path(receipt.freeze_dir) / name: sha for name, sha in receipt.output_checksums.items()
+        }
+    elif run_id.startswith("batch:"):
         matches = [
             (r, path, item, result)
             for r in roots
@@ -437,6 +450,13 @@ def collect(
                 if size + file_bytes > MAX_EVIDENCE:
                     raise ReviewError("selected run exceeds the review evidence limit")
                 files.append(EvidenceFile(artifact.label, source, data))
+            if pipeline_pins is not None and (
+                files[0].data is None
+                or sha256_bytes(files[0].data) != pipeline_pins.get(store.root / output.path)
+            ):
+                raise ReviewError(
+                    f"selected output {output.path!r} does not match the stage receipt"
+                )
             add(
                 Item(
                     f"{scope}:{output.path}",

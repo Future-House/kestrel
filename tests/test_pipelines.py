@@ -349,6 +349,19 @@ def test_export_demo_and_run_without_kestrel(tmp_path: Path) -> None:
     out.write_text(json.dumps(profile), encoding="utf-8")
     assert subprocess.run(cmd, cwd=dest, capture_output=True).returncode == 1
 
+    # Disable site imports and environment settings but keep the portable script directory.
+    workflow = [sys.executable, "-E", "-S", "files/scripts/table_workflow.py"]
+    summary = tmp_path / "summary.md"
+    for args in (
+        ["profile", "files/data/measurements.csv", str(out)],
+        ["summary", str(out), str(summary)],
+        ["check-summary", str(out), str(summary)],
+    ):
+        subprocess.run(workflow + args, cwd=dest, capture_output=True, check=True)
+    assert "temperature_c has 1 missing value, with a range of 19.8 to 22.0." in (
+        summary.read_text()
+    )
+
 
 def test_export_refuses_existing_inside_and_missing_parent(tmp_path: Path) -> None:
     pkg = tmp_path / "table-profile"
