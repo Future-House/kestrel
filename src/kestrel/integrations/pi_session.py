@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import stat
+from collections.abc import Collection, Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 from pydantic import ValidationError
 
@@ -158,6 +162,7 @@ def _observe(entry: dict, ref: RecordRef, kind: str, session_id: str) -> Observa
         event = _text(data.get("event"))
         if event in _RUNTIME_EVENTS:
             obs.kind = event
+            obs.origin = "kestrel_reported"
             failed = data.get("failed")
             obs.failed = failed if isinstance(failed, bool) else None
     elif kind == "custom" and entry.get("customType") in ("kestrel.audit/v1", "kestrel.monitor/v1"):
@@ -178,50 +183,113 @@ def _observe(entry: dict, ref: RecordRef, kind: str, session_id: str) -> Observa
     return obs
 
 
+def _trace_lines(stream: BinaryIO) -> Iterator[bytes]:
+    remaining = 8 * 1024 * 1024
+    while raw := stream.readline(remaining + 1):
+        remaining -= len(raw)
+        if remaining < 0:
+            raise ValueError("trace source exceeds 8 MiB")
+        yield raw
+
+
+def _visible_message(entry: dict, role: str) -> dict:
+    content = _object(entry.get("message")).get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    text, calls = [], []
+    for index, item in enumerate(content if isinstance(content, list) else []):
+        block = _object(item)
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            text.append({"index": index, "text": block["text"]})
+        elif role == "assistant" and block.get("type") == "toolCall":
+            calls.append(
+                {"index": index, "id": _text(block.get("id")), "name": _text(block.get("name"))}
+            )
+    return {"role": role, "text_blocks": text or None, "tool_calls": calls or None}
+
+
+def read_pi_trace(
+    path: Path, project: Path, roles: Collection[str]
+) -> tuple[ObservedSession, dict[str, dict]]:
+    """Read observations and selected visible content from the same authorized source bytes."""
+    if not roles or set(roles) - {"user", "assistant"}:
+        raise ValueError("select user or assistant trace text explicitly")
+    project = project.resolve(strict=True)
+    if not project.is_dir():
+        raise ValueError("trace project must be a directory")
+    path = path.parent.resolve(strict=True) / path.name
+    content: dict[str, dict] = {}
+    # Do not follow a replaced session symlink or block opening a named pipe.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("trace source must be a regular file, not a symlink")
+    with open(path, "rb", opener=lambda p, _: os.open(p, flags)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("trace source must be a regular file")
+        session = _read_pi_session(path, _trace_lines(stream), project, roles, content)
+    return session, content
+
+
 def read_pi_session(path: Path) -> ObservedSession:
     """Read complete lines from one Pi v3 file, in file order across all branches."""
+    with path.open("rb") as stream:
+        return _read_pi_session(path, stream)
+
+
+def _read_pi_session(
+    path: Path,
+    records: Iterator[bytes],
+    project: Path | None = None,
+    roles: Collection[str] = (),
+    content: dict[str, dict] | None = None,
+) -> ObservedSession:
     digest = hashlib.sha256()
     count = 0
     tail = False
     session_id = None
     seen: dict[str, str] = {}
     observations = []
-    with path.open("rb") as stream:
-        for line, raw in enumerate(stream, 1):
-            if not raw.endswith(b"\n"):
-                tail = True
-                break
-            try:
-                entry = _object(json.loads(raw))
-            except (ValueError, UnicodeError) as exc:
-                raise ValueError(f"invalid JSON at complete session line {line}") from exc
-            digest.update(raw)
-            count += 1
-            if line == 1:
-                session_id = _text(entry.get("id"))
-                if entry.get("type") != "session" or entry.get("version") != 3 or not session_id:
-                    raise ValueError("expected a Pi v3 session header")
-                has_parent = bool(entry.get("parentSession"))
-                continue
-            entry_id = _text(entry.get("id"))
-            kind = _text(entry.get("type"))
-            parent = entry.get("parentId")
-            if (
-                not entry_id
-                or not kind
-                or kind == "session"
-                or (parent is not None and (not isinstance(parent, str) or parent not in seen))
-            ):
-                raise ValueError(f"invalid entry identity or parent at session line {line}")
-            checksum = hashlib.sha256(raw).hexdigest()
-            if entry_id in seen:
-                if seen[entry_id] != checksum:
-                    raise ValueError(f"conflicting duplicate entry at session line {line}")
-                continue
-            seen[entry_id] = checksum
-            observations.append(
-                _observe(entry, RecordRef(line=line, sha256=checksum), kind, session_id)
-            )
+    for line, raw in enumerate(records, 1):
+        if not raw.endswith(b"\n"):
+            tail = True
+            break
+        try:
+            entry = _object(json.loads(raw))
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"invalid JSON at complete session line {line}") from exc
+        digest.update(raw)
+        count += 1
+        if line == 1:
+            session_id = _text(entry.get("id"))
+            if entry.get("type") != "session" or entry.get("version") != 3 or not session_id:
+                raise ValueError("expected a Pi v3 session header")
+            has_parent = bool(entry.get("parentSession"))
+            if project is not None:
+                if entry.get("cwd") != str(project):
+                    raise ValueError("session header cwd does not match the authorized project")
+                if entry.get("parentSession") is not None:
+                    raise ValueError("forked sessions may inherit content outside the project")
+            continue
+        entry_id = _text(entry.get("id"))
+        kind = _text(entry.get("type"))
+        parent = entry.get("parentId")
+        if (
+            not entry_id
+            or not kind
+            or kind == "session"
+            or (parent is not None and (not isinstance(parent, str) or parent not in seen))
+        ):
+            raise ValueError(f"invalid entry identity or parent at session line {line}")
+        checksum = hashlib.sha256(raw).hexdigest()
+        if entry_id in seen:
+            if seen[entry_id] != checksum:
+                raise ValueError(f"conflicting duplicate entry at session line {line}")
+            continue
+        seen[entry_id] = checksum
+        obs = _observe(entry, RecordRef(line=line, sha256=checksum), kind, session_id)
+        observations.append(obs)
+        if content is not None and kind == "message" and obs.kind in roles:
+            content[entry_id] = _visible_message(entry, obs.kind)
     if session_id is None:
         raise ValueError("missing complete Pi v3 session header")
     tool_links: dict[str, list[str]] = {}

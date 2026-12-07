@@ -427,6 +427,94 @@ def recoverable_stage(tmp_path):
     return pkg, common, cli, output / "extract" / "log" / "monitor.json"
 
 
+@pytest.mark.parametrize("flags,observation_timeout_s,overrides", [
+    ([], None, {}),
+    (["--observation-timeout-s", "60", "--ttl-seconds", "3600"], 60, {"ttl_seconds": 3600}),
+])
+def test_fresh_stage_cli_omits_unset_limits(
+    recoverable_stage, monkeypatch, flags, observation_timeout_s, overrides,
+):
+    _, _, cli, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries=_stage1_entries(), cost_usd=10)
+    # Without an observation timeout, the fake handoff arrives after the old local default.
+    clock = iter([0.0] * 30 if observation_timeout_s else [0.0] + [1200.0] * 30)
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
+        client, **kw, monotonic=lambda: next(clock), poll_interval_s=0, usage_post_timeout_s=0,
+    ))
+    args = [*cli, "--executor", "kosmos"]
+    assert CliRunner().invoke(app, args).exit_code != 0
+    assert CliRunner().invoke(app, [*args, "--allow-paid-api", "--max-usd", "0"]).exit_code != 0
+    assert client.send_kwargs == []
+    result = CliRunner().invoke(app, [*args, "--allow-paid-api", *flags])
+    assert result.exit_code == 0, result.output
+    assert len(client.send_kwargs) == 1
+    assert {k: v for k, v in client.send_kwargs[0].items()
+            if k in {"timeout", "ttl_seconds"}} == overrides
+    saved = read_monitor_state(state_path)
+    assert saved["observation_timeout_s"] == observation_timeout_s
+    assert saved["ttl_seconds"] == overrides.get("ttl_seconds")
+    receipt = json.loads(state_path.with_name("stage_run.json").read_text())
+    assert receipt["status"] == "completed" and receipt["cost_usd"] == client.cost_usd
+    assert Path(receipt["handoff_path"]).is_file()
+
+
+def test_observation_without_caps_detaches_without_steering(recoverable_stage, monkeypatch):
+    _, _, cli, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries={}, emit_entries=False)
+
+    def wait_at_gate(*args, **kwargs):
+        return {"messages": [
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "name": "send_message",
+                "arguments": {"channel": "app", "wait": True, "display_text": "Approve?"},
+            }]},
+            {"role": "tool", "name": "send_message", "content": "Message sent."},
+        ]}
+
+    def detach(_seconds):
+        raise KeyboardInterrupt
+
+    interrupts = []
+    monkeypatch.setattr(client, "get_conversation", wait_at_gate)
+    monkeypatch.setattr(client, "interrupt_chat_session", interrupts.append, raising=False)
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
+        client, **kw, sleep=detach, usage_post_timeout_s=0,
+    ))
+    result = CliRunner().invoke(app, [*cli, "--executor", "kosmos", "--allow-paid-api"])
+    assert result.exit_code != 0
+    assert len(client.send_kwargs) == 1 and interrupts == []
+    saved = read_monitor_state(state_path)
+    assert saved["final"] and not saved["stop_requested"] and not saved["kosmos_complete"]
+    receipt = json.loads(state_path.with_name("stage_run.json").read_text())
+    assert receipt["status"] == "incomplete" and receipt["handoff_path"] is None
+    assert saved["observation_exit_reason"] == "local_detach"
+
+
+def test_fresh_stage_cli_does_not_replay_ambiguous_dispatch(recoverable_stage, monkeypatch):
+    _, _, cli, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries=_stage1_entries())
+
+    def dispatch(**kwargs):
+        client.send_kwargs.append(kwargs)
+        raise TimeoutError("response lost")
+
+    monkeypatch.setattr(client, "send_chat_message", dispatch)
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
+        client, **kw, poll_interval_s=0, usage_post_timeout_s=0,
+    ))
+    args = [*cli, "--executor", "kosmos", "--allow-paid-api"]
+    assert CliRunner().invoke(app, args).exit_code != 0
+    launch = state_path.with_name("launch.json")
+    journal = json.loads(launch.read_bytes())
+    assert journal["dispatch_attempted"] is True and journal["project_id"] == client.project_id
+    receipt = state_path.with_name("stage_run.json")
+    before = receipt.read_bytes()
+    retry = CliRunner().invoke(app, args)
+    assert retry.exit_code != 0 and "launch receipt" in retry.output
+    assert len(client.send_kwargs) == 1 and len(client.personas) == 1
+    assert receipt.read_bytes() == before and not state_path.exists()
+
+
 def test_pipeline_resume_cli_preserves_session_and_segment_telemetry(
     recoverable_stage, monkeypatch,
 ):
@@ -453,10 +541,10 @@ def test_pipeline_resume_cli_preserves_session_and_segment_telemetry(
     monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
         client, **kw, poll_interval_s=0, usage_post_timeout_s=0,
     ))
-    args = [*cli, "--executor", "kosmos", "--allow-paid-api", "--max-usd", "3",
-            "--max-wall-s", "60", "--ttl-seconds", "7200", "--resume-state",
+    args = [*cli, "--executor", "kosmos", "--allow-paid-api", "--observation-timeout-s", "60",
+            "--ttl-seconds", "7200", "--resume-state",
             str(state_path), "--continuation", "Continue writing the remaining output."]
-    for required in ("--allow-paid-api", "--max-usd", "--max-wall-s", "--continuation"):
+    for required in ("--allow-paid-api", "--continuation"):
         i = args.index(required)
         width = 1 if required == "--allow-paid-api" else 2
         assert CliRunner().invoke(app, args[:i] + args[i + width:]).exit_code != 0
@@ -467,7 +555,7 @@ def test_pipeline_resume_cli_preserves_session_and_segment_telemetry(
     assert len(client.personas) == 1 and client.uploads == initial_uploads
     assert client.send_kwargs[-1] == {
         "session_id": client.session_id, "project_id": client.project_id,
-        "message": "Continue writing the remaining output.", "timeout": 60,
+        "message": "Continue writing the remaining output.",
         "ttl_seconds": 7200, "job_name": ARIES_JOB_NAME,
     }
     after = read_monitor_state(state_path)
@@ -479,14 +567,14 @@ def test_pipeline_resume_cli_preserves_session_and_segment_telemetry(
     assert receipt["segments"] == after["segments"]
     assert after["segments"][0] == before["segments"][0]
     assert after["segments"][1]["posted_usd_delta"] == 0.75
-    assert after["segments"][1]["max_usd"] == 3
+    assert after["segments"][1]["observation_timeout_s"] == 60
     assert sha256_file(Path(receipt["handoff_path"])) == receipt["handoff_sha256"]
     assert CliRunner().invoke(app, args).exit_code != 0
     assert len(client.send_kwargs) == 2
 
 
 @pytest.mark.parametrize("invalid", [
-    "session_id", "project_id", "persona_id", "stage", "deployment", "cap", "dispatch_unknown",
+    "session_id", "project_id", "persona_id", "stage", "deployment", "dispatch_unknown",
 ])
 def test_pipeline_resume_fails_closed(recoverable_stage, monkeypatch, invalid):
     pkg, common, _, state_path = recoverable_stage
@@ -503,16 +591,17 @@ def test_pipeline_resume_fails_closed(recoverable_stage, monkeypatch, invalid):
         state_path.write_text(json.dumps(prior))
     if invalid == "stage":
         common["params"] = {"CASE_ID": "different-case"}
-    agent = KosmosAgentUnderTest(client, timeout_s=60, usd_cap=1 if invalid == "cap" else 4,
-                                api_stage="staging" if invalid == "deployment" else None)
+    agent = KosmosAgentUnderTest(
+        client, timeout_s=60, api_stage="staging" if invalid == "deployment" else None,
+    )
     resume = dict(**common, resume_state=state_path, continuation="Continue.")
     if invalid in {"session_id", "project_id", "persona_id", "stage"}:
         with pytest.raises(PipelineError, match=r"do not match|differs from"):
             run_pipeline_stage(pkg, "extract", **resume, executor=agent)
-    elif invalid in {"deployment", "cap"}:
+    elif invalid == "deployment":
         failure = run_pipeline_stage(pkg, "extract", **resume, executor=agent)
         assert failure.status == "failed"
-        assert "eligible receipt" in failure.error or "Cumulative USD cap" in failure.error
+        assert "eligible receipt" in failure.error
     else:
         send = client.send_chat_message
 
@@ -529,7 +618,7 @@ def test_pipeline_resume_fails_closed(recoverable_stage, monkeypatch, invalid):
         pending["final"] = True
         state_path.write_text(json.dumps(pending))
         retry = run_pipeline_stage(pkg, "extract", **resume, executor=KosmosAgentUnderTest(
-            client, timeout_s=60, usd_cap=4,
+            client, timeout_s=60,
         ))
         assert retry.status == "failed"
     assert len(client.messages) == (2 if invalid == "dispatch_unknown" else 1)
@@ -563,7 +652,7 @@ def test_pipeline_finalize_cli_after_detached_monitor(recoverable_stage, monkeyp
     saved = read_monitor_state(state_path)
     monitor = KosmosMonitor(
         client, session_id=saved["session_id"], project_id=saved["project_id"],
-        dest=state_path.parent, max_usd=5, max_wall_s=1, now=lambda: now, sleep=sleep,
+        dest=state_path.parent, observation_timeout_s=1, now=lambda: now, sleep=sleep,
     )
     state = monitor.run()
     assert state["final"] and not state["kosmos_complete"]
@@ -644,7 +733,7 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     monkeypatch.delenv("KESTREL_KOSMOS_JOB_NAME", raising=False)
     monkeypatch.delenv("KESTREL_KOSMOS_PERSONA_ID", raising=False)
 
-    aut = KosmosAgentUnderTest.from_env(usd_cap=2.0, timeout_s=60.0)
+    aut = KosmosAgentUnderTest.from_env(timeout_s=60.0)
     assert aut.job_name == "job-futurehouse-aries-aai-42"
     assert aut.persona_name == "kestrel-kosmos-aai-42"
     assert aut.api_stage == "dev"
@@ -661,7 +750,7 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     assert prov["configured_system_arm"] is True
     assert "super-secret-token-xyz" not in json.dumps(prov)
 
-    monitor_kw = dict(session_id="s", project_id="p", dest="log", max_usd=2, max_wall_s=60)
+    monitor_kw = dict(session_id="s", project_id="p", dest="log", observation_timeout_s=60)
     KosmosMonitor.from_env(deployment_provenance=prov, **monitor_kw)
     assert captured[-1] == {"stage": "DEV", "service_uri": "https://dev-aai-42.example.org"}
     with pytest.raises(ValueError, match="endpoint differs"):
@@ -731,8 +820,9 @@ def test_failure_modes_missing_output_pending_tamper_budget_and_incomplete(tmp_p
     assert rec_pending.status == "failed"
     assert rec_pending.handoff_path is None
 
-    # 3. Kosmos AgentIncomplete (budget cap tripped) -> incomplete, downstream not_run
+    # 3. Kosmos AgentIncomplete (local observation timeout) -> incomplete, downstream not_run
     fake_over = _FakeKosmosStageClient(entries=_stage1_entries(), cost_usd=9.50, emit_entries=False)
+    over_ticks = iter(range(100))
     run_over = run_pipeline(
         pkg,
         output_dir=tmp_path / "r_over",
@@ -741,10 +831,10 @@ def test_failure_modes_missing_output_pending_tamper_budget_and_incomplete(tmp_p
                 fake_over,
                 complete_log_dir=log_dir,
                 required_handoff=hspec,
-                usd_cap=1.0,
-                timeout_s=10.0,
+                timeout_s=5.0,
                 poll_interval_s=0,
                 usage_post_timeout_s=0,
+                monotonic=lambda: float(next(over_ticks)),
                 sleep=lambda _s: None,
             ),
             "transform": PythonStageExecutor(_python_transform),
@@ -795,7 +885,6 @@ def test_failure_modes_missing_output_pending_tamper_budget_and_incomplete(tmp_p
                 fake_s1,
                 complete_log_dir=log_dir,
                 required_handoff=hspec,
-                usd_cap=5.0,
                 timeout_s=30.0,
                 poll_interval_s=0,
                 usage_post_timeout_s=0,
@@ -805,7 +894,6 @@ def test_failure_modes_missing_output_pending_tamper_budget_and_incomplete(tmp_p
                 fake_s2,
                 complete_log_dir=log_dir,
                 required_handoff=hspec,
-                usd_cap=5.0,
                 timeout_s=30.0,
                 poll_interval_s=0,
                 usage_post_timeout_s=0,
@@ -873,23 +961,30 @@ def test_cli_pipeline_run_python_and_paid_guard(
     assert payload["total_observed_usd"] == 0.0
     assert (Path(payload["frozen_handoffs"]["transform"]) / HANDOFF_FILENAME).is_file()
 
-    # Refuses live Kosmos without --allow-paid-api
-    blocked = runner.invoke(
-        app,
-        [
-            "pipeline",
-            "run-stage",
-            str(pkg),
-            "extract",
-            "--output-dir",
-            str(tmp_path / "cli_blocked"),
-            "--executor",
-            "kosmos",
-            "--param",
-            "CASE_ID=cli-01",
-            "--input",
-            f"case_input.json={case_in}",
-        ],
-    )
-    assert blocked.exit_code == 1
-    assert "--allow-paid-api" in blocked.output
+    def cannot_connect(**kwargs):
+        pytest.fail("ineligible launch tried to construct an Edison client")
+
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", cannot_connect)
+    stage_args = [
+        "pipeline", "run-stage", str(pkg), "extract", "--output-dir", str(tmp_path / "cli_blocked"),
+        "--executor", "kosmos", "--param", "CASE_ID=cli-01",
+        "--input", f"case_input.json={case_in}",
+    ]
+    for settings, code, expected in [
+        ([], 1, "--allow-paid-api"),
+        (
+            ["--allow-paid-api", "--observation-timeout-s", "inf"],
+            1,
+            "finite positive --observation-timeout-s",
+        ),
+        (
+            ["--allow-paid-api", "--observation-timeout-s", "0"],
+            1,
+            "finite positive --observation-timeout-s",
+        ),
+        (["--allow-paid-api", "--max-usd", "5"], 2, "--max-usd"),
+        (["--allow-paid-api", "--max-wall-s", "1"], 2, "--max-wall-s"),
+    ]:
+        blocked = runner.invoke(app, [*stage_args, *settings])
+        assert blocked.exit_code == code, blocked.output
+        assert expected in Text.from_ansi(blocked.output).plain

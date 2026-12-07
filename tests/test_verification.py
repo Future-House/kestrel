@@ -167,6 +167,7 @@ def test_pi_records_failure_and_recovery_without_blocking_write(tmp_path):
             runner.stdout.strip(),
             "--kestrel-project",
             "kestrel.verify.json",
+            "--kestrel-advisory",
             "--model",
             "kestrel-fixture/scripted",
             "--tools",

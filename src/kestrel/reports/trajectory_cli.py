@@ -1,6 +1,7 @@
 """CLI rendering for saved session reports."""
 
 import json
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -48,8 +49,13 @@ def findings_command(
         typer.echo("No recorded findings in the selected sessions. This is not a passing audit.")
 
 
+class TraceRole(StrEnum):
+    USER = "user"
+    ASSISTANT = "assistant"
+
+
 def report_command(
-    out: Annotated[Path, typer.Option(help="New local export directory.")],
+    out: Annotated[Path | None, typer.Option(help="New local export directory.")] = None,
     sessions: Sessions = None,
     private: Annotated[
         bool, typer.Option(help="Include linked records and individual findings.")
@@ -58,9 +64,59 @@ def report_command(
     claude: ClaudeInput = False,
     gemini: GeminiInput = False,
     opencode: OpenCodeInput = False,
+    trace_role: Annotated[
+        list[TraceRole] | None,
+        typer.Option(help="Retain selected Pi message text; repeat for each role."),
+    ] = None,
+    trace_project: Annotated[
+        Path | None, typer.Option(help="Exact project directory recorded by the Pi session.")
+    ] = None,
+    trace_session_id: Annotated[
+        str | None, typer.Option(help="Pin the native session ID shown by preview.")
+    ] = None,
+    archive: Annotated[
+        Path | None, typer.Option(help="Existing local directory for checksummed trace snapshots.")
+    ] = None,
+    preview: Annotated[
+        bool, typer.Option(help="Show trace scope without writing content.")
+    ] = False,
 ) -> None:
     """Export recorded research and a methods disclosure draft for review."""
     try:
+        if (
+            trace_role
+            or trace_project is not None
+            or trace_session_id is not None
+            or archive
+            or preview
+        ):
+            if (
+                not private
+                or not trace_role
+                or trace_project is None
+                or not sessions
+                or len(sessions) != 1
+                or any((codex, claude, gemini, opencode))
+            ):
+                raise ValueError(
+                    "trace export requires --private, --trace-role, --trace-project, "
+                    "and exactly one explicit Pi session file"
+                )
+            from kestrel.reports.trace import trace_report
+
+            result = trace_report(
+                sessions[0],
+                trace_project,
+                [role.value for role in trace_role],
+                out=out,
+                archive=archive,
+                session_id=trace_session_id,
+                preview=preview,
+            )
+            typer.echo(json.dumps(result, indent=2))
+            return
+        if out is None:
+            raise ValueError("provide --out for a new local export directory")
         selected = read_saved_sessions(
             sessions, claude=claude, codex=codex, gemini=gemini, opencode=opencode, separate=True
         )

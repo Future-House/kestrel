@@ -14,11 +14,15 @@ Change the example quotation's count from `32` to `33` for a failed finding. Rem
 
 In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
-## Monitor Pi writes
+## Record Pi activity
 
-With Pi 1.8 and `kestrel` on the same `PATH`, run `kestrel init --project` in the study directory to preview approval, then repeat with `--apply` and restart Pi. Approval follows the manifest's absolute path, not its contents. It still requires Pi project trust. Installing without `--project` grants no manifest approvals. After upgrading the wheel, run `kestrel init --apply` to update the managed copy while retaining approvals. `kestrel uninstall --apply` removes the managed adapter and all approvals, leaving logs and other settings in place. A modified or unmanaged extension is left untouched.
+With Pi 1.8 and `kestrel` on the same `PATH`, run `kestrel init --project` in the study directory to preview approval, then repeat with `--apply` and restart Pi. Managed approval follows the manifest's absolute path, not its contents, and requires Pi project trust. Installing without `--project` grants no manifest approvals. To select a project for one session without installing, use `pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json`. The explicit flag or `KESTREL_PROJECT` overrides managed discovery.
 
-A successful Pi `write` or `edit` triggers a scoped audit if a subject declares the target. A manifest edit triggers a full audit. The extension saves the outcome and appends bounded advisory text to the tool result. Shell writes and other tools may escape observation; run `/kestrel-verify` in Pi or `kestrel audit` afterward. To configure one session instead of installing, use `pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json`. The explicit flag or `KESTREL_PROJECT` overrides manifest discovery. Pi can buffer a fresh session until the first assistant message, and a shutdown entry requires graceful teardown. Missing entries do not show that a session was inactive or closed.
+The default records lifecycle events without auditing writes. Use `/kestrel-verify` for a researcher-facing notification and a session audit, or run `kestrel audit` afterward. When intermediate evidence would otherwise be overwritten, start Pi with `--kestrel-live-audit` (or set `KESTREL_LIVE_AUDIT=1`). Successful native `write` or `edit` calls are checked when their target matches declared evidence; a manifest edit triggers a full audit. This mode stores findings in native session entries, without appending them to tool results. Shell writes and other tools are outside this path. Use `--kestrel-advisory` or `KESTREL_ADVISORY=1` only to intentionally add advice to tool results; it also turns on live audits.
+
+Upgrading the wheel does not replace a copied adapter. If `kestrel status` reports a different bundle, run `kestrel init` to preview replacing it with the lifecycle-only default, repeat with `--apply`, and restart Pi. Approvals are retained. Remove unmanaged copies from Pi's configuration or replace them explicitly; Kestrel does not overwrite them. Older adapters may still send advice, and existing session history can contain that advice. Use a fresh session for a comparison without it. `kestrel uninstall --apply` removes the managed copy and approvals while leaving logs and other settings in place.
+
+Pi can buffer a fresh session until the first assistant message, and a shutdown entry requires graceful teardown. Missing entries do not establish that a session was inactive or closed.
 
 With pi-acp 0.0.35, start the bridge in the same project using the same Pi installation, agent directory, and executable `PATH`. It launches Pi RPC with extensions enabled and uses Pi's native session store. The ACP transport was tested independently of editor rendering.
 
@@ -26,13 +30,15 @@ Feedback can contain evidence details visible to your provider. Configure it onl
 
 ## Monitor Claude Code writes
 
-From the project directory that contains `kestrel.verify.json`, preview with `kestrel init --agent claude-code --project`. Repeat with `--apply` to authorize automatic audits and model-facing feedback for that manifest. Kestrel updates the project's `.claude/settings.local.json`, preserving unrelated settings and hooks. Keep this machine-local file out of version control. Launch Claude Code normally from the project and use its usual project trust and tool approvals.
+From the project directory that contains `kestrel.verify.json`, preview with `kestrel init --agent claude-code --project`. Repeat with `--apply` to explicitly authorize synchronous, record-only audits for that manifest. Add `--advisory` only to intentionally enable model-facing advice. Kestrel updates the project's `.claude/settings.local.json`, preserving unrelated settings and hooks. Keep this machine-local file out of version control. Launch Claude Code normally from the project and use its usual project trust and tool approvals.
 
-The managed `PostToolUse` hook matches `Write`, `Edit`, and `MultiEdit`. It returns advisory `additionalContext` without replacing the tool result. Claude Code saves successful hook output in its main transcript, where Kestrel links audits to their native write results. This was tested in Claude Code CLI 2.1.321 and in Claude Agent ACP 0.114.0 with its Claude Code 2.1.333 backend and no client filesystem capabilities. `kestrel status --agent claude-code` reports the configured hook. Repeat the init command to preview or apply an update after moving the wheel to a different environment. Run `kestrel uninstall --agent claude-code` to preview removal and repeat with `--apply` to remove only the unmodified managed hook. A changed managed entry is left in place for manual review.
+The managed `PostToolUse` hook matches `Write`, `Edit`, and `MultiEdit`. Claude Code stores successful audit output in its transcript, where Kestrel links it to the native tool result. Advisory mode additionally returns `additionalContext`. Record-only and advisory CLI behavior were exercised with Claude Code 2.1.321 and a local scripted endpoint. Prior Claude Agent ACP validation used advisory mode, version 0.114.0 with the Claude Code 2.1.333 backend and no client filesystem capabilities.
+
+`kestrel status --agent claude-code` reports the managed hook. Repeat `kestrel init --agent claude-code --project` to preview migrating a legacy installation or updating the Python path. Applying without `--advisory` selects record-only mode. Restart Claude Code afterward; an older process or interpreter may still send advice until replaced. Run `kestrel uninstall --agent claude-code` to preview removal and repeat with `--apply` to remove only the unmodified managed hook. A changed managed entry is left in place for manual review.
 
 ## Monitor Gemini CLI writes
 
-Gemini CLI 0.72.0 can run the advisory command from a trusted project. Add a `write_file` matcher to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving existing entries. Replace `/absolute/path/to/venv/bin/python` with the interpreter containing Kestrel and use the approved manifest's resolved absolute path. Quote paths with spaces for the shell that runs the hook.
+Gemini CLI 0.72.0 can run the advisory command from a trusted project. Live recording requires advisory mode because the receipt is linked through a marker sent to the model. With no explicit `--mode advisory`, the updated command does not run Gemini audits. For non-steering use, remove any old Gemini hook and use session import with `kestrel audit`. Add a `write_file` matcher to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving existing entries. Replace `/absolute/path/to/venv/bin/python` with the interpreter containing Kestrel and use the approved manifest's resolved absolute path. Quote paths with spaces for the shell that runs the hook.
 
 ```json
 {
@@ -43,7 +49,7 @@ Gemini CLI 0.72.0 can run the advisory command from a trusted project. Add a `wr
         "name": "Kestrel verification",
         "type": "command",
         "timeout": 5000,
-        "command": "/absolute/path/to/venv/bin/python -m kestrel.integrations.command_hooks --harness gemini --project /absolute/path/to/kestrel.verify.json"
+        "command": "/absolute/path/to/venv/bin/python -m kestrel.integrations.command_hooks --harness gemini --mode advisory --project /absolute/path/to/kestrel.verify.json"
       }]
     }]
   }
@@ -69,7 +75,20 @@ Without paths, these commands use Pi's default session directory for the launch 
 
 Complete totals require explicit token counts for all captured assistant messages. Cost subtotals retain their basis and currency. `usage --budget-usd` applies only to catalog-estimated assistant USD, and missing measurements can make the comparison indeterminate. This is not billing or enforcement. Pi totals exclude usage attributed to tools and summaries because it can overlap assistant usage. Audit and enclosing probe times measure overlapping intervals; neither measures user-visible latency.
 
-The reader covers all branches saved in a Pi v3 file. Private outputs include paths, findings, and recorded model and tool labels, but omit raw messages and tool payloads. Observations link to source line numbers and digests, and the source-prefix digest covers complete lines only. Re-run after an unterminated final line finishes; a malformed complete line is rejected. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
+The reader covers all branches saved in a Pi v3 file. By default, even `--private` includes paths, findings, and recorded model and tool labels without copying raw messages or tool payloads. Observations link to source line numbers and digests, and the source-prefix digest covers complete lines only. Re-run after an unterminated final line finishes; a malformed complete line is rejected. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
+
+### Retain selected Pi message text
+
+Install and use Kestrel as usual to leave trace retention off. To authorize local retention, select one native Pi v3 file (including from Pi ACP), its exact project directory, and the message roles you want to keep. Add `--trace-role assistant` separately to retain assistant text and the corresponding tool-call IDs and names. Preview shows the source, native session ID, roles, counts, and proposed destination without showing message bodies or writing files.
+
+```sh
+kestrel report --private --trace-project "$PROJECT" --trace-role user \
+  --preview "$SESSION"
+kestrel report --private --trace-project "$PROJECT" --trace-role user \
+  --out "$PRIVATE_DIR/revision-1" "$SESSION"
+```
+
+A trace report includes `trace.json` alongside `research.json`, both pinned by `manifest.json`. It omits tool arguments and results, images, reasoning blocks, compaction summaries, and raw error payloads. Findings and recorded failure flags remain in `research.json`. Ordinary reports for Pi, Claude Code, Gemini CLI, Codex, and OpenCode are unchanged. See [provenance exports](../examples/provenance/README.md#retaining-and-sharing-trace-text) for the schema, externally scheduled snapshots, and a reviewed HTTPS handoff.
 
 ### Claude Code and Gemini CLI session import
 
@@ -110,7 +129,7 @@ From the study root, add the following entry to `PostToolUse` in the trusted pro
 }
 ```
 
-Advice reaches the model's next request without replacing the native tool result. This was verified on macOS ARM64 with Codex `0.176.0-alpha.11` in the CLI and through Codex ACP `2.13.0`. For ACP, set `CODEX_PATH` in the bridge's launch environment to the absolute path of that Codex binary. Editor rendering is unverified. Codex `0.174.0` omits target locality in both launch paths, so the hook does not open evidence. Use `kestrel audit` explicitly when live feedback is unavailable or when the patch is outside this scope.
+The command records qualifying audits without model-facing output by default. Adding `--mode advisory` sends advice to the model's next request without replacing the native tool result. Advisory delivery was verified on macOS ARM64 with Codex `0.176.0-alpha.11` in the CLI and through Codex ACP `2.13.0`. For ACP, set `CODEX_PATH` in the bridge's launch environment to the absolute path of that Codex binary. Editor rendering is unverified. Codex `0.174.0` omits target locality in both launch paths, so the hook does not open evidence. Use `kestrel audit` explicitly when live verification is unavailable or when the patch is outside this scope. With an older manual hook, check which interpreter the command uses; point it to the updated wheel or remove the hook before passive use.
 
 Select local paginated rollouts from Codex `0.174.0` or `0.176.0-alpha.11` explicitly. Kestrel does not search session directories or change Codex's retention settings.
 
@@ -132,7 +151,7 @@ python -c 'from pathlib import Path; import kestrel; print((Path(kestrel.__file_
 
 Set `KESTREL_PYTHON` to that interpreter's absolute path and `KESTREL_PROJECT` to the approved manifest's resolved absolute path in the environment launching `opencode` or `opencode acp`. Start from the approved project. Do not pass `--pure` when auditing writes because it disables plugins. Remove the plugin entry to disable monitoring; saved findings remain in existing sessions. Kestrel does not manage OpenCode settings.
 
-The plugin audits completed native `write` calls only when the input and completed paths agree within the approved project. It appends bounded advice to the original tool output and stores the structured audit in the completed tool's metadata. It does not infer changes from shell commands or editor updates. Run `kestrel audit` for changes outside the monitored tool.
+The plugin audits completed native `write` calls only when the input and completed paths agree within the approved project. It stores the audit in the completed tool's metadata. It leaves tool output text unchanged unless you launch with `KESTREL_ADVISORY=1`. Record-only delivery through the real harness has not been revalidated; use offline import and `kestrel audit` if that boundary is required. For an older manual installation, replace the plugin URI and interpreter with the updated versions or remove the plugin before passive use. Run `kestrel audit` for shell writes and other changes outside the monitored tool.
 
 With OpenCode 1.19.6, export one selected session to a controlled directory. Compact JSON keeps the complete export on one source line, and `--sanitize` reduces exposure without making the export public.
 
@@ -145,6 +164,28 @@ kestrel usage --opencode .kestrel/opencode.json
 The reader counts explicit token totals from saved `step-finish` parts and does not add the message or session totals. It accepts one session at a time because cross-session ancestry is outside its scope. Per-category counts and cost are unavailable because the export can contain default zeros.
 
 `--sanitize` strips tool metadata, including the audits. To review findings, export without `--sanitize` into controlled storage because the file can contain raw prompts and tool payloads. Use `kestrel findings --opencode .kestrel/opencode.json` or `kestrel report --opencode --private --out .kestrel/exports/opencode .kestrel/opencode.json` on that private compact export.
+
+## Measurement coverage and limits
+
+| Source | What Kestrel projects from native records | What runtime instrumentation adds |
+| --- | --- | --- |
+| Pi v3 | Saved messages, model and thinking metadata, tool results and failure flags, user shell records, compaction and branch entries, and recorded assistant usage | Lifecycle and UI prompt boundaries for configured projects; optional linked audit and probe duration on supported file changes |
+| Claude Code | Main-thread messages, tool calls and results, and usage per saved assistant response | Structured audits retained as hook attachments and linked by tool call ID |
+| Gemini CLI | Main-session assistant usage and saved tool results, including captured older history | In advisory mode, local-write audit receipts linked through the native tool result |
+| Codex | Per-response usage, saved tool calls, and typed file-change and command completions | Audit receipts for qualifying local file changes linked to native completions |
+| OpenCode | Assistant step token totals from a selected export | Write audit metadata associated with the native tool call when preserved by export |
+
+The source records may contain text or tool payloads that a Kestrel report only references. These projections do not reconstruct effective instructions, the exact provider request, pre- and post-transformation payload pairs, every retry, delegated subagent history, or intermediate artifact versions that were never retained. Lifecycle events are Kestrel observations of harness callbacks, not proof of an uninterrupted session. Audit hashes describe the evidence read at the time of the audit; they do not retain that evidence or establish that a record was not deliberately changed. Freeze needed artifact versions separately. Pipeline stages and handoffs are identified by explicit run records rather than inferred from transcript text.
+
+`usage --json` keeps assistant usage separate from `audit_seconds_sum` and `probe_seconds_sum`. The audit timer is inside the live probe where both are recorded. The Pi probe covers routing within the check and, when used, the verification subprocess; it omits work outside the check such as entry persistence. The probe sum can also include manual or overlapping checks, so it does not measure exclusive critical-path time. The model interval union, when timestamps exist, is not end-to-end elapsed time. The session report does not subtract these quantities or estimate uninstrumented duration. Tool compute, instrumentation CPU and memory, network effects, and human review time are unknown without separate measurements.
+
+To compare added observations and local runtime cost in the Pi test fixture, run `KESTREL_TEST_PI=1 pytest tests/test_runtime_integrations.py::test_pi_recording_preserves_provider_context -o junit_family=xunit1 --junitxml=/tmp/kestrel-pi.xml` with Pi 1.8 and Kestrel on `PATH`. The test runs native, lifecycle-only, and record-only live audit conditions over the same two scripted writes. It compares the context delivered to the scripted provider, ignoring timestamps and tool elapsed metadata, and records process elapsed seconds, session bytes, and summed live probe seconds. It uses real Pi tool execution without paid inference. These measurements do not establish interference or scientific utility for other workloads, harnesses, or real providers. Claude CLI tests separately exercise a local scripted HTTP endpoint. See the respective setup sections for other adapters' validation limits.
+
+### External measurements
+
+If you already use [RTK](https://github.com/rtk-ai/rtk), keep its report as separate evidence with the RTK version, project selection, and collection time. RTK 1.2.0 exposes a project-filtered JSON summary via `rtk gain --project --format json`. The tested `--history --format json` invocation returned the same summary rather than per-delivery rows. This output reports command counts, estimated input, output and saved tokens, and RTK command time in milliseconds. It does not identify Kestrel sessions, native tool call IDs, or provider responses in the JSON summary. Kestrel does not import it into assistant totals or treat its savings as billed token reductions. Use independently measured provider usage, task outcomes, and retry behavior under controlled RTK-on and RTK-off conditions to assess those effects.
+
+Preserve Git revisions and ordinary inputs in the pipeline package, and keep native session or profiler records in controlled storage under their own identifiers and units. Associate external measurements with a run only when an explicit run or call identity or the experimental setup establishes the link. Do not add overlapping measurements across sources.
 
 ## Reproduce and review an evaluation
 

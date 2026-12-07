@@ -10,7 +10,15 @@ export default function (pi: ExtensionAPI) {
   const approved = new Set<string>(kestrelApprovedProjects);
   pi.registerFlag("kestrel-project", {
     type: "string",
-    description: "Monitor declared evidence in this Kestrel verification project",
+    description: "Select a Kestrel verification project",
+  });
+  pi.registerFlag("kestrel-live-audit", {
+    type: "boolean",
+    description: "Record live audits of supported writes without changing tool results",
+  });
+  pi.registerFlag("kestrel-advisory", {
+    type: "boolean",
+    description: "Run live audits and include findings in model-facing tool results",
   });
   // ACP hosts need not forward extension flags. Explicit environment configuration
   // uses the same project selection without changing the host's launch command.
@@ -102,6 +110,8 @@ export default function (pi: ExtensionAPI) {
   };
 
   pi.on("tool_result", async (event, ctx) => {
+    const advisory = pi.getFlag("kestrel-advisory") === true || process.env.KESTREL_ADVISORY === "1";
+    if (!advisory && pi.getFlag("kestrel-live-audit") !== true && process.env.KESTREL_LIVE_AUDIT !== "1") return;
     const project = projectPath(ctx);
     if (!project || event.isError || (event.toolName !== "write" && event.toolName !== "edit")) return;
     const path = event.input.path;
@@ -118,7 +128,7 @@ export default function (pi: ExtensionAPI) {
     if (changed === ".." || changed.startsWith("../") || isAbsolute(changed)) return;
     // A requirements change invalidates routing and requires a full audit.
     const message = await check(ctx, absolute === project ? undefined : changed, event.toolCallId);
-    if (!message) return;
+    if (!advisory || !message) return;
     // pi-acp renders file tools as diffs and may omit their textual result.
     // RPC notifications keep advisory findings visible to the client as well.
     if (ctx.mode === "rpc") ctx.ui.notify(message, "warning");
@@ -130,14 +140,10 @@ export default function (pi: ExtensionAPI) {
 
   // Available in Pi RPC too; some ACP clients do not expose extension commands.
   pi.registerCommand("kestrel-verify", {
-    description: "Audit the configured scientific project and return advisory findings",
+    description: "Audit the configured scientific project for researcher review",
     handler: async (_args, ctx) => {
       const message = await check(ctx);
-      pi.sendMessage({
-        customType: "kestrel.feedback/v1",
-        content: message ?? "Kestrel verification: no outstanding findings. See the session audit for scope.",
-        display: true,
-      });
+      ctx.ui.notify(message ?? "Kestrel verification: no outstanding findings. See the session audit for scope.", "info");
     },
   });
 }

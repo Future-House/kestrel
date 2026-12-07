@@ -104,6 +104,18 @@ def test_claude_local_settings_lifecycle(pi, tmp_path, monkeypatch):
     assert "installed" in invoke("init", *agent, "--project", "--apply")
     assert "up to date" in invoke("status", *agent)
     installed = local.read_bytes()
+    legacy = json.loads(installed)
+    groups = legacy["hooks"]["PostToolUse"]
+    command, _, _ = groups[-1]["hooks"][0]["command"].rpartition(installation._CLAUDE_MARKER)
+    groups[-1]["hooks"][0]["command"] = command.removesuffix(" --mode record")
+    groups[-1] = installation._sealed_claude_group(groups[-1])
+    local.write_text(json.dumps(legacy))
+    legacy_bytes = local.read_bytes()
+    assert "may send advice" in invoke("status", *agent)
+    assert "Preview only" in invoke("init", *agent, "--project")
+    assert local.read_bytes() == legacy_bytes
+    invoke("init", *agent, "--project", "--apply")
+    assert local.read_bytes() == installed
     mtime = local.stat().st_mtime_ns
     assert "up to date" in invoke("init", *agent, "--project", "--apply")
     assert local.stat().st_mtime_ns == mtime
@@ -122,7 +134,10 @@ def test_claude_local_settings_lifecycle(pi, tmp_path, monkeypatch):
     assert json.loads(local.read_bytes()) == initial
     assert "not installed" in invoke("uninstall", *agent, "--apply")
 
+    invoke("init", *agent, "--project", "--advisory", "--apply")
+    assert "model-facing advice enabled" in invoke("status", *agent)
     invoke("init", *agent, "--project", "--apply")
+    assert "record-only live audit" in invoke("status", *agent)
     modified = json.loads(local.read_bytes())
     modified["hooks"]["PostToolUse"][-1]["hooks"][0]["timeout"] = 10
     local.write_text(json.dumps(modified))
@@ -193,6 +208,24 @@ def test_upgrade_preserves_previous_installation_on_failure(pi, tmp_path, monkey
     invoke("init", "--apply")
     assert target.read_bytes().endswith(new_bundle.read_bytes())
     assert "up to date" in invoke("status")
+
+
+def test_pi_upgrade_warns_and_preserves_project_approval(pi, tmp_path, monkeypatch):
+    manifest = tmp_path / "kestrel.verify.json"
+    manifest.touch()
+    monkeypatch.chdir(tmp_path)
+    target = pi / "extensions" / "futurehouse-kestrel.ts"
+    target.parent.mkdir(parents=True)
+    old_body = f"const kestrelApprovedProjects = {json.dumps([str(manifest)])};\n".encode()
+    target.write_bytes(installation._managed_extension(old_body + b"// old advisory bundle\n"))
+    before = target.read_bytes()
+    assert "may send advice" in invoke("status")
+    assert "Preview only" in invoke("init")
+    assert target.read_bytes() == before
+    invoke("init", "--apply")
+    assert "up to date" in invoke("status")
+    assert "Project instrumentation approval: approved" in invoke("status")
+    assert target.read_bytes() != before
 
 
 def test_project_discovery_prefers_closest_manifest_without_crossing_git_boundary(

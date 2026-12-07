@@ -322,15 +322,16 @@ def write_research_export(
     artifact_root: Path | None = None,
     preserve_paths: Sequence[str] = (),
     max_artifact_bytes: int = 1_048_576,
+    trace: dict | None = None,
 ) -> Path:
     """Atomically publish a new local directory; never overwrite or upload.
 
     Aggregate output is default. Private output additionally contains linked records,
-    caller annotations and optionally allowlisted artifact bytes. No raw log is copied.
-    Use a controlled, gitignored destination such as `.kestrel/exports/revision-1`.
+    caller annotations and optionally allowlisted artifact bytes or selected trace text.
+    No raw log is copied. Use a controlled, gitignored destination.
     """
-    if preserve_paths and not private:
-        raise ValueError("artifact preservation requires private=True")
+    if (preserve_paths or trace is not None) and not private:
+        raise ValueError("artifact or trace retention requires private=True")
     sessions = _sessions(sessions)
     record = build_research_record(sessions, notes=notes)
     with _new_directory(destination) as out:
@@ -401,12 +402,21 @@ def write_research_export(
                 json.dumps(record, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+        if trace is not None:
+            (out / "trace.json").write_text(
+                json.dumps(trace, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
         files = sorted(p for p in out.rglob("*") if p.is_file())
         (out / "manifest.json").write_text(
             json.dumps(
                 {
                     "schema_version": "kestrel.research_export/v1",
                     "private": private,
+                    **(
+                        {"trace_scope": {k: v for k, v in trace.items() if k != "events"}}
+                        if trace is not None
+                        else {}
+                    ),
                     "files": {
                         p.relative_to(out).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                         for p in files

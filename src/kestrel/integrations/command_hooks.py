@@ -1,4 +1,4 @@
-"""Advisory command hooks for Claude Code, Codex, Gemini CLI and OpenCode.
+"""Live verification hooks for Claude Code, Codex, Gemini CLI and OpenCode.
 
 Run ``python -m kestrel.integrations.command_hooks --help`` for the hook command.
 This module never installs hooks or replaces tool results.
@@ -84,9 +84,14 @@ def observe_hook(raw: bytes, *, harness: Harness) -> Observation:
 
 
 def feedback_hook(
-    raw: bytes, project_path: Path, *, harness: Harness, require_project_cwd: bool = False
+    raw: bytes,
+    project_path: Path,
+    *,
+    harness: Harness,
+    require_project_cwd: bool = False,
+    advisory: bool = False,
 ) -> tuple[Observation, dict]:
-    """Return a common observation and the harness's advisory JSON response.
+    """Return a common observation and optional harness-specific model feedback.
 
     Only successful structured file changes are scoped by path. Codex requires
     explicit locality and a matching native completion in the live rollout.
@@ -123,6 +128,8 @@ def feedback_hook(
                 target, receipt = codex_patch_target(event, project_path)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 observation.monitor_outcome = "unavailable"
+                if not advisory:
+                    return observation, {}
                 return observation, {
                     "hookSpecificOutput": {
                         "hookEventName": "PostToolUse",
@@ -176,6 +183,8 @@ def feedback_hook(
         observation.monitor_outcome = (
             "checked" if observation.audit.findings else "no_matching_subject"
         )
+        if not advisory:
+            return observation, {}
         notes = [
             f for f in observation.audit.findings if f.status not in {"passed", "not_applicable"}
         ]
@@ -189,6 +198,8 @@ def feedback_hook(
             message += f"\n{len(notes) - 5} additional findings; request a full Kestrel audit."
     except (OSError, ValueError, KeyError, RuntimeError):
         observation.monitor_outcome = "unavailable"
+        if not advisory:
+            return observation, {}
         message = (
             "Kestrel audit unavailable. Run `kestrel verify audit` "
             "on the configured project to diagnose."
@@ -208,16 +219,30 @@ def main() -> None:
     )
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--require-project-cwd", action="store_true")
+    parser.add_argument(
+        "--mode",
+        choices=("record", "advisory"),
+        default="record",
+        help="Record findings without model feedback, or explicitly send advice.",
+    )
     args = parser.parse_args()
+    advisory = args.mode == "advisory"
     try:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
             raise ValueError("hook input exceeds limit")
-        if args.harness == "gemini" and os.environ.get("KESTREL_GEMINI_LOCAL") != "1":
-            # The hook event is identical when ACP delegates the write to the client.
-            raise ValueError("Gemini requires an explicitly local launch")
+        if args.harness == "gemini" and (
+            not advisory or os.environ.get("KESTREL_GEMINI_LOCAL") != "1"
+        ):
+            # Linking the receipt requires a model-facing marker. ACP locality is unknown.
+            print("{}")
+            return
         observation, response = feedback_hook(
-            raw, args.project, harness=args.harness, require_project_cwd=args.require_project_cwd
+            raw,
+            args.project,
+            harness=args.harness,
+            require_project_cwd=args.require_project_cwd,
+            advisory=advisory,
         )
         if observation.monitor_outcome == "checked":
             if args.harness in {"claude-code", "opencode"}:

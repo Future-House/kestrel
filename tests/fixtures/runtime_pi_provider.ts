@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -15,6 +16,11 @@ export default function (pi: ExtensionAPI) {
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     }],
     streamSimple(model, context) {
+      if (process.env.KESTREL_FIXTURE_CONTEXT) {
+        // Tool elapsed time and message timestamps are runtime metadata, not content.
+        const messages = context.messages.map(({ timestamp, durationMs, ...message }) => message);
+        appendFileSync(process.env.KESTREL_FIXTURE_CONTEXT, JSON.stringify({ ...context, messages }) + "\n");
+      }
       const stream = createAssistantMessageEventStream();
       // RPC session/load starts a fresh process with the native transcript restored.
       turn = Math.max(turn, context.messages.filter((message) =>

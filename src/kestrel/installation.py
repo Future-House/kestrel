@@ -153,7 +153,7 @@ def _sealed_claude_group(group: dict) -> dict:
     return {**group, "hooks": [{**hook, "command": hook["command"] + _CLAUDE_MARKER + digest}]}
 
 
-def _claude_group(manifest: Path) -> dict:
+def _claude_group(manifest: Path, *, advisory: bool = False) -> dict:
     command = shlex.join(
         [
             sys.executable,
@@ -164,6 +164,8 @@ def _claude_group(manifest: Path) -> dict:
             "--project",
             str(manifest),
             "--require-project-cwd",
+            "--mode",
+            "advisory" if advisory else "record",
         ]
     )
     return _sealed_claude_group(
@@ -181,7 +183,9 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _claude_settings(action: str, manifest: Path, *, apply: bool = False) -> None:
+def _claude_settings(
+    action: str, manifest: Path, *, apply: bool = False, advisory: bool = False
+) -> None:
     target = manifest.parent / ".claude" / "settings.local.json"
     if target.parent.is_symlink():
         raise ValueError(f"Refusing to use a symlinked settings directory at {target.parent}.")
@@ -209,14 +213,17 @@ def _claude_settings(action: str, manifest: Path, *, apply: bool = False) -> Non
                     f"Modified or duplicate Kestrel hook at {target}. Inspect it first."
                 )
             owned = index
-    desired = _claude_group(manifest)
+    desired = _claude_group(manifest, advisory=advisory)
     current = groups[owned] if owned is not None else None
     if action == "status":
-        state = (
-            "not installed"
-            if current is None
-            else ("up to date" if current == desired else "update available")
-        )
+        if current is None:
+            state = "not installed"
+        elif current == desired:
+            state = "up to date (record-only live audit)"
+        elif current == _claude_group(manifest, advisory=True):
+            state = "up to date (model-facing advice enabled)"
+        else:
+            state = "update available; existing hook may send advice until updated and restarted"
         typer.echo(f"Claude Code hook: {state} ({target})")
         return
     if action == "remove":
@@ -239,7 +246,8 @@ def _claude_settings(action: str, manifest: Path, *, apply: bool = False) -> Non
         else:
             groups[owned] = desired
         settings.setdefault("hooks", {})["PostToolUse"] = groups
-        typer.echo(f"Authorize automatic audits and model-facing feedback for {manifest}.")
+        mode = "model-facing advice enabled" if advisory else "record-only; no model-facing advice"
+        typer.echo(f"Authorize live audits for {manifest} ({mode}).")
     typer.echo(f"{verb} the Claude Code hook at {target}.")
     if not apply:
         typer.echo("Preview only. Repeat with --apply to authorize this change.")
@@ -255,10 +263,15 @@ def init(
     agent: AgentOption = Agent.pi,
     apply: ApplyOption = False,
     project: Annotated[
-        bool, typer.Option(help="Approve the nearest manifest for automatic audits.")
+        bool, typer.Option(help="Approve the nearest manifest for instrumentation.")
+    ] = False,
+    advisory: Annotated[
+        bool, typer.Option(help="Enable model-facing advice in the Claude Code hook.")
     ] = False,
 ) -> None:
     """Preview or install the selected agent's adapter."""
+    if advisory and agent != Agent.claude:
+        _abort(ValueError("Use Pi's --kestrel-advisory launch flag for model-facing advice."))
     if agent == Agent.claude:
         try:
             manifest = discover_project(Path.cwd())
@@ -268,7 +281,7 @@ def init(
                 )
             if not shutil.which("claude"):
                 raise ValueError("Claude Code was not found on PATH.")
-            _claude_settings("init", manifest, apply=apply)
+            _claude_settings("init", manifest, apply=apply, advisory=advisory)
         except (OSError, ValueError) as error:
             _abort(error)
         return
@@ -282,7 +295,9 @@ def init(
             manifest = discover_project(Path.cwd())
             if manifest is None or manifest.is_symlink():
                 raise ValueError("No regular kestrel.verify.json found for project approval.")
-            typer.echo(f"Authorize automatic audits and model-facing feedback for {manifest}.")
+            typer.echo(
+                f"Authorize lifecycle recording for {manifest}; live audits are off by default."
+            )
             approved.add(str(manifest))
         desired = _bundled_extension(approved)
         if current == desired:
@@ -291,7 +306,7 @@ def init(
         action = "Install" if current is None else "Update"
         typer.echo(f"{action} the Pi extension at {target}.")
         typer.echo("This user-wide install leaves Pi settings and other extensions unchanged.")
-        typer.echo("Automatic audits require explicit project approval and Pi project trust.")
+        typer.echo("Managed discovery requires explicit project approval and Pi project trust.")
         if not apply:
             typer.echo("Preview only. Repeat with --apply to authorize this change.")
             return
@@ -327,11 +342,16 @@ def status(agent: AgentOption = Agent.pi) -> None:
         elif current == _bundled_extension(_approved_projects(current)):
             state = "up to date"
         else:
-            state = "differs from bundled version; run init to preview an update"
+            state = (
+                "differs from bundled version and may send advice; "
+                "run init to preview an update, then restart Pi"
+            )
         typer.echo(f"Pi extension: {state} ({target})")
         if manifest:
             approved = str(manifest) in _approved_projects(current)
-            typer.echo(f"Automatic audit approval: {'approved' if approved else 'not approved'}")
+            typer.echo(
+                f"Project instrumentation approval: {'approved' if approved else 'not approved'}"
+            )
         typer.echo(f"Default Pi session directory for this cwd: {_default_pi_session_dir(cwd)}")
         if session_dir := os.environ.get("PI_CODING_AGENT_SESSION_DIR"):
             typer.echo(f"Custom Pi session directory: {session_dir}; select logs explicitly.")

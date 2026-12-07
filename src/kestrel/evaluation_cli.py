@@ -393,12 +393,12 @@ def bench_run(
         float | None,
         typer.Option(
             "--max-usd",
-            help="AUT provider-USD cap. Default $5 on paid Edison/Kosmos.",
+            help="AUT posted-spend stop threshold. Default $5 on paid Edison/Kosmos.",
         ),
     ] = None,
     max_wall_s: Annotated[
         float | None,
-        typer.Option("--max-wall-s", help="AUT wall-clock cap in seconds."),
+        typer.Option("--max-wall-s", help="Local AUT watchdog timeout in seconds."),
     ] = None,
     stop_if_usage_unposted: Annotated[
         bool,
@@ -732,9 +732,9 @@ def run_agent(
         typer.Option(
             "--max-batch-usd",
             help=(
-                "Stop launching remaining replicates when observed provider USD "
-                "for this command reaches this sum. Unknown cost is not under-budget. "
-                "Each replicate still has --max-usd."
+                "Stop launching additional replicates when observed posted provider USD "
+                "for this command reaches this sum (not a charge limit). Unknown cost is "
+                "not under-budget."
             ),
         ),
     ] = None,
@@ -770,9 +770,8 @@ def run_agent(
         typer.Option(
             "--max-usd",
             help=(
-                "AUT provider-USD cap (Kosmos/Edison). Default $5 on paid runs, or "
-                "KESTREL_AUT_MAX_USD. No hard USD ceiling without incremental provider "
-                "usage or provider-enforced request budgets."
+                "Non-Kosmos (e.g. Edison named-job) posted-spend threshold, not a charge "
+                "limit. Default $5 on paid Edison runs, or KESTREL_AUT_MAX_USD."
             ),
         ),
     ] = None,
@@ -780,7 +779,14 @@ def run_agent(
         float | None,
         typer.Option(
             "--max-wall-s",
-            help="AUT wall-clock cap in seconds (backup when usage stays zero mid-run).",
+            help="Non-Kosmos local AUT timeout in seconds. Not supported for Kosmos.",
+        ),
+    ] = None,
+    observation_timeout_s: Annotated[
+        float | None,
+        typer.Option(
+            "--observation-timeout-s",
+            help="Kosmos: exit local polling after this many seconds without stopping Edison.",
         ),
     ] = None,
     stop_if_usage_unposted: Annotated[
@@ -788,8 +794,8 @@ def run_agent(
         typer.Option(
             "--stop-if-usage-unposted",
             help=(
-                "Treat still-zero provider usage after min runtime as over the USD cap "
-                "(unknown is not under-budget)."
+                "Non-Kosmos: request a stop if provider usage is still unposted after "
+                "minimum runtime."
             ),
         ),
     ] = False,
@@ -875,12 +881,43 @@ def run_agent(
         raise typer.BadParameter("Required handoff runs stop on ineligible failures")
     if require_handoff and (out is not None or complete_log_dir is not None or run_id is not None):
         raise typer.BadParameter("Required handoff runs manage per-attempt output and log paths")
-    if (
-        require_handoff
-        and allow_paid_api
-        and any(cap is None or cap <= 0 for cap in (max_usd, max_wall_s, max_batch_usd))
-    ):
-        raise typer.BadParameter("Paid handoff acquisition requires positive session/batch limits")
+    is_kosmos = agent in {"kosmos", "edison-chat"}
+    if is_kosmos:
+        if max_usd is not None:
+            raise typer.BadParameter(
+                "--max-usd is not supported for Kosmos because automatic posted-spend stops "
+                "and parent termination are unverified; use --max-batch-usd to gate additional "
+                "launches"
+            )
+        if max_wall_s is not None:
+            raise typer.BadParameter(
+                "--max-wall-s is not supported for Kosmos; use --observation-timeout-s for "
+                "local polling exit without stopping Edison"
+            )
+        if stop_if_usage_unposted:
+            raise typer.BadParameter(
+                "--stop-if-usage-unposted is not supported for Kosmos because automatic "
+                "per-session stops are unverified"
+            )
+        from kestrel.integrations.kosmos_monitor import validate_observation_timeout
+
+        try:
+            validate_observation_timeout(observation_timeout_s)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from None
+    elif observation_timeout_s is not None:
+        raise typer.BadParameter("--observation-timeout-s is only supported for Kosmos")
+    if require_handoff and allow_paid_api:
+        if is_kosmos:
+            if max_batch_usd is None or max_batch_usd <= 0:
+                raise typer.BadParameter(
+                    "Paid Kosmos handoff acquisition requires a positive --max-batch-usd "
+                    "gate on additional launches"
+                )
+        elif any(cap is None or cap <= 0 for cap in (max_usd, max_wall_s, max_batch_usd)):
+            raise typer.BadParameter(
+                "Paid handoff acquisition requires positive session/batch limits"
+            )
     batch_mode = repeats > 1 or len(artifact) > 1 or max_replacement_attempts > 0
     if batch_mode and complete_log_dir is not None:
         raise typer.BadParameter(
@@ -1016,25 +1053,27 @@ def run_agent(
                 write_index()
                 continue
             agent_kw: dict = {}
-            if agent in {"edison", "kosmos", "edison-chat"}:
+            if agent == "edison":
                 if max_usd is not None:
                     agent_kw["usd_cap"] = max_usd
                 if max_wall_s is not None:
                     agent_kw["timeout_s"] = max_wall_s
                 if stop_if_usage_unposted:
                     agent_kw["cancel_while_usage_unposted"] = True
-                if agent in {"kosmos", "edison-chat"}:
-                    if cancel_when_child:
-                        agent_kw["cancel_when_child_appears"] = True
-                    if max_children is not None:
-                        agent_kw["max_children"] = max_children
-                    if span_addendum:
-                        agent_kw["span_addendum"] = True
-                    agent_kw["attachment_bases"] = [art_path.resolve().parent, Path.cwd()]
-                    if require_handoff:
-                        agent_kw["required_handoff"] = handoff
-                    if complete_log_dir is not None:
-                        agent_kw["complete_log_dir"] = complete_log_dir
+            elif is_kosmos:
+                if observation_timeout_s is not None:
+                    agent_kw["timeout_s"] = observation_timeout_s
+                if cancel_when_child:
+                    agent_kw["cancel_when_child_appears"] = True
+                if max_children is not None:
+                    agent_kw["max_children"] = max_children
+                if span_addendum:
+                    agent_kw["span_addendum"] = True
+                agent_kw["attachment_bases"] = [art_path.resolve().parent, Path.cwd()]
+                if require_handoff:
+                    agent_kw["required_handoff"] = handoff
+                if complete_log_dir is not None:
+                    agent_kw["complete_log_dir"] = complete_log_dir
             a = resolve_agent(agent, allow_paid=allow_paid_api, **agent_kw)
             if mutation:
                 a = resolve_mutation(mutation).apply(a)
@@ -2130,16 +2169,12 @@ def kosmos_monitor(
     complete_log_dir: Annotated[
         Path | None, typer.Option("--complete-log-dir", help="Harvest and state destination.")
     ] = None,
-    max_usd: Annotated[
+    observation_timeout_s: Annotated[
         float | None,
         typer.Option(
-            "--max-usd",
-            help="Posted session+project USD cap (lower bound, not a hard ceiling).",
+            "--observation-timeout-s",
+            help="Exit the local watcher after this many seconds, without stopping Edison.",
         ),
-    ] = None,
-    max_wall_s: Annotated[
-        float | None,
-        typer.Option("--max-wall-s", help="Local poll and harvest deadline in seconds."),
     ] = None,
     persona_id: Annotated[
         str | None, typer.Option("--persona-id", help="Persona id when known.")
@@ -2148,24 +2183,24 @@ def kosmos_monitor(
         Path | None, typer.Option("--state", help="Exact monitor.json path printed at launch.")
     ] = None,
     allow_paid_api: Annotated[
-        bool, typer.Option("--allow-paid-api", help="Permit live Edison GETs and stop POSTs.")
+        bool, typer.Option("--allow-paid-api", help="Permit live Edison read-only GETs.")
     ] = False,
     poll_interval_s: Annotated[
         float, typer.Option("--poll-interval-s", help="Seconds between polls.")
     ] = 5.0,
 ) -> None:
-    """Reattach to a Kosmos run after the original Kestrel process exits.
+    """Passively reattach to a Kosmos run after the original Kestrel process exits.
 
-    Use --state or explicit session/project IDs and caps.
-    Posted USD is a lower bound. Kestrel cannot guarantee a hard USD ceiling without
-    incremental provider usage or provider-enforced request budgets.
+    Read-only GETs only; never launches a turn or requests a stop. Use --state or
+    explicit session/project IDs. Saved thresholds/timers are never inherited. Press
+    Ctrl-C to detach locally.
     """
     from kestrel.execution.batch import grouped_harvest_attempts
     from kestrel.integrations.kosmos_archive import new_run_dir, publish_run
     from kestrel.integrations.kosmos_monitor import (
         KosmosMonitor,
         read_monitor_state,
-        require_monitor_caps,
+        validate_observation_timeout,
     )
 
     if not allow_paid_api:
@@ -2181,11 +2216,9 @@ def kosmos_monitor(
             session_id, project_id = saved["session_id"], saved["project_id"]
             persona_id = saved.get("persona_id")
             complete_log_dir = Path(saved.get("complete_log_dir") or state.parent)
-            max_usd = saved.get("max_usd") if max_usd is None else max_usd
-            max_wall_s = saved.get("max_wall_s") if max_wall_s is None else max_wall_s
         if not session_id or not project_id:
             raise ValueError("Provide --state or --session-id and --project-id")
-        require_monitor_caps(max_usd, max_wall_s)
+        validate_observation_timeout(observation_timeout_s)
         if complete_log_dir is None:
             complete_log_dir = (
                 new_run_dir(
@@ -2201,8 +2234,7 @@ def kosmos_monitor(
             project_id=project_id,
             persona_id=persona_id,
             dest=complete_log_dir,
-            max_usd=max_usd,
-            max_wall_s=max_wall_s,
+            observation_timeout_s=observation_timeout_s,
             state_path=state,
             poll_interval_s=poll_interval_s,
             **({"deployment_provenance": deployment} if deployment else {}),
@@ -2413,8 +2445,7 @@ def _build_cli_stage_executor(
     spec: str,
     *,
     allow_paid_api: bool,
-    max_usd: float | None,
-    max_wall_s: float | None,
+    observation_timeout_s: float | None,
     job_name: str | None,
     deployment_suffix: str | None,
     api_stage: str | None,
@@ -2431,29 +2462,23 @@ def _build_cli_stage_executor(
         return PythonStageExecutor.from_spec(spec)
     if spec in {"kosmos", "edison-chat"}:
         if not allow_paid_api:
-            raise RuntimeError(
-                "Kosmos stage execution requires --allow-paid-api and explicit "
-                "--max-usd / --max-wall-s"
-            )
-        if max_usd is None or max_wall_s is None:
-            raise RuntimeError(
-                "Live Kosmos stage execution requires explicit --max-usd and --max-wall-s"
-            )
+            raise RuntimeError("Kosmos stage execution requires --allow-paid-api")
         from kestrel.integrations.kosmos import KosmosAgentUnderTest
-        from kestrel.integrations.kosmos_monitor import read_monitor_state, require_monitor_caps
+        from kestrel.integrations.kosmos_monitor import (
+            read_monitor_state,
+            validate_observation_timeout,
+        )
 
-        require_monitor_caps(max_usd, max_wall_s)
+        validate_observation_timeout(observation_timeout_s)
 
         def _factory(_stage_task, log_dir: Path, handoff_spec):
             kw: dict = {
                 "complete_log_dir": log_dir,
-                "usd_cap": max_usd,
-                "timeout_s": max_wall_s,
                 "required_handoff": handoff_spec,
                 "upload_addendum": upload_addendum,
             }
-            if ttl_seconds is not None:
-                kw["ttl_seconds"] = ttl_seconds
+            kw["timeout_s"] = observation_timeout_s
+            kw["ttl_seconds"] = ttl_seconds
             if resume_state is not None:
                 deployment = read_monitor_state(resume_state)["deployment_provenance"]
                 kw.update({key: deployment[key] for key in (
@@ -2533,15 +2558,15 @@ def pipeline_run_stage(
     allow_paid_api: Annotated[
         bool, typer.Option("--allow-paid-api", help="Authorize live paid Kosmos API calls.")
     ] = False,
-    max_usd: Annotated[
-        float | None, typer.Option("--max-usd", help="Cumulative posted session+project USD cap.")
-    ] = None,
-    max_wall_s: Annotated[
+    observation_timeout_s: Annotated[
         float | None,
-        typer.Option("--max-wall-s", help="Wall-clock cap for this segment (seconds)."),
+        typer.Option(
+            "--observation-timeout-s",
+            help="Local polling timeout for this segment in seconds; does not stop Edison.",
+        ),
     ] = None,
     ttl_seconds: Annotated[
-        int | None, typer.Option("--ttl-seconds", help="Sandbox TTL (60 to 86400 seconds).")
+        int | None, typer.Option("--ttl-seconds", help="Override Edison sandbox TTL (60-86400 s).")
     ] = None,
     resume_state: Annotated[
         Path | None,
@@ -2576,13 +2601,17 @@ def pipeline_run_stage(
         typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
     ] = True,
 ) -> None:
-    """Execute, resume, or finalize one stage and freeze its verified handoff."""
+    """Execute, resume, or finalize one stage and freeze its verified handoff.
+
+    Fresh Kosmos stages can omit limits. Edison applies its defaults for omitted
+    turn timeout and sandbox TTL. Without --max-wall-s, supply --handoff-source.
+    """
     from kestrel.pipelines import PipelineError, run_pipeline_stage
 
     try:
         if finalize is not None:
             if allow_paid_api or any(v is not None for v in (
-                executor, resume_state, continuation, max_usd, max_wall_s, ttl_seconds,
+                executor, resume_state, continuation, observation_timeout_s, ttl_seconds,
                 job_name, deployment_suffix, api_stage, service_uri, deployment_revision, branch,
             )):
                 raise ValueError("--finalize is offline and does not accept executor options")
@@ -2593,8 +2622,7 @@ def pipeline_run_stage(
         built_exec = _build_cli_stage_executor(
             executor,
             allow_paid_api=allow_paid_api,
-            max_usd=max_usd,
-            max_wall_s=max_wall_s,
+            observation_timeout_s=observation_timeout_s,
             job_name=job_name,
             deployment_suffix=deployment_suffix,
             api_stage=api_stage,
@@ -2605,6 +2633,13 @@ def pipeline_run_stage(
             ttl_seconds=ttl_seconds,
             resume_state=resume_state,
         ) if executor is not None else None
+        if (
+            executor in {"kosmos", "edison-chat"} and observation_timeout_s is None
+            and resume_state is None and handoff_source is None
+        ):
+            raise ValueError(
+                "Kosmos stages without --observation-timeout-s require --handoff-source"
+            )
         record = run_pipeline_stage(
             package,
             stage_id,
@@ -2665,12 +2700,22 @@ def pipeline_run(
     allow_paid_api: Annotated[
         bool, typer.Option("--allow-paid-api", help="Authorize live paid Kosmos API calls.")
     ] = False,
-    max_usd: Annotated[float | None, typer.Option("--max-usd", help="Per-stage USD cap.")] = None,
-    max_wall_s: Annotated[
-        float | None, typer.Option("--max-wall-s", help="Per-stage wall-clock cap (seconds).")
+    observation_timeout_s: Annotated[
+        float | None,
+        typer.Option(
+            "--observation-timeout-s",
+            help="Per-stage local polling timeout in seconds; does not stop Edison.",
+        ),
     ] = None,
     max_batch_usd: Annotated[
-        float | None, typer.Option("--max-batch-usd", help="Cumulative pipeline USD cap.")
+        float | None,
+        typer.Option(
+            "--max-batch-usd",
+            help=(
+                "Stop launching additional stages when observed posted pipeline USD reaches "
+                "this sum (not a charge limit)."
+            ),
+        ),
     ] = None,
     job_name: Annotated[
         str | None, typer.Option("--job-name", help="Custom Kosmos job name.")
@@ -2701,8 +2746,7 @@ def pipeline_run(
     try:
         common = dict(
             allow_paid_api=allow_paid_api,
-            max_usd=max_usd,
-            max_wall_s=max_wall_s,
+            observation_timeout_s=observation_timeout_s,
             job_name=job_name,
             deployment_suffix=deployment_suffix,
             api_stage=api_stage,

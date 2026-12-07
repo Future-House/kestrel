@@ -75,6 +75,42 @@ def test_gemini_neither_failed_nor_unapproved_writes_read_evidence(tmp_path, mon
         assert response == {}
 
 
+def test_gemini_legacy_command_does_not_emit_advice_by_default(tmp_path):
+    root = shutil.copytree(EXAMPLE, tmp_path / "study").resolve()
+    artifact = root / "citation.json"
+    artifact.write_text('{"quote":"fabricated"}')
+    event = {
+        "hook_event_name": "AfterTool",
+        "session_id": "demo",
+        "tool_name": "write_file",
+        "tool_input": {"file_path": str(artifact)},
+        "cwd": str(root),
+        "tool_response": {"returnDisplay": {"filePath": str(artifact)}},
+    }
+    command = [
+        sys.executable,
+        "-m",
+        "kestrel.integrations.command_hooks",
+        "--harness",
+        "gemini",
+        "--project",
+        str(root / "kestrel.verify.json"),
+    ]
+    options = {
+        "input": json.dumps(event),
+        "text": True,
+        "capture_output": True,
+        "timeout": 10,
+        "check": True,
+        "env": {**os.environ, "KESTREL_GEMINI_LOCAL": "1"},
+    }
+    assert json.loads(subprocess.run(command, **options).stdout) == {}
+    advisory = subprocess.run([*command, "--mode", "advisory"], **options)
+    assert (
+        "Check the source" in json.loads(advisory.stdout)["hookSpecificOutput"]["additionalContext"]
+    )
+
+
 @pytest.mark.skipif(
     not os.environ.get("KESTREL_TEST_GEMINI_BIN"), reason="requires Gemini CLI 0.72.0"
 )
@@ -103,6 +139,8 @@ def test_gemini_native_write_feedback_and_session_import(tmp_path, launch, acp_c
             "kestrel.integrations.command_hooks",
             "--harness",
             "gemini",
+            "--mode",
+            "advisory",
             "--project",
             str(manifest),
         ]

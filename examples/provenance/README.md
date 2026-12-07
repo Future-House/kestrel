@@ -98,3 +98,48 @@ Export uses the existing staged-directory helper and a final rename. Ordinary ex
 ## Export interfaces
 
 Use `kestrel report` for a CLI export. Use `write_research_export()` in Python to attach notes or preserve selected artifact bytes. The private and aggregate JSON projections are versioned as `kestrel.research_record/v1` and `kestrel.research_publication/v1`, respectively.
+
+## Retaining and sharing trace text
+
+[Select roles and preview the scope](../../docs/usage.md#retain-selected-pi-message-text) before exporting. The separate `kestrel.research_trace/v1` file, `trace.json`, uses the same source format, session ID and complete-prefix digest as the private report. Each event has the source line and SHA-256 and joins `research.json` by `observation_ref`. Use the private record for parent links, timestamps, failure flags, usage and audits. `text_blocks` and `tool_calls` preserve native content indexes; `null` means no supported block was recorded for that field. Unselected roles do not get trace events. Text is recorded content, not verified fact or an inferred correction. The export is a partial research record, not a complete notebook or a record of work outside the saved session.
+
+The single explicit input must have a Pi v3 header whose `cwd` equals the canonical project directory. A native fork with `parentSession` is rejected for text retention because its copied history may have come from a different project. Branches within one file keep their native parent links. Pi's header is a scope check, not proof of data origin: resumed agents, tool calls, or messages can refer to other projects. Do not opt in an unreviewed source or a session used across project boundaries.
+
+### Schedule local snapshots
+
+Use a trusted external scheduler such as `launchd`, cron, or a systemd timer to run the following one-shot command. Use absolute paths for Kestrel and all inputs in the job. Create the archive in controlled storage with `mkdir -m 700 "$PRIVATE_ARCHIVE"` and copy `SESSION_ID` from the preview. Adding a project, changing roles, or switching to a new session requires editing the job explicitly. Kestrel neither discovers additional files for this command nor installs a job. Disable the scheduler entry to pause or stop collection. Stopping the job does not delete prior snapshots.
+
+```sh
+kestrel report --private --trace-project "$PROJECT" --trace-role user \
+  --archive "$PRIVATE_ARCHIVE" --trace-session-id "$SESSION_ID" "$SESSION"
+```
+
+Run one writer per archive. A new complete prefix produces a new immutable snapshot; an exact copy of a file or a repeated run with the same selection and coverage returns `unchanged` after checking the exported file hashes. Append `--preview` to see whether a snapshot already exists without writing it. The command emits scope and status as JSON on success and exits nonzero on failure; keep any scheduler logs private because they can include paths and identifiers. A partial final line is not retained; after it completes the next run can export it. A malformed complete line fails the run without replacing previous snapshots. The job rereads at most 8 MiB per run and publishes full snapshots rather than deltas. Keep at most 32 snapshots per archive and rotate or move reviewed revisions before the next export. When comparing snapshots, count a repeated `observation_ref` and record SHA-256 only once; a different checksum on the same reference means conflicting source versions, not an independent observation. Filesystem hashes detect byte changes, not the identity or intent of the writer.
+
+Keep the scheduled command, executable, and archive outside the writable project. A protected directory does not isolate an agent running under the same account: use OS isolation that prevents the agent from editing the job or accessing the archive, or run the export manually. Treat the session and all its fields as untrusted data. Use the same isolation for destination configuration and credentials, and do not store approval or credentials in a project manifest.
+
+### Send reviewed records to an approved HTTPS destination
+
+Kestrel never sends reports. To retain a remote copy, make a separate handoff directory under a trusted account, remove restricted material from the copy, and inspect the exact files you intend to send. Review paths, tool labels, findings, identifiers and free text; exclusions by role do not scrub passwords pasted into a message. An external scanner such as [Gitleaks](https://github.com/gitleaks/gitleaks) can flag known credential patterns (`gitleaks stdin --redact=100 < "$REPORT_FILE"`). Do not send on a finding, scan error, or unresolved review concern. A clean scan does not establish that text or research data is safe to share. Do not edit the original checksummed snapshot or reuse its manifest for redacted bytes. If sharing both projections, keep the cross-file references consistent.
+
+For a receiver that supports authenticated HTTPS `PUT` by content hash, set `ARCHIVE_HTTPS` to its approved base URL, without a trailing slash. Set `REPORT_FILE` to a frozen, redacted JSON file in the protected handoff directory, and `APPROVED_SHA256` to its independently reviewed SHA-256. Set `AUTH_HEADER_FILE` to a protected file outside the project containing the receiver's authorization header. Do not put credentials in the URL or use shell tracing. Run this separately for each approved file:
+
+```sh
+(
+  set -eu
+  actual=$(openssl dgst -sha256 -r < "$REPORT_FILE")
+  test "${actual%% *}" = "$APPROVED_SHA256"
+  status=$(curl --disable --silent --show-error --fail --proto '=https' \
+    --noproxy '*' --max-time 30 --request PUT \
+    --header "@$AUTH_HEADER_FILE" --header 'Content-Type: application/json' \
+    --data-binary "@$REPORT_FILE" --output /dev/null --write-out '%{http_code}' \
+    "$ARCHIVE_HTTPS/records/$APPROVED_SHA256")
+  case "$status" in 200|201|204) ;; *) exit 1 ;; esac
+)
+```
+
+This command does not follow redirects or read `.curlrc`. Keep the approved file unchanged through the upload. The receiver must authenticate callers, verify the body hash, make repeated writes to the same record idempotent, and define what success means for storage and retention. On failure, review authorization and retry the same approved bytes after resolving the failure. Kestrel does not manage delivery receipts or retries. Retaining a trace does not authorize training, employment monitoring, cross-organization sharing, or publication; record applicable policy references as caller-owned notes and verify permissions, agreements and provider terms before reuse.
+
+### Format and next scope
+
+[OpenTelemetry GenAI conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/) and [OpenInference](https://openinf.dev/spec/semantic_conventions.html) describe operation spans and message attributes. [Harbor ATIF](https://docs.harborframework.com/agents/atif) describes agent trajectories as steps and observations. These are useful downstream mappings, but replacing the saved-session projection with spans or steps would require separate rules for native branches, record hashes and versioned scientific findings. The initial format stays with JSON and the existing observation references, with no SDK or collector dependency. Add another content adapter when its native format and project-scope checks are testable. Unattended remote transmission needs an isolated approval mechanism and a receiver-specific disclosure policy; scheduling local snapshots does not authorize it.

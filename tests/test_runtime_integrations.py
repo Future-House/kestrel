@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -72,7 +73,8 @@ def test_claude_findings_recovery_failure_and_unknown_evidence(tmp_path):
     (root / "citation.json").write_text('{"quote":"fabricated"}')
     raw = hook(root)
     obs, response = feedback_hook(raw, project, harness="claude-code")
-    assert obs.audit.findings[0].status == "failed"
+    assert obs.audit.findings[0].status == "failed" and response == {}
+    obs, response = feedback_hook(raw, project, harness="claude-code", advisory=True)
     assert "Check the source" in response["hookSpecificOutput"]["additionalContext"]
     assert set(response) == {"hookSpecificOutput"}  # No tool output replacement or blocking.
     assert json.loads(raw)["tool_response"] == {"original": "retained"}
@@ -80,7 +82,7 @@ def test_claude_findings_recovery_failure_and_unknown_evidence(tmp_path):
     obs, response = feedback_hook(raw, project, harness="claude-code")
     assert obs.audit.findings[0].status == "passed" and response == {}
     (root / "source.txt").unlink()
-    obs, response = feedback_hook(raw, project, harness="claude-code")
+    obs, response = feedback_hook(raw, project, harness="claude-code", advisory=True)
     assert obs.audit.findings[0].status == "unverified"
     assert "unverified" in response["hookSpecificOutput"]["additionalContext"]
     for event in ("PostToolUseFailure", "PreToolUse", "Stop"):
@@ -89,7 +91,7 @@ def test_claude_findings_recovery_failure_and_unknown_evidence(tmp_path):
         )
         assert obs.audit is None and response == {}
     obs, response = feedback_hook(raw, root / "missing.json", harness="claude-code")
-    assert obs.monitor_outcome == "unavailable" and response
+    assert obs.monitor_outcome == "unavailable" and response == {}
 
 
 def test_hook_routing_and_codex_remote_filesystems(tmp_path, monkeypatch):
@@ -130,7 +132,7 @@ def test_hook_routing_and_codex_remote_filesystems(tmp_path, monkeypatch):
                 project,
                 harness="codex",
             )
-            assert obs.monitor_outcome == "unavailable" and response
+            assert obs.monitor_outcome == "unavailable" and response == {}
             assert obs.audit is None
     obs, response = feedback_hook(
         hook(tmp_path, tool_input={"file_path": str(root / "citation.json")}),
@@ -222,7 +224,7 @@ def test_codex_requires_completed_local_target_before_reading_evidence(tmp_path,
             obs, response = feedback_hook(
                 hook(root, **{**event, **overrides}), project, harness="codex"
             )
-            assert obs.audit is None and obs.monitor_outcome == "unavailable" and response
+            assert obs.audit is None and obs.monitor_outcome == "unavailable" and response == {}
         record(citation)
         last = rollout.read_bytes().splitlines(keepends=True)[-1]
         with rollout.open("ab") as stream:
@@ -238,7 +240,8 @@ def test_codex_requires_completed_local_target_before_reading_evidence(tmp_path,
     citation.write_text('{"quote":"fabricated"}')
     raw = hook(root, **event)
     obs, response = feedback_hook(raw, project, harness="codex")
-    assert obs.audit.findings[0].status == "failed"
+    assert obs.audit.findings[0].status == "failed" and response == {}
+    _, response = feedback_hook(raw, project, harness="codex", advisory=True)
     assert "Check the source" in response["hookSpecificOutput"]["additionalContext"]
     saved = read_codex_session(rollout).observations
     assert [o.kind for o in saved] == ["tool_result", "verification"]
@@ -361,7 +364,7 @@ def test_pi_environment_loading_lifecycle_tools_and_feedback(tmp_path):
             "Run fixture.",
         ],
         cwd=root,
-        env=pi_environment(tmp_path, actions),
+        env={**pi_environment(tmp_path, actions), "KESTREL_ADVISORY": "1"},
         text=True,
         capture_output=True,
         timeout=30,
@@ -384,7 +387,7 @@ def test_pi_environment_loading_lifecycle_tools_and_feedback(tmp_path):
 
 @pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi 1.8")
 @pytest.mark.parametrize("approved", [False, True])
-def test_installed_pi_default_discovery_feedback_and_export(tmp_path, approved):
+def test_installed_pi_default_discovery_and_export(tmp_path, approved):
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
     actions = [
         {"name": "write", "input": {"path": "citation.json", "content": '{"quote":"invented"}'}},
@@ -423,12 +426,12 @@ def test_installed_pi_default_discovery_feedback_and_export(tmp_path, approved):
     run("kestrel", "usage", code=2)
     output = run("pi", "--offline", "--mode", "json", "Write and correct a synthetic quotation.")
     findings = json.loads(run("kestrel", "findings", "--json"))
-    if approved:
-        assert [f["status"] for f in findings] == ["failed", "passed"]
-        assert "Kestrel verification (advisory)" in output
-    else:
-        assert findings == []
-        assert "Kestrel verification (advisory)" not in output
+    assert findings == []
+    assert "Kestrel verification (advisory)" not in output
+    [session] = (settings.parent / "sessions").rglob("*.jsonl")
+    kinds = {o.kind for o in read_pi_session(session).observations}
+    assert ("session_start" in kinds) is approved
+    assert "verification" not in kinds
     usage = json.loads(run("kestrel", "usage", "--json"))
     assert usage["sessions"] == 1
     assert usage["records"]
@@ -442,6 +445,59 @@ def test_installed_pi_default_discovery_feedback_and_export(tmp_path, approved):
     run("kestrel", "uninstall", "--apply")
     assert not target.exists()
     assert settings.read_bytes() == before
+
+
+@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi 1.8")
+def test_pi_recording_preserves_provider_context(tmp_path, record_property):
+    root = shutil.copytree(EXAMPLE, tmp_path / "study")
+    artifact = root / "citation.json"
+    original = artifact.read_text()
+    actions = [
+        {"name": "write", "input": {"path": artifact.name, "content": '{"quote":"wrong"}'}},
+        {"name": "write", "input": {"path": artifact.name, "content": original}},
+    ]
+    env = pi_environment(tmp_path, actions, managed=True)
+    baseline = None
+    for mode in ("native", "lifecycle", "live_audit"):
+        artifact.write_text(original)
+        context = tmp_path / f"{mode}-context.jsonl"
+        session = tmp_path / f"{mode}.jsonl"
+        command = ["pi", "--offline"]
+        if mode != "native":
+            command += ["-e", str(EXTENSION), "--kestrel-project", "kestrel.verify.json"]
+        if mode == "live_audit":
+            command += ["--kestrel-live-audit"]
+        start = time.perf_counter()
+        result = subprocess.run(
+            [*command, "--mode", "json", "--session", str(session), "Run controlled writes."],
+            cwd=root,
+            env={**env, "KESTREL_FIXTURE_CONTEXT": str(context)},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        record_property(f"{mode}_elapsed_seconds", time.perf_counter() - start)
+        assert result.returncode == 0, result.stderr
+        record_property(f"{mode}_session_bytes", session.stat().st_size)
+        assert artifact.read_text() == original
+        observations = read_pi_session(session).observations
+        assert sum(o.kind == "tool_result" and o.failed is False for o in observations) == 2
+        starts = [o.origin for o in observations if o.kind == "session_start"]
+        assert starts == (["kestrel_reported"] if mode != "native" else [])
+        findings = [o for o in observations if o.audit]
+        assert [o.audit.findings[0].status for o in findings] == (
+            ["failed", "passed"] if mode == "live_audit" else []
+        )
+        if findings:
+            record_property(
+                "live_audit_probe_seconds", sum(o.probe_elapsed_seconds for o in findings)
+            )
+        captured = [json.loads(line) for line in context.read_text().splitlines()]
+        assert len(captured) == 3
+        if mode == "native":
+            baseline = captured
+        else:
+            assert captured == baseline
 
 
 @pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi 1.8")
@@ -470,7 +526,7 @@ def test_pi_manifest_changes_refresh_routing_and_audit_all_subjects(tmp_path):
             "Run fixture.",
         ],
         cwd=root,
-        env=pi_environment(tmp_path, actions),
+        env={**pi_environment(tmp_path, actions), "KESTREL_LIVE_AUDIT": "1"},
         text=True,
         capture_output=True,
         timeout=20,
@@ -494,7 +550,7 @@ def test_pi_unavailable_audit_preserves_write_and_manual_verification(tmp_path):
     root = shutil.copytree(EXAMPLE, tmp_path / "study")
     actions = [{"name": "write", "input": {"path": "citation.json", "content": "artifact"}}]
     env = pi_environment(tmp_path, actions)
-    env["KESTREL_PROJECT"] = "missing.json"
+    env.update(KESTREL_PROJECT="missing.json", KESTREL_LIVE_AUDIT="1")
     session = tmp_path / "session.jsonl"
     command = [shutil.which("pi"), "--offline", "--mode", "json", "--session", str(session)]
     result = subprocess.run(
@@ -507,7 +563,7 @@ def test_pi_unavailable_audit_preserves_write_and_manual_verification(tmp_path):
     assert (
         next(o for o in observations if o.kind == "verification").monitor_outcome == "unavailable"
     )
-    assert "Kestrel audit unavailable" in session.read_text()
+    assert "Kestrel audit unavailable" not in session.read_text()
     env["KESTREL_PROJECT"] = "kestrel.verify.json"
     assistant_count = sum(o.kind == "assistant" for o in observations)
     result = subprocess.run(
@@ -516,7 +572,7 @@ def test_pi_unavailable_audit_preserves_write_and_manual_verification(tmp_path):
     assert result.returncode == 0, result.stderr
     observations = read_pi_session(session).observations
     assert any(o.audit and len(o.audit.findings) == 2 for o in observations)
-    assert any(o.kind == "feedback" and o.origin == "kestrel_reported" for o in observations)
+    assert not any(o.kind == "feedback" for o in observations)  # No custom model message.
     assert sum(o.kind == "assistant" for o in observations) == assistant_count
 
 
@@ -611,6 +667,7 @@ def test_pi_acp_client_path_not_zed_ui(tmp_path):
     assert not extension.exists()
     run("kestrel", "init", "--project", "--apply")
     # Exercise both launch paths with the exact same managed extension and approval.
+    env["KESTREL_ADVISORY"] = "1"
     run("pi", "--offline", "--mode", "json", "Run CLI fixture.")
     sessions = Path(env["PI_CODING_AGENT_SESSION_DIR"])
     [cli_path] = sessions.rglob("*.jsonl")
@@ -707,8 +764,10 @@ def test_pi_acp_client_path_not_zed_ui(tmp_path):
     assert not extension.exists() and settings.read_bytes() == before
 
 
-@pytest.mark.parametrize("launch", ["cli", "acp"])
-def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path, launch, acp_client):
+@pytest.mark.parametrize("launch,advisory", [("cli", False), ("cli", True), ("acp", True)])
+def test_claude_process_with_local_scripted_anthropic_endpoint(
+    tmp_path, launch, advisory, acp_client
+):
     if launch == "cli":
         if not os.environ.get("KESTREL_TEST_CLAUDE"):
             pytest.skip("requires Claude Code 2.1.321")
@@ -828,7 +887,8 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path, launch,
     }
     try:
         subprocess.run(
-            [executable, "init", "--agent", "claude-code", "--project", "--apply"],
+            [executable, "init", "--agent", "claude-code", "--project", "--apply"]
+            + (["--advisory"] if advisory else []),
             cwd=root,
             env=env,
             capture_output=True,
@@ -896,6 +956,21 @@ def test_claude_process_with_local_scripted_anthropic_endpoint(tmp_path, launch,
             return
 
         session = claude()
+        if not advisory:
+            assert citation.read_text() == '{"quote":"fabricated"}' and not outside.exists()
+            assert len(requests) == 2
+            followup = json.dumps(requests[1])
+            for marker in ("Kestrel verification", "Check the source version", "kestrel.audit/v1"):
+                assert marker not in followup
+            assert "File created successfully" in followup
+            [source] = base.glob(f"projects/*/{session}.jsonl")
+            findings = [
+                o.audit.findings[0].status
+                for o in read_claude_session(source).observations
+                if o.audit
+            ]
+            assert findings == ["failed"]
+            return
         assert 3 <= len(requests) <= 6
         assert citation.read_text() == corrected and outside.exists()
         assert "Kestrel verification (advisory)" in json.dumps(requests[1:])
@@ -1121,6 +1196,8 @@ def test_codex_hook_delivery_and_saved_usage(tmp_path, launch, alpha, acp_client
             "kestrel.integrations.command_hooks",
             "--harness",
             "codex",
+            "--mode",
+            "advisory",
             "--project",
             str(root / "kestrel.verify.json"),
         ]

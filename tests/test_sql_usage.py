@@ -122,9 +122,9 @@ def test_sql_can_trigger_existing_edison_soft_stop_without_adding_totals():
 def test_kosmos_sql_compares_session_only_and_uses_existing_interrupt(tmp_path):
     fake = FakeKosmos()
     reader = FakeReader(event(usd="2.00"))
-    agent = _kosmos_agent(fake, tmp_path, usd_cap=1.0, sql_usage=SqlUsageCollector(reader))
+    agent = _kosmos_agent(fake, tmp_path, sql_usage=SqlUsageCollector(reader))
     run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="sql-cap")
-    assert fake.interrupts == [SESSION]
+    assert fake.interrupts == []
     assert run.usage.cost.amount < 1.0
     sql = run.usage.extra["sql_usage"]
     assert sql["extra"]["api_comparison"]["amount_usd"] == {

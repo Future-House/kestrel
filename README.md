@@ -1,6 +1,6 @@
 # Kestrel
 
-Kestrel checks scientific artifacts, accounts for recorded agent resources, and links findings to the observations that support them. It works alongside your coding agent; the agent still runs your tools and manages its own sessions.
+Kestrel checks scientific artifacts, accounts for recorded agent resources, and links findings to the records that support them. It uses existing agents and their native sessions. You can audit artifacts and analyze saved sessions without installing a runtime adapter.
 
 ## Install and run an audit
 
@@ -14,34 +14,32 @@ cd "$example_dir"
 kestrel audit
 ```
 
-The audit checks the quotation and the declared evaluation split without an agent. Change `32` to `33` inside the quotation in `citation.json`, then audit again. The quotation check fails; restoring `32` makes it pass. Neither result establishes that the source supports a scientific conclusion.
+The audit checks the quotation and the declared evaluation split. Change `32` to `33` inside the quotation in `citation.json` and rerun the audit to see a failed finding. Restoring `32` makes it pass. Neither result establishes that the source supports a scientific conclusion. Projects can supply their own versioned verifiers.
 
-## Get feedback during a Pi session
-
-With Pi 1.8, run `kestrel init --project` from the example directory to preview the user-wide adapter install and approval for this manifest. Repeat with `--apply`, then restart Pi in that directory. Ask Pi to replace the quotation with `invented quote`, then to correct it using `source.txt`. On supported writes and edits, Kestrel records an audit and adds advice to the tool result without blocking the edit. After the session:
+## Analyze existing sessions
 
 ```sh
-kestrel findings
-kestrel report --out .kestrel/exports/example
-kestrel uninstall --apply
+kestrel usage /path/to/pi-session.jsonl
+kestrel findings /path/to/pi-session.jsonl
+kestrel report --out .kestrel/exports/revision-1 /path/to/pi-session.jsonl
 ```
 
-The export contains per-session aggregates, a checksummed manifest, and a draft methods disclosure. Review these before sharing. Use `--private` only for a controlled local directory: that export also includes linked observations and individual findings. Removal leaves the agent's sessions and existing exports in place.
+Usage separates captured token counts, missing measurements, and cost estimates. Reports include per-session summaries, a checksummed manifest, and a draft methods disclosure. `findings` reads audits retained during a session; use `kestrel audit` for a retrospective check of local artifacts. `report --private` also includes linked observations and individual findings. Use controlled storage and review exports before sharing.
 
-To inspect existing Pi sessions without installing the adapter, run `kestrel usage` from the directory where Pi started, or pass session paths explicitly. The summary separates observed token counts, missing measurements, and estimated costs.
-
-## Integrations
-
-| Agent | Live audits | Session import |
+| Harness | Saved sessions | Optional runtime coverage |
 | --- | --- | --- |
-| Pi | CLI and ACP | CLI and ACP |
-| Claude Code | CLI and ACP | CLI and ACP |
-| Gemini CLI | Local CLI | CLI and ACP |
-| Codex | Local `apply_patch` in CLI and ACP (`0.176.0-alpha.11`) | CLI and ACP |
-| OpenCode | CLI and ACP | CLI and ACP |
+| Pi | CLI and ACP | Lifecycle entries; opt-in checks on native `write` and `edit` |
+| Claude Code | CLI and ACP | Managed live audit on native writes and edits |
+| Gemini CLI | CLI and ACP | Local `write_file` audit with explicit advisory feedback only |
+| Codex | Local paginated rollouts | Scoped native `apply_patch` audit with locality and matching completion (`0.176.0-alpha.11`) |
+| OpenCode | CLI and ACP exports | Native `write` audit linked through unsanitized tool metadata |
 
-See the [usage guide](docs/usage.md) for setup, or run `kestrel audit` to check local artifacts directly.
+No adapter is required or installed by default. When enabled, Pi records lifecycle events for approved projects without automatically auditing writes. Live audits in Pi, Claude Code, Codex, and OpenCode can record findings without intentionally adding model-facing advice; the [usage guide](docs/usage.md) lists mode-specific validation, upgrade steps, and coverage limits. Live audits still add work to the tool path. Advice is an explicit experimental treatment and may disclose evidence to the provider.
 
-See [CLI and Python usage](docs/usage.md), [scientific verification examples](examples/scientific_verification), [provenance exports](examples/provenance), and [pipeline workflows](docs/pipelines.md).
+## Compare changes to a workflow
+
+Use [pipeline packages](docs/pipelines.md) to version stages and ordinary input files, freeze intermediate handoffs, compare instruction variants, and run the existing agent interface. [Evaluation and review](docs/usage.md#reproduce-and-review-an-evaluation) cover reproducible recipes, saved outcome evidence, and review against project-defined criteria. Confirm promising changes on independent inputs, and keep improvements in ordinary prompts, skills, scripts, or configurations so they can run without Kestrel.
+
+See [scientific verification examples](examples/scientific_verification), [provenance exports](examples/provenance), and [measurement limits](docs/usage.md#measurement-coverage-and-limits).
 
 Kestrel is distributed under the [Apache 2.0 license](LICENSE).

@@ -350,10 +350,11 @@ def test_unique_known_usd_trips_cap_on_many_small_children(tmp_path):
     fake.get_tasks = lambda **kw: [
         {"id": child.execution_id, "status": "in progress"} for child in kids
     ]
-    agent = _agent(fake, tmp_path, usd_cap=0.10, min_runtime_s=0)
-    run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="many")
-    assert fake.cancels
-    assert SESSION not in fake.cancels
+    agent = _agent(fake, tmp_path, min_runtime_s=0)
+    run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="many")
+    assert run.usage.cost.amount == pytest.approx(0.21)
+    assert fake.cancels == []
+    assert fake.interrupts == []
 
 
 def test_attachments_uploaded_and_passed_to_send(tmp_path):
@@ -821,7 +822,6 @@ def test_max_children_cancels(tmp_path):
     agent = _agent(
         fake,
         tmp_path,
-        usd_cap=5.0,
         max_children=1,
         min_runtime_s=0,
         project_id=PROJECT,

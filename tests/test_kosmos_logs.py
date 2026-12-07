@@ -504,7 +504,7 @@ def test_runner_calls_complete_log_and_does_not_sum_children(tmp_path):
     assert "agent_state" not in (resp.trace or {})
     assert fake.usage_calls[0][0] == SESSION
     UUID(fake.usage_calls[0][0])
-    assert fake.interrupts == [SESSION]
+    assert fake.interrupts == []
 
 
 def test_echo_complete_log_hook(tmp_path):
@@ -670,10 +670,10 @@ def test_required_handoff_gates_aut_completion(tmp_path, flow):
         clock=lambda: wall[0],
     )
     assert fake.sends == (1 if flow == "already_uploaded" else 2)
-    assert fake.interrupts == ([SESSION] if flow == "stale_gate" else [])
+    assert fake.interrupts == []
     if flow in {"blocked", "bad_hash", "stale_gate"}:
         assert result.status == AgentRunStatus.INCOMPLETE
-        assert ("wall limit" if flow == "stale_gate" else "handoff_blocked") in (
+        assert ("local observation timeout" if flow == "stale_gate" else "handoff_blocked") in (
             result.incomplete_reason
         )
     else:
@@ -747,13 +747,12 @@ def test_stable_assistant_text_without_children_is_incomplete(tmp_path):
     assert fake.sends == 1
     assert fake.cancels == []
     assert run.status == AgentRunStatus.INCOMPLETE
-    assert fake.interrupts == [SESSION]
+    assert fake.interrupts == []
     state = json.loads((tmp_path / "idle" / "monitor.json").read_text())
-    assert state["stop_requested"] is True
+    assert state["stop_requested"] is False
     assert state["stop_confirmed"] is False
+    assert state["observation_exit_reason"] == "observation_timeout"
     assert state["kosmos_complete"] is False
-    assert state["session_turn_observation"] == "no_active_turn_at_interrupt"
-    assert state["cancel_attempts"][0]["status_after"] == "no_session"
     manifest = json.loads((tmp_path / "idle" / "manifest.json").read_text())
     assert manifest["cancel"]["observed_stop"] is False
     assert (tmp_path / "idle" / "sandbox_claim.json").is_file()
@@ -886,7 +885,7 @@ def test_chat_interrupt_404_still_cancels_children(tmp_path):
             raise Http404()
 
     fake = Interrupt404()
-    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    agent = _agent(fake, tmp_path, max_children=1, min_runtime_s=0)
     run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="int404")
     assert fake.interrupts == [SESSION]
     assert CHILD in fake.cancels
@@ -913,7 +912,7 @@ def test_chat_interrupt_uses_http_client_post(tmp_path):
             self.client = HttpClient()
 
     fake = NoSdkInterrupt()
-    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    agent = _agent(fake, tmp_path, max_children=1, min_runtime_s=0)
     run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="inthttp")
     assert fake.client.urls == [f"/v0.1/chat/{SESSION}/interrupt"]
     assert CHILD in fake.cancels
@@ -921,7 +920,9 @@ def test_chat_interrupt_uses_http_client_post(tmp_path):
 
 def test_cancel_on_cap_once_then_harvest(tmp_path):
     fake = FakeKosmos()
-    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    with pytest.raises(ValueError, match="usd_cap"):
+        _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    agent = _agent(fake, tmp_path, max_children=1, min_runtime_s=0)
     run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="cap")
     assert fake.sends == 1
     assert fake.interrupts == [SESSION]
@@ -929,13 +930,15 @@ def test_cancel_on_cap_once_then_harvest(tmp_path):
     assert SESSION not in fake.cancels
     assert fake.cancels[0] == CHILD
     assert run.results[0].response is not None
-    assert run.results[0].response.metadata.get("usd_cap_reached") is True
+    assert run.results[0].response.metadata.get("stop_reason") == "max_children"
     man = tmp_path / "cap" / "manifest.json"
     assert man.is_file()
     payload = json.loads(man.read_text())
     assert payload["cancel"]["n_attempts"] >= 2
     assert payload["cancel"]["attempts"][0]["op"] == "chat_interrupt"
     assert payload["cancel"]["attempts"][0]["id"] == SESSION
+    assert payload["cancel"]["parent_interrupt"]["termination_verified"] is False
+    assert CHILD in payload["cancel"]["worker_cancellations"]["requested_ids"]
     child_cancels = [a for a in payload["cancel"]["attempts"] if a.get("id") == CHILD]
     assert child_cancels and child_cancels[0].get("op") == "cancel_task"
 
@@ -952,7 +955,7 @@ def test_cancel_uses_get_tasks_when_usage_has_no_children(tmp_path):
             return [{"id": EXTRA, "status": "in progress"}]
 
     fake = NoUsageKids()
-    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    agent = _agent(fake, tmp_path, max_children=1, min_runtime_s=0)
     run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="cap2")
     assert fake.sends == 1
     assert fake.interrupts == [SESSION]
@@ -982,7 +985,7 @@ def test_cancel_skips_usage_heron_from_other_project(tmp_path):
             return [{"id": EXTRA, "status": "in progress"}]
 
     fake = OtherProjectHeron()
-    agent = _agent(fake, tmp_path, usd_cap=0.05, min_runtime_s=0)
+    agent = _agent(fake, tmp_path, max_children=1, min_runtime_s=0)
     run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="skip-foreign")
     assert EXTRA in fake.cancels
     assert CHILD not in fake.cancels
@@ -1037,11 +1040,11 @@ def test_usd_cap_ignores_sibling_persona_usage(tmp_path):
             return []
 
     fake = SiblingTree()
-    agent = _agent(fake, tmp_path, usd_cap=1.0, min_runtime_s=0)
+    agent = _agent(fake, tmp_path, min_runtime_s=0)
     run = run_artifact(
         kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="sibling-cap"
     )
-    assert fake.interrupts == [SESSION]  # wall timeout, not USD cap
+    assert fake.interrupts == []
     assert fake.cancels == []
     assert run.usage.cost.amount == pytest.approx(0.05)
     meta = run.results[0].response.metadata if run.results[0].response else {}
@@ -1084,10 +1087,8 @@ def test_cancel_when_child_appears_uses_project_task_id(tmp_path):
     agent = _agent(
         fake,
         tmp_path,
-        usd_cap=5.0,
         min_runtime_s=0,
         cancel_when_child_appears=True,
-        cancel_while_usage_unposted=False,
     )
     run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="kid")
     assert fake.sends == 1

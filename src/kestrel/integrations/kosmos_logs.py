@@ -557,10 +557,62 @@ def _search_entry_id(row: Any) -> str | None:
     return as_id(dumped.get("id") or dumped.get("data_storage_id") or dumped.get("entry_id"))
 
 
+_WORKER_TERMINAL = frozenset(
+    {"success", "fail", "failed", "cancelled", "truncated", "interrupted"}
+)
+
+
 def _attempt_looks_stopped(attempt: dict[str, Any]) -> bool:
     return attempt.get("op") == "cancel_task" and str(
         attempt.get("status_after") or ""
     ).lower() in {"cancelled", "interrupted"}
+
+
+def _norm_status(value: Any) -> str | None:
+    if hasattr(value, "value"):
+        value = value.value
+    cleaned = str(value or "").strip().lower()
+    return cleaned or None
+
+
+def summarize_stop_attempts(attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Separate unverified parent chat interrupts from per-worker cancel_task outcomes."""
+    parent_attempts = [
+        a for a in attempts if isinstance(a, dict) and a.get("op") == "chat_interrupt"
+    ]
+    last_parent = parent_attempts[-1] if parent_attempts else {}
+    requested_ids: list[str] = []
+    worker_outcomes: dict[str, str | None] = {}
+    for attempt in attempts:
+        if not isinstance(attempt, dict) or attempt.get("op") != "cancel_task":
+            continue
+        tid = str(attempt.get("id") or "").strip()
+        if not tid:
+            continue
+        if tid not in requested_ids:
+            requested_ids.append(tid)
+        after = _norm_status(attempt.get("status_after"))
+        if after is not None or tid not in worker_outcomes:
+            worker_outcomes[tid] = after
+    observed_terminal = [
+        tid for tid in requested_ids if worker_outcomes.get(tid) in _WORKER_TERMINAL
+    ]
+    unconfirmed = [tid for tid in requested_ids if tid not in observed_terminal]
+    return {
+        "parent_interrupt": {
+            "requested": bool(parent_attempts),
+            "n_attempts": len(parent_attempts),
+            "http_status": last_parent.get("status"),
+            "response_status": _norm_status(last_parent.get("status_after")),
+            "termination_verified": False,
+        },
+        "worker_cancellations": {
+            "requested_ids": requested_ids,
+            "observed_terminal_ids": observed_terminal,
+            "unconfirmed_ids": unconfirmed,
+            "outcomes": worker_outcomes,
+        },
+    }
 
 
 def harvest_kosmos_session(
@@ -780,16 +832,20 @@ def harvest_kosmos_session(
             seen_pref.add(p)
             pref_out.append(p)
 
+    stop_outcomes = summarize_stop_attempts(cancel_attempts or [])
     cancel_block = {
         "attempts": cancel_attempts or [],
         "n_attempts": len(cancel_attempts or []),
         "observed_stop": any(_attempt_looks_stopped(a) for a in (cancel_attempts or [])),
+        "parent_interrupt": stop_outcomes["parent_interrupt"],
+        "worker_cancellations": stop_outcomes["worker_cancellations"],
         "note": (
-            "Aries stop is POST /v0.1/chat/{session_id}/interrupt (Crow-UI stop). "
-            "cancel_task is POST /v0.1/trajectories/{id}/cancel for this-project children. "
-            "Session-id cancel_task 404s and is not used. Polling cannot abort an in-flight "
-            "token stream. observed_stop denotes a child trajectory reported as cancelled "
-            "or interrupted; it does not confirm an Aries session stop."
+            "Parent stop is POST /v0.1/chat/{session_id}/interrupt; parent termination is "
+            "not independently verifiable via Edison public APIs and does not stop workers. "
+            "Worker cancellation is a separate POST /v0.1/trajectories/{id}/cancel for "
+            "this-project workers, checked per worker via get_task. Session-id cancel_task "
+            "404s and is not used. observed_stop denotes a worker trajectory reported as "
+            "cancelled or interrupted; it does not confirm parent session termination."
         ),
     }
 

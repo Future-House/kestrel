@@ -271,14 +271,51 @@ per-stage USD, tokens, elapsed time, and provenance (`kestrel.pipeline_stage_run
 Kosmos verification is still pending an approved paid run. Other harnesses (Pi, Claude Code,
 Codex) have no Kestrel stage adapter.
 
+### Observe a fresh Kosmos stage
+
+A fresh Kosmos stage requires `--allow-paid-api`. If `--observation-timeout-s` is omitted,
+`--handoff-source` is required and Kestrel sends no automatic follow-up at an app gate. If
+Edison ends the turn without a validated handoff, polling may continue until Ctrl-C because
+a missing handoff does not establish turn status. A failed or ambiguous dispatch leaves `log/launch.json`; do not
+retry the launch in a new directory until the prior dispatch is resolved. Kestrel refuses a
+second fresh launch into the same stage log directory.
+
 ### Recover a Kosmos pipeline stage
 
 Keep the stage's `log/` directory on durable storage if the submitter runs in a job that may
 be evicted. `run-stage` writes and prints the exact `monitor.json` path after Edison returns a
-session ID and before polling. If the submitter exits, reattach with `kestrel kosmos monitor
---state PATH --allow-paid-api`. Wait for that command to finish before recovering the stage.
-A monitor exit on wall time does not stop the remote turn. Verify that the prior turn and its
-children are no longer running before sending a continuation or freezing their outputs.
+session ID and before polling. If the submitter exits, reattach passively with `kestrel kosmos
+monitor --state PATH --allow-paid-api`. Passive reattachment issues session-scoped and
+project-scoped GET requests only and never launches a turn or requests a stop. You can also
+specify `--session-id` and `--project-id` instead of `--state`. Press Ctrl-C to detach locally,
+or set `--observation-timeout-s` to end local polling and harvesting on a local deadline for
+that invocation without stopping Edison.
+
+Kestrel separates parent interrupts from worker cancellations because live dev probes showed
+that `POST /v0.1/chat/{session_id}/interrupt` does not stop worker trajectories and Edison
+public APIs expose no independent parent execution status, whereas separate `cancel_task`
+requests (`POST /v0.1/trajectories/{id}/cancel`, checked via `get_task`) transition known
+this-project workers to `cancelled`. To request an explicit stop while the original Kestrel
+launcher is still watching, send `SIGTERM` to the launcher process (or use the Edison chat Stop
+control externally); Kestrel posts the parent chat interrupt (`stop_outcomes.parent_interrupt`
+with `termination_verified: false`) and separately calls `cancel_task` with `get_task`
+post-checks on known non-terminal this-project workers (`stop_outcomes.worker_cancellations`,
+also recorded under `cancel.parent_interrupt` and `cancel.worker_cancellations` in
+`manifest.json`). Pressing Ctrl-C (`SIGINT`) detaches locally without sending stop requests.
+An accepted interrupt response, a quiet transcript, a sandbox claim, or a local exit never
+confirms parent termination (`stop_confirmed` remains `false`).
+
+Compatibility decision: because parent termination, automatic posted-spend stops, and automatic
+local wall-watchdog stops are unverified, Kestrel removed `--max-usd`, `--max-wall-s`,
+`--posted-spend-threshold-usd`, and `--stop-if-usage-unposted` from Kosmos commands (`kestrel
+kosmos monitor`, `kestrel pipeline run-stage`, `kestrel pipeline run`, and `kestrel run-agent
+--agent kosmos`) rather than keeping misleading aliases. Passing those removed flags exits with
+CLI usage error 2 before connecting. Legacy `monitor.json` receipts containing `max_usd`,
+`max_wall_s`, `posted_spend_threshold_usd`, or `stop_confirmed: true` remain readable for
+passive reattachment and offline finalization: Kestrel ignores old thresholds and timers,
+forces `stop_confirmed: false`, and preserves historical `cancel_attempts` and `stop_outcomes`.
+Before resuming a stage, let the watcher exit and verify independently that the prior turn and
+its workers are no longer running.
 
 Use the same pinned package, output directory, parameters, runtime inputs, upstream handoffs,
 and `--handoff-source` when recovering. Kestrel checks the saved stage binding and matches
@@ -301,15 +338,23 @@ If the stage still needs work, send one explicit message to the existing session
 ```bash
 kestrel pipeline run-stage PKG extract --output-dir RUN \
   --handoff-source stage_handoff.json --resume-state RUN/extract/log/monitor.json \
-  --executor kosmos --allow-paid-api --max-usd 5 --max-wall-s 900 --ttl-seconds 14400 \
+  --executor kosmos --allow-paid-api --observation-timeout-s 900 --ttl-seconds 14400 \
   --continuation 'Continue the unfinished stage and upload its declared outputs.'
 ```
 
-`--max-usd` is a new **cumulative** cap on posted session and project spend, including
-previous turns; delayed usage makes it a lower bound. `--max-wall-s` is the local wall limit
-for the new segment. Edison also receives a per-turn `timeout` in seconds, with its 30-second
-minimum, and a sandbox `ttl_seconds` (60 to 86400 seconds, default 14400). An ambiguous send
-is recorded before the API call and is not replayed; reattach the monitor to collect evidence.
+Paid Kosmos stage execution and continuation require `--allow-paid-api` (no per-session
+`--max-usd` or `--max-wall-s` safeguard is required or accepted). Optional
+`--observation-timeout-s` sets a local polling deadline for the current segment only and is not
+forwarded to Edison as a turn `timeout` or runtime limit; when it expires, Kestrel harvests,
+marks the segment `incomplete` (`observation_exit_reason: "observation_timeout"`,
+`stop_requested: false`), and exits locally without stopping Edison. Separately, `--ttl-seconds`
+overrides Edison's sandbox `ttl_seconds` (60 to 86400 seconds); otherwise the runner uses
+the client's default. For multi-stage
+(`kestrel pipeline run`) and multi-attempt (`kestrel run-agent --agent kosmos`) runs,
+`--max-batch-usd` gates launching additional stages or replicates once observed posted spend
+reaches the threshold; delayed posted spend is a lower bound, not a charge ceiling for an
+in-flight turn. An ambiguous continuation send is recorded before the API call and is not
+replayed; reattach the monitor to collect evidence.
 
 `monitor.json` and `stage_run.json` both carry `segmented_run`, `resume_of` (the previous
 segment ID), and `segments`. Segment wall times are local observations; a detached observation
@@ -319,5 +364,6 @@ Late posts can appear in a later segment, so deltas are not exact turn costs. Tr
 runs separately from single-turn baselines.
 
 The Python API uses `run_pipeline_stage(..., resume_state=Path(...), continuation=...)`
-with a fresh `KosmosAgentUnderTest` configured for the receipt's deployment and the new limits.
-For offline finalization, pass `finalize_state=Path(...)` and omit `executor`.
+with a fresh `KosmosAgentUnderTest` configured for the receipt's deployment and optional
+local `timeout_s`. For offline finalization, pass `finalize_state=Path(...)` and omit
+`executor`.

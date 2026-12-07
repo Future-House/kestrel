@@ -3,11 +3,14 @@
 import hashlib
 import json
 import shutil
+import socket
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from kestrel.cli import app
 from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.evidence import EvidenceRef
 from kestrel.reports.provenance import (
@@ -98,6 +101,186 @@ def workflow(tmp_path):
     path = tmp_path / "private-session.jsonl"
     path.write_bytes(b"".join(map(line, entries)))
     return path, entries
+
+
+def _report(*args):
+    return CliRunner().invoke(app, ["report", *map(str, args)])
+
+
+def test_trace_is_opt_in_and_linked(workflow, tmp_path, monkeypatch):
+    def reject_network(*args, **kwargs):
+        pytest.fail("local report tried to open a network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    source, entries = workflow
+    entries[0]["cwd"] = str(tmp_path.resolve())
+    entries[1]["message"]["content"] = [
+        {"type": "thinking", "thinking": "excluded-reasoning"},
+        {"type": "image", "data": "excluded-image"},
+        {
+            "type": "toolCall",
+            "id": "call",
+            "name": "inspect",
+            "arguments": {"token": "excluded-arg"},
+        },
+        {"type": "text", "text": "observed answer"},
+    ]
+    entries[2]["message"]["content"] = "excluded-result"
+    entries += [
+        {
+            "type": "message",
+            "id": "branch",
+            "parentId": "a",
+            "message": {
+                "role": "user",
+                "content": "excluded-user",
+            },
+        },
+        entries[1],
+        {
+            "type": "message",
+            "id": "missing",
+            "parentId": "branch",
+            "message": {"role": "assistant"},
+        },
+    ]
+    source.write_bytes(b"".join(map(line, entries)))
+    default = tmp_path / "default"
+    assert _report(source, "--private", "--out", default).exit_code == 0
+    assert not (default / "trace.json").exists()
+    assert "observed answer" not in (default / "research.json").read_text()
+
+    opts = ("--trace-role", "assistant", "--trace-project", tmp_path)
+    out = tmp_path / "authorized"
+    assert _report(source, *opts, "--out", out).exit_code != 0
+    preview = _report(source, *opts, "--private", "--preview", "--out", out)
+    assert preview.exit_code == 0, preview.output
+    assert json.loads(preview.stdout)["selected_messages"] == 2
+    assert "observed answer" not in preview.stdout and not out.exists()
+
+    result = _report(source, *opts, "--private", "--out", out)
+    assert result.exit_code == 0, result.output
+    record = json.loads((out / "research.json").read_bytes())
+    trace_bytes = (out / "trace.json").read_bytes()
+    assert b"excluded-" not in trace_bytes
+    trace = json.loads(trace_bytes)
+    answer, missing = trace["events"]
+    a, t, v, branch, _ = record["observations"]
+    assert answer == {
+        "observation_ref": a["ref"],
+        "record": a["record"],
+        "role": "assistant",
+        "text_blocks": [{"index": 3, "text": "observed answer"}],
+        "tool_calls": [{"index": 2, "id": t["tool_call_id"], "name": "inspect"}],
+    }
+    assert answer["record"]["sha256"] == hashlib.sha256(line(entries[1])).hexdigest()
+    assert missing["text_blocks"] is None
+    assert branch["parent_id"] == a["id"]
+    assert v["tool_result_id"] == t["id"]
+    assert record["findings"][0]["observation_ref"] == v["ref"]
+    manifest = json.loads((out / "manifest.json").read_bytes())
+    assert manifest["files"]["trace.json"] == hashlib.sha256(trace_bytes).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "header_change,expected",
+    [
+        ({"cwd": "/other-project"}, "authorized project"),
+        ({"parentSession": "parent.jsonl"}, "forked sessions"),
+    ],
+)
+def test_trace_rejects_unproven_project_scope(workflow, tmp_path, header_change, expected):
+    source, entries = workflow
+    entries[0].update({"cwd": str(tmp_path.resolve()), **header_change})
+    source.write_bytes(b"".join(map(line, entries)))
+    out = tmp_path / "out"
+    opts = ("--private", "--trace-project", tmp_path, "--trace-role", "user", "--out", out)
+    assert _report(*opts).exit_code != 0
+    result = _report(source, *opts)
+    assert result.exit_code != 0 and expected in result.output and not out.exists()
+    assert "SECRET" not in result.output
+
+
+def test_trace_archive_checkpoint_retry_and_integrity(workflow, tmp_path, monkeypatch):
+    source, entries = workflow
+    entries[0]["cwd"] = str(tmp_path.resolve())
+    initial = b"".join(map(line, entries))
+    later = line(
+        {
+            "type": "message",
+            "id": "next",
+            "parentId": "a",
+            "message": {
+                "role": "user",
+                "content": "recorded correction",
+            },
+        }
+    )
+    source.write_bytes(initial + later[:-1])
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    opts = (
+        source,
+        "--private",
+        "--trace-project",
+        tmp_path,
+        "--trace-role",
+        "user",
+        "--archive",
+        archive,
+    )
+    assert _report(*opts).exit_code != 0
+    assert _report(*opts, "--trace-session-id", "wrong").exit_code != 0
+    opts += ("--trace-session-id", "private-session")
+
+    def export(*extra):
+        result = _report(*opts, *extra)
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    assert not list(archive.iterdir())
+    first = export()
+    assert first["ignored_partial_tail"] and first["selected_messages"] == 0
+    assert export()["status"] == "unchanged"
+    source.write_bytes(initial + later[:-2] + b"\n")
+    assert "invalid JSON" in _report(*opts).output
+    assert len(list(archive.iterdir())) == 1
+    source.write_bytes(initial + later)
+    planned = export("--preview")
+    second = Path(planned["destination"])
+    assert not second.exists()
+
+    write_text = Path.write_text
+    with monkeypatch.context() as patch:
+
+        def fail_trace(path, *args, **kwargs):
+            if path.name == "trace.json":
+                raise OSError("synthetic disk failure")
+            return write_text(path, *args, **kwargs)
+
+        patch.setattr(Path, "write_text", fail_trace)
+        assert "synthetic disk failure" in _report(*opts).output
+    assert len(list(archive.iterdir())) == 1
+    assert export()["status"] == "exported"
+    assert export()["status"] == "unchanged"
+    copy = tmp_path / "copy.jsonl"
+    shutil.copyfile(source, copy)
+    same = _report(copy, *opts[1:])
+    assert same.exit_code == 0 and json.loads(same.stdout)["status"] == "unchanged"
+    assert len(list(archive.iterdir())) == 2
+    (second / "trace.json").write_text("modified")
+    assert "failed integrity check" in _report(*opts).output
+
+
+def test_trace_stops_at_source_budget(workflow, tmp_path):
+    source, entries = workflow
+    entries[0]["cwd"] = str(tmp_path.resolve())
+    source.write_bytes(line(entries[0]) + b" " * (8 * 1024 * 1024))
+    out = tmp_path / "out"
+    result = _report(
+        source, "--private", "--trace-role", "user", "--trace-project", tmp_path, "--out", out
+    )
+    assert result.exit_code != 0 and "exceeds 8 MiB" in result.output and not out.exists()
 
 
 def test_stable_refs_exact_bytes_and_changed_source(workflow, tmp_path):

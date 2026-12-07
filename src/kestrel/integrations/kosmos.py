@@ -1,10 +1,12 @@
 """Kosmos/Aries chat as a Kestrel agent under test (persona/project/send_chat).
 
 This is not ``create_task`` / ``JobNames.LITERATURE``. Submit is POST persona (if needed),
-``create_project``, ``send_chat_message`` once (no silent resend). On watchdog exit, the AUT
-POSTs ``/v0.1/chat/{session_id}/interrupt`` (the UI stop) and
-``cancel_task`` on known this-project child trajectories. Session-id ``cancel_task``
-404s and is not the stop. Raw GETs are written under ``data/kosmos_logs/<run_id>/``.
+``create_project``, ``send_chat_message`` once (no silent resend). Local observation timeouts
+and SIGINT detach locally without stopping Edison. On explicit SIGTERM stop, the AUT POSTs
+``/v0.1/chat/{session_id}/interrupt`` (parent termination unverified; does not stop workers)
+and separately POSTs ``cancel_task`` on known this-project worker trajectories with
+``get_task`` post-checks. Session-id ``cancel_task`` 404s and is not used. Raw GETs are
+written under ``data/kosmos_logs/<run_id>/``.
 """
 
 from __future__ import annotations
@@ -55,10 +57,10 @@ from kestrel.integrations.kosmos_monitor import (
     interrupt_chat_session,
     interrupt_turn_observation,
     read_monitor_state,
-    require_monitor_caps,
+    summarize_stop_attempts,
     write_monitor_state,
 )
-from kestrel.integrations.sql_usage import SqlUsageCollector, poll_sql_usage, sql_usd_cap_tripped
+from kestrel.integrations.sql_usage import SqlUsageCollector, poll_sql_usage
 from kestrel.models import AgentResponse, TaskInput, UsageQuery, UsageSnapshot
 from kestrel.models.child_span import ChildSpan, SpanVocab, child_span_from_mapping
 from kestrel.models.usage import CostAmount, CostKind, TokenCounts
@@ -68,7 +70,7 @@ from kestrel.usage.spans import (
     coverage_manifest_counts,
     join_spans_to_usage,
 )
-from kestrel.usage.watch import BudgetThresholds, WatchStatus, evaluate_budget
+from kestrel.usage.watch import BudgetThresholds
 
 # Adapter-suggested roles for a Kosmos AgentSpec.span_vocab — not Kestrel core columns.
 KOSMOS_SPAN_ROLES = ("extract", "verify", "deep_dive", "paperqa")
@@ -77,7 +79,6 @@ ARIES_JOB_NAME = "job-futurehouse-data-analysis-aries"
 _TERMINAL = frozenset({"success", "fail", "cancelled", "truncated"})
 _FAILED = frozenset({"fail", "cancelled", "truncated"})
 _CHAT_FAILED = frozenset({"failed", "fail"})
-DEFAULT_TEST_USD_CAP = 5.0
 DEFAULT_TIMEOUT_S = 720.0
 DEFAULT_TTL_SECONDS = 14_400
 DEFAULT_USAGE_POST_TIMEOUT_S = 90.0
@@ -358,8 +359,8 @@ class KosmosAgentUnderTest:
         job_name: str = ARIES_JOB_NAME,
         name: str | None = None,
         version: str = "edison-client",
-        timeout_s: float = DEFAULT_TIMEOUT_S,
-        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        timeout_s: float | None = DEFAULT_TIMEOUT_S,
+        ttl_seconds: int | None = DEFAULT_TTL_SECONDS,
         poll_interval_s: float = 5.0,
         min_runtime_s: float = 20.0,
         min_stable_polls: int = 2,
@@ -368,7 +369,7 @@ class KosmosAgentUnderTest:
         persona_name: str | None = None,
         execution_type: Any = SESSION_USAGE_TYPE,
         complete_log_dir: Path | str | None = None,
-        usd_cap: float | None = DEFAULT_TEST_USD_CAP,
+        usd_cap: float | None = None,
         budget: BudgetThresholds | None = None,
         usage_post_timeout_s: float = DEFAULT_USAGE_POST_TIMEOUT_S,
         history: bool = False,
@@ -395,9 +396,11 @@ class KosmosAgentUnderTest:
     ):
         import time
 
-        if not 0 < timeout_s <= 172_800:
+        if timeout_s is not None and not 0 < timeout_s <= 172_800:
             raise ValueError("timeout_s must be positive and at most 172800")
-        if type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 86_400:
+        if ttl_seconds is not None and (
+            type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 86_400
+        ):
             raise ValueError("ttl_seconds must be an integer between 60 and 86400")
         if poll_interval_s < 0:
             raise ValueError("poll_interval_s must be >= 0")
@@ -444,17 +447,23 @@ class KosmosAgentUnderTest:
             self.persona_name = "kestrel-kosmos-watchdog"
         self.execution_type = execution_type
         self.complete_log_dir = Path(complete_log_dir) if complete_log_dir else None
-        self.usd_cap = usd_cap
-        if budget is not None:
-            self.budget = budget
-        elif usd_cap is not None:
-            self.budget = BudgetThresholds(max_usd=usd_cap)
-        else:
-            self.budget = None
+        if usd_cap is not None or budget is not None:
+            raise ValueError(
+                "Kosmos per-session posted-spend stop caps (usd_cap/budget) were removed "
+                "because Edison parent termination and automatic posted-spend stops are "
+                "unverified; use --max-batch-usd to gate additional launches"
+            )
+        if cancel_while_usage_unposted:
+            raise ValueError(
+                "Kosmos cancel_while_usage_unposted was removed because automatic "
+                "per-session stops are unverified"
+            )
+        self.usd_cap = None
+        self.budget = None
         self.usage_post_timeout_s = max(0.0, float(usage_post_timeout_s))
         self.history = bool(history)
         self.history_sample_n = max(0, int(history_sample_n))
-        self.cancel_while_usage_unposted = bool(cancel_while_usage_unposted)
+        self.cancel_while_usage_unposted = False
         self.cancel_when_child_appears = bool(cancel_when_child_appears)
         self.max_children = None if max_children is None else max(0, int(max_children))
         self.attachments = list(attachments or [])
@@ -795,8 +804,7 @@ class KosmosAgentUnderTest:
             message=KOSMOS_SPAN_LEDGER_ADDENDUM,
             job_name=self.job_name,
             session_id=uuid_or_str(self.last_session_id),
-            timeout=max(30, int(self.timeout_s)),
-            ttl_seconds=self.ttl_seconds,
+            **self._sandbox_options(),
         )
         self._span_addendum_sent = True
         self._n_user_sends += 1
@@ -827,8 +835,7 @@ class KosmosAgentUnderTest:
             message=KOSMOS_CONTINUE_ADDENDUM,
             job_name=self.job_name,
             session_id=uuid_or_str(self.last_session_id),
-            timeout=max(30, int(self.timeout_s)),
-            ttl_seconds=self.ttl_seconds,
+            **self._sandbox_options(),
         )
         self._continue_sent = True
         self._n_user_sends += 1
@@ -1017,6 +1024,8 @@ class KosmosAgentUnderTest:
         if operation == "send_chat_message":
             self._dispatch_attempted = True
         journal = {"steps": self._launch_steps, "dispatch_attempted": self._dispatch_attempted}
+        if self._dispatch_attempted:
+            journal.update(project_id=self.project_id, persona_id=self.persona_id)
         write_json(receipt, journal)
         try:
             result = fn(*args, **kwargs)
@@ -1158,31 +1167,6 @@ class KosmosAgentUnderTest:
     def _this_project_child_ids(self) -> list[str]:
         return list(self._project_child_statuses())
 
-    def _budget_tripped(
-        self, usage: Any, elapsed: float, child_ids: list[str]
-    ) -> bool:
-        spend = self._scoped_spend(usage, child_ids)
-        cap = self.usd_cap if self.usd_cap is not None else (
-            self.budget.max_usd if self.budget is not None else None
-        )
-        if cap is not None and (spend["posted_total_usd"] or 0.0) > cap:
-            return True
-        if sql_usd_cap_tripped(self._last_sql_usage, cap):
-            return True
-        if (
-            self.cancel_while_usage_unposted and cap is not None
-            and elapsed >= self.min_runtime_s and not spend["usage_posted"]
-        ):
-            return True
-        if self.budget is None:
-            return False
-        snap = self.last_usage
-        if snap is not None:
-            # The scoped total already includes the project child subtotal.
-            snap = snap.model_copy(update={"elapsed_seconds": elapsed, "child_cost": None})
-        decision = evaluate_budget(snap, self.budget)
-        return decision.status in {WatchStatus.STOP_REQUESTED, WatchStatus.STOP_UNCONFIRMED}
-
     def _conversation_has_send_message(self, conv: Any) -> bool:
         if conv is None:
             return False
@@ -1202,16 +1186,15 @@ class KosmosAgentUnderTest:
         return False
 
     def _on_watchdog_signal(self, signum: int, _frame: Any) -> None:
-        """Cancel Kosmos children, then unwind so ``run`` harvests. SIGKILL/sleep cannot."""
+        """Explicit SIGTERM stop: interrupt parent (unverified) and cancel known workers."""
         with contextlib.suppress(Exception):
-            self._cancel_inflight(reason="watchdog_exit")
+            self._cancel_inflight(reason="explicit_stop")
         raise KeyboardInterrupt
 
     def _bind_watchdog_signals(self) -> list[tuple[int, Any]]:
         previous: list[tuple[int, Any]] = []
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous.append((sig, signal.getsignal(sig)))
-            signal.signal(sig, self._on_watchdog_signal)
+        previous.append((signal.SIGTERM, signal.getsignal(signal.SIGTERM)))
+        signal.signal(signal.SIGTERM, self._on_watchdog_signal)
         return previous
 
     def _cancel_inflight(self, usage: Any = None, *, reason: str) -> None:
@@ -1232,7 +1215,10 @@ class KosmosAgentUnderTest:
                 interrupt_chat_session(self.client, self.last_session_id, reason=reason)
             )
             self._save_watchdog_state(
-                cancel_attempts=list(self._cancel_attempts), interrupted=True,
+                cancel_attempts=list(self._cancel_attempts),
+                interrupted=True,
+                stop_confirmed=False,
+                stop_outcomes=summarize_stop_attempts(self._cancel_attempts),
                 session_turn_observation=interrupt_turn_observation(self._cancel_attempts),
             )
         fn = getattr(self.client, "cancel_task", None)
@@ -1254,7 +1240,11 @@ class KosmosAgentUnderTest:
                         "reason": reason,
                     }
                 )
-                self._save_watchdog_state(cancel_attempts=list(self._cancel_attempts))
+                self._save_watchdog_state(
+                    cancel_attempts=list(self._cancel_attempts),
+                    stop_confirmed=False,
+                    stop_outcomes=summarize_stop_attempts(self._cancel_attempts),
+                )
                 continue
             try:
                 returned = fn(tid)
@@ -1283,7 +1273,11 @@ class KosmosAgentUnderTest:
                     }
                 )
 
-            self._save_watchdog_state(cancel_attempts=list(self._cancel_attempts))
+            self._save_watchdog_state(
+                cancel_attempts=list(self._cancel_attempts),
+                stop_confirmed=False,
+                stop_outcomes=summarize_stop_attempts(self._cancel_attempts),
+            )
 
     def _wait_for_posted_usage(self) -> None:
         if self.usage_post_timeout_s <= 0 or self._watchdog_state.get("usage_posted"):
@@ -1344,12 +1338,14 @@ class KosmosAgentUnderTest:
             "project_id": uuid_or_str(project_id),
             "message": query,
             "job_name": self.job_name,
-            "timeout": max(30, int(self.timeout_s)),
-            "ttl_seconds": self.ttl_seconds,
+            **self._sandbox_options(),
         }
         if storage_ids:
             send_kw["data_storage_ids"] = storage_ids
         return self._launch_step("send_chat_message", self.client.send_chat_message, **send_kw)
+
+    def _sandbox_options(self) -> dict[str, int]:
+        return {} if self.ttl_seconds is None else {"ttl_seconds": self.ttl_seconds}
 
     @staticmethod
     def _sent_session_id(sent: Any) -> str | None:
@@ -1371,13 +1367,12 @@ class KosmosAgentUnderTest:
             self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
         dest = self.complete_log_dir
         state_path = dest / MONITOR_STATE_NAME
-        cap = self.usd_cap if self.usd_cap is not None else (
-            self.budget.max_usd if self.budget is not None else None
-        )
+        auto_continue = self.timeout_s is not None and resume_state is None
+        if self.timeout_s is None and self.required_handoff is None:
+            raise ValueError("Kosmos execution without an observation timeout requires a handoff")
         segments: list[dict[str, Any]] = []
         start_posted = None
         if resume_state is not None:
-            require_monitor_caps(cap, self.timeout_s)
             if not continuation or not continuation.strip() or not stage_binding:
                 raise ValueError("Kosmos resume requires a stage binding and continuation message")
             prior = resume_state
@@ -1399,8 +1394,6 @@ class KosmosAgentUnderTest:
             session_id = prior["session_id"]
             segments = list(prior["segments"])
             start_posted = prior["spend"].get("posted_total_usd")
-            if start_posted is not None and start_posted >= cap:
-                raise ValueError("Cumulative USD cap must exceed the prior posted total")
         else:
             if continuation is not None:
                 raise ValueError("Kosmos continuation requires resume state")
@@ -1425,8 +1418,8 @@ class KosmosAgentUnderTest:
             "job_name": self.job_name,
             "deployment_provenance": self.deployment_provenance(),
             "complete_log_dir": str(dest.resolve()),
-            "max_usd": cap,
-            "max_wall_s": self.timeout_s,
+            "observation_timeout_s": self.timeout_s,
+            "observation_exit_reason": None,
             "launched_at": launched,
             "ttl_seconds": self.ttl_seconds,
             "spend": self._scoped_spend(None, []),
@@ -1435,6 +1428,7 @@ class KosmosAgentUnderTest:
             "posted_usd_is_lower_bound": True,
             "stop_requested": False,
             "stop_confirmed": False,
+            "stop_outcomes": summarize_stop_attempts([]),
             "kosmos_complete": False,
             "monitor_status": "launched",
         }
@@ -1447,8 +1441,7 @@ class KosmosAgentUnderTest:
                 segments=[*segments, {
                     "segment_id": uuid4().hex,
                     "launched_at": launched,
-                    "max_usd": cap,
-                    "max_wall_s": self.timeout_s,
+                    "observation_timeout_s": self.timeout_s,
                     "ttl_seconds": self.ttl_seconds,
                     "starting_posted_usd": start_posted,
                 }],
@@ -1484,14 +1477,15 @@ class KosmosAgentUnderTest:
             raise RuntimeError(f"kosmos chat {session_id} dispatch status {send_status}")
 
         started = self._monotonic()
-        deadline = started + self.timeout_s
+        deadline = started + self.timeout_s if self.timeout_s is not None else None
         usage = None
         conv = None
         handoff_validated = False
+        timed_out = False
         continued_gate = None
         bound = self._bind_watchdog_signals()
         try:
-            while self._monotonic() < deadline:
+            while deadline is None or self._monotonic() < deadline:
                 statuses = self._project_child_statuses()
                 usage = self._refresh_usage(list(statuses))
                 used_ids = set(_execution_ids(usage))
@@ -1509,7 +1503,7 @@ class KosmosAgentUnderTest:
                 if stage_binding is not None:
                     self._save_watchdog_state(segment_elapsed_s=elapsed)
                 self._apply_structured_send_message_roles(conv)
-                if self.required_handoff is None and resume_state is None:
+                if self.required_handoff is None and auto_continue:
                     self._maybe_continue_after_app_gate(conv)
                 self._resolve_pending_roles(kids)
                 for kid in kids:
@@ -1529,17 +1523,14 @@ class KosmosAgentUnderTest:
                         self._maybe_span_addendum(kids)
                     self._cancel_inflight(usage, reason="max_children")
                     break
-                if self._budget_tripped(usage, elapsed, child_ids=list(statuses)):
-                    self._cancel_inflight(usage, reason="budget_cap")
-                    break
                 if self.required_handoff is not None:
                     names = project_entry_names(self.client, project_id)
                     if names is not None:
                         selected = None
                         if set(self.required_handoff.names) <= names:
                             observed_at = self._monotonic()
-                            if observed_at >= deadline:
-                                self._cancel_inflight(usage, reason="timeout")
+                            if deadline is not None and observed_at >= deadline:
+                                timed_out = True
                                 break
                             self.complete_log(dest)
                             _, _, selected = select_splice_handoff(
@@ -1550,7 +1541,7 @@ class KosmosAgentUnderTest:
                             handoff_validated = True
                             break
                         if (
-                            resume_state is None and selected is None
+                            auto_continue and selected is None
                             and (gate := _acknowledged_app_gate(conv))
                         ):
                             if self._maybe_continue_after_app_gate(conv):
@@ -1559,18 +1550,43 @@ class KosmosAgentUnderTest:
                                 self._stop_reason = "handoff_blocked"
                                 break
                 if self.poll_interval_s:
-                    remaining = deadline - self._monotonic()
+                    remaining = (
+                        self.poll_interval_s if deadline is None else deadline - self._monotonic()
+                    )
                     if remaining > 0:
                         self._sleep(min(self.poll_interval_s, remaining))
             else:
-                self._cancel_inflight(usage, reason="timeout")
+                timed_out = True
             if self.last_session_elapsed_s is None:
                 self.last_session_elapsed_s = self._monotonic() - started
             self._wait_for_posted_usage()
             self._finish_harvest()
-        except (Exception, KeyboardInterrupt):
+        except KeyboardInterrupt:
+            exit_reason = (
+                "explicit_stop" if self._watchdog_state.get("stop_requested") else "local_detach"
+            )
             with contextlib.suppress(Exception):
-                self._cancel_inflight(usage, reason="watchdog_exit")
+                self._save_watchdog_state(
+                    observation_exit_reason=exit_reason,
+                    monitor_status="incomplete",
+                    final=True,
+                    stop_confirmed=False,
+                    stop_outcomes=summarize_stop_attempts(self._cancel_attempts),
+                )
+            with contextlib.suppress(Exception):
+                self._finish_harvest()
+            if self.timeout_s is None and exit_reason == "local_detach":
+                raise AgentIncomplete(
+                    "Local observation interrupted; provider completion unknown"
+                ) from None
+            raise
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._save_watchdog_state(
+                    observation_exit_reason="error",
+                    monitor_status="incomplete",
+                    final=True,
+                )
             with contextlib.suppress(Exception):
                 self._finish_harvest()
             raise
@@ -1583,7 +1599,12 @@ class KosmosAgentUnderTest:
                     if self.last_session_elapsed_s is not None else self._monotonic() - started
                 ))
             if self._watchdog_state.get("stop_requested"):
-                self._save_watchdog_state(monitor_status="incomplete", final=True)
+                self._save_watchdog_state(
+                    monitor_status="incomplete",
+                    final=True,
+                    stop_confirmed=False,
+                    stop_outcomes=summarize_stop_attempts(self._cancel_attempts),
+                )
 
         mapped = self._map_response(conv)
         mapped.metadata.update(self._manifest_meta(self.complete_log_dir or Path(".")))
@@ -1591,7 +1612,6 @@ class KosmosAgentUnderTest:
         mapped.metadata["edison_status"] = send_status or None
         if self._stop_reason:
             mapped.metadata["stop_reason"] = self._stop_reason
-            mapped.metadata["usd_cap_reached"] = self._stop_reason == "budget_cap"
             mapped.metadata["cancel_n_attempts"] = len(self._cancel_attempts)
         mapped.trace = self._thin_trace(self.complete_log_dir)
         if handoff_validated and self.required_handoff is not None:
@@ -1606,12 +1626,22 @@ class KosmosAgentUnderTest:
             self._save_watchdog_state(monitor_status="incomplete", final=True)
             raise AgentIncomplete("handoff_blocked: another app gate after one continuation",
                                   response=mapped)
-        reason = (
-            f"wall limit of {self.timeout_s}s reached" if self._stop_reason == "timeout"
-            else f"watchdog stop requested ({self._stop_reason})"
-        )
+        if timed_out:
+            self._save_watchdog_state(
+                observation_exit_reason="observation_timeout",
+                monitor_status="incomplete",
+                final=True,
+                stop_requested=False,
+                stop_confirmed=False,
+            )
+            raise AgentIncomplete(
+                f"kosmos session {session_id}: local observation timeout of {self.timeout_s}s "
+                "reached; remote turn not stopped; provider completion unknown",
+                response=mapped,
+            )
         raise AgentIncomplete(
-            f"kosmos session {session_id}: {reason}; provider completion unknown",
+            f"kosmos session {session_id}: stop requested ({self._stop_reason}); "
+            "provider completion unknown",
             response=mapped,
         )
 
@@ -1634,9 +1664,8 @@ class KosmosAgentUnderTest:
                     session_id=uuid_or_str(prior["session_id"]),
                     project_id=uuid_or_str(prior["project_id"]),
                     message=message,
-                    timeout=max(30, int(self.timeout_s)),
-                    ttl_seconds=self.ttl_seconds,
                     job_name=self.job_name,
+                    **self._sandbox_options(),
                 )
             except Exception as exc:
                 raise RuntimeError(

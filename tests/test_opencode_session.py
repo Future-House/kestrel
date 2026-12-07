@@ -55,8 +55,8 @@ def test_open_code_step_totals_are_not_duplicated_or_inferred(tmp_path):
 @pytest.mark.skipif(
     not os.environ.get("KESTREL_TEST_OPENCODE_BIN"), reason="requires OpenCode 1.19.6"
 )
-@pytest.mark.parametrize("launch", ["cli", "acp"])
-def test_open_code_native_write_feedback_and_resume(tmp_path, launch, acp_client):
+@pytest.mark.parametrize("launch,advisory", [("cli", False), ("cli", True), ("acp", True)])
+def test_open_code_native_write_feedback_and_resume(tmp_path, launch, advisory, acp_client):
     opencode = os.environ["KESTREL_TEST_OPENCODE_BIN"]
     assert subprocess.check_output([opencode, "--version"], text=True).strip() == "1.19.6"
     root = shutil.copytree(EXAMPLE, tmp_path / "study").resolve()
@@ -142,6 +142,7 @@ def test_open_code_native_write_feedback_and_resume(tmp_path, launch, acp_client
         "npm_config_fund": "false",
         "KESTREL_PYTHON": sys.executable,
         "KESTREL_PROJECT": str(root / "kestrel.verify.json"),
+        "KESTREL_ADVISORY": "1" if advisory else "0",
         "KESTREL_SKIP_DOTENV": "1",
     }
     for key in ("CONFIG", "DATA", "CACHE", "STATE"):
@@ -220,6 +221,14 @@ def test_open_code_native_write_feedback_and_resume(tmp_path, launch, acp_client
 
         if launch == "cli":
             session_id = cli("Run offline fixture.")[-1]["sessionID"]
+            if not advisory:
+                assert len(requests) == 2
+                assert citation.read_text() == '{"quote":"fabricated"}' and not outside.exists()
+                followup = json.dumps(requests[1])
+                assert "Wrote file successfully." in followup
+                assert "Kestrel verification" not in followup and "kestrel.audit/v1" not in followup
+                assert status(export_session(session_id)) == ["failed"]
+                return
             verify_writes(session_id)
             assert (
                 cli("--session", session_id, "Resume offline fixture.")[-1]["sessionID"]

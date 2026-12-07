@@ -8,6 +8,6 @@
   for a live client; tests pass a fake). Submit path is ``create_task`` only.
 - ``kestrel.integrations.kosmos``: Kosmos/Aries chat AUT (persona/project/``send_chat_message``).
 - ``kestrel.integrations.kosmos_logs``: raw GET harvest into gitignored ``data/kosmos_logs/``.
-- ``kestrel.integrations.kosmos_monitor``: reattach to an existing Aries session
-  (``kestrel kosmos monitor``; explicit USD/wall caps; posted USD is a lower bound).
+- ``kestrel.integrations.kosmos_monitor``: passive read-only reattachment to an existing
+  Aries session (``kestrel kosmos monitor``; optional local observation timeout only).
 """

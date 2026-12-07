@@ -213,8 +213,10 @@ def resolve_mutation(ref: str) -> Mutation:
 def resolve_agent(kind: str, **kwargs: Any) -> AgentUnderTest:
     """Build the reference agent: ``toy``, ``edison``, ``kosmos``, or ``python:<module>:<factory>``.
 
-    Live Edison/Kosmos get a USD cap (``usd_cap``, ``--max-usd``, or ``KESTREL_AUT_MAX_USD``,
-    default $5) so a trait-scale AUT cannot run uncapped. Tests that pass ``client=`` skip that.
+    Live Edison named-job runs get a USD cap (``usd_cap``, ``--max-usd``, or
+    ``KESTREL_AUT_MAX_USD``, default $5). Live Kosmos requires ``--allow-paid-api`` and does
+    not inject an unverified per-session posted-spend stop cap. Tests passing ``client=`` skip
+    paid-API authorization.
     """
     allow_paid = bool(kwargs.pop("allow_paid", False))
     if kind == "toy":
@@ -233,7 +235,6 @@ def resolve_agent(kind: str, **kwargs: Any) -> AgentUnderTest:
         return EdisonAgentUnderTest.from_env(**apply_paid_aut_defaults(kwargs, allow_paid=True))
     if kind in {"kosmos", "edison-chat"}:
         from kestrel.integrations.kosmos import KosmosAgentUnderTest
-        from kestrel.usage.watch import apply_paid_aut_defaults
 
         if kwargs.get("client") is not None:
             return KosmosAgentUnderTest(**kwargs)
@@ -242,7 +243,7 @@ def resolve_agent(kind: str, **kwargs: Any) -> AgentUnderTest:
                 "kind 'kosmos' needs a client (tests) or --allow-paid-api "
                 "(live EdisonClient chat/persona path; spends platform quota)"
             )
-        return KosmosAgentUnderTest.from_env(**apply_paid_aut_defaults(kwargs, allow_paid=True))
+        return KosmosAgentUnderTest.from_env(**kwargs)
     if kind.startswith("python:"):
         _, module, attr = kind.split(":", 2)
         return getattr(importlib.import_module(module), attr)(**kwargs)

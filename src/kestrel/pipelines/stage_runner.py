@@ -708,11 +708,22 @@ def run_pipeline_stage(
             log_dir = Path(actual_log_dir).resolve()
         else:
             log_dir.mkdir(parents=True, exist_ok=True)
-        if isinstance(resolved, KosmosAgentUnderTest) and (
-            (handoff_spec is not None and resolved.required_handoff != handoff_spec)
-            or (recovery_path is not None and log_dir != Path(recovery_path).resolve().parent)
-        ):
-            raise PipelineError("Kosmos executor handoff or log directory differs from the stage")
+        if isinstance(resolved, KosmosAgentUnderTest):
+            if (
+                (handoff_spec is not None and resolved.required_handoff != handoff_spec)
+                or (recovery_path is not None and log_dir != Path(recovery_path).resolve().parent)
+            ):
+                raise PipelineError("Kosmos executor handoff or log directory differs from stage")
+            if saved is None:
+                if (log_dir / MONITOR_STATE_NAME).exists() or (log_dir / "manifest.json").exists():
+                    raise PipelineError(f"Kosmos stage log already contains a run: {log_dir}")
+                log_dir.mkdir(parents=True, exist_ok=True)
+                # Claim the destination before uploads or dispatch, including concurrent launches.
+                launch = log_dir / "launch.json"
+                try:
+                    launch.touch(exist_ok=False)
+                except FileExistsError as exc:
+                    raise PipelineError(f"Kosmos launch receipt already exists: {launch}") from exc
         try:
             if isinstance(resolved, KosmosAgentUnderTest):
                 response = resolved.run(stage_task.task, stage_binding=stage_binding,

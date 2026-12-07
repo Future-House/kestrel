@@ -1,9 +1,10 @@
-"""Reattach to an existing Kosmos/Aries session after the local submitter exits.
+"""Reattach passively to an existing Kosmos/Aries session after the local submitter exits.
 
-Polls only session-scoped and ``get_tasks(project_id=)`` endpoints. Posted USD is a
-lower bound (session ``cost_usd`` plus unique this-project child rows). Kestrel cannot
-enforce a hard invoice ceiling. The Edison API exposes no reliable Aries terminal
-status; a remaining sandbox claim is ``unknown_still_claimed``, never complete.
+Polls only session-scoped and ``get_tasks(project_id=)`` GET endpoints; never sends
+chat messages, interrupts, or task cancellations. Posted USD is a lower bound (session
+``cost_usd`` plus unique this-project child rows). Kestrel cannot enforce a hard invoice
+ceiling. Edison exposes no independent Aries parent turn status; a remaining sandbox
+claim is ``unknown_still_claimed``, never complete.
 """
 
 from __future__ import annotations
@@ -35,6 +36,9 @@ from kestrel.integrations.kosmos_logs import (
 from kestrel.integrations.kosmos_logs import (
     posted_session_and_project_usd as posted_session_and_project_usd,
 )
+from kestrel.integrations.kosmos_logs import (
+    summarize_stop_attempts as summarize_stop_attempts,
+)
 
 MONITOR_SCHEMA = "kestrel.kosmos_monitor/v1"
 MONITOR_STATE_NAME = "monitor.json"
@@ -45,9 +49,6 @@ POLL_OPS = frozenset(
         "get_chat_sandbox_claim",
         "get_tasks",
     }
-)
-_CHILD_TERMINAL = frozenset(
-    {"success", "fail", "failed", "cancelled", "truncated", "interrupted"}
 )
 
 
@@ -113,7 +114,11 @@ def read_monitor_state(path: Path) -> dict[str, Any]:
 
 
 def interrupt_chat_session(client: Any, session_id: str, *, reason: str) -> dict[str, Any]:
-    """Request the UI stop for this Aries session and record the provider response."""
+    """Request the UI stop for this Aries session and record the provider response.
+
+    A 200 response or ``interrupted`` payload does not independently verify parent
+    termination and does not cancel worker trajectories.
+    """
     path = f"/v0.1/chat/{session_id}/interrupt"
     rec: dict[str, Any] = {
         "id": session_id, "op": "chat_interrupt", "path": path, "reason": reason,
@@ -165,7 +170,7 @@ class _MonitorDeadline(BaseException):
 
 
 class KosmosMonitor:
-    """Watch an existing Aries session. Does not ``send_chat_message`` or create a project."""
+    """Passively observe an existing Aries session (GETs only; no launch or stop POSTs)."""
 
     def __init__(
         self,
@@ -174,8 +179,7 @@ class KosmosMonitor:
         session_id: str,
         project_id: str,
         dest: Path | str,
-        max_usd: float,
-        max_wall_s: float,
+        observation_timeout_s: float | None = None,
         persona_id: str | None = None,
         state_path: Path | None = None,
         poll_interval_s: float = 5.0,
@@ -185,7 +189,7 @@ class KosmosMonitor:
     ):
         if not session_id or not project_id:
             raise ValueError("session_id and project_id are required")
-        require_monitor_caps(max_usd, max_wall_s)
+        validate_observation_timeout(observation_timeout_s)
         if poll_interval_s < 0:
             raise ValueError("poll_interval_s must be >= 0")
         self.client = client
@@ -194,8 +198,7 @@ class KosmosMonitor:
         self.persona_id = str(persona_id) if persona_id else None
         self.dest = Path(dest)
         self.state_path = state_path or self.dest / MONITOR_STATE_NAME
-        self.max_usd = float(max_usd)
-        self.max_wall_s = float(max_wall_s)
+        self.observation_timeout_s = observation_timeout_s
         self.poll_interval_s = float(poll_interval_s)
         self.execution_type = execution_type
         self._sleep = sleep or time.sleep
@@ -240,22 +243,22 @@ class KosmosMonitor:
         return cls(client=client, **kwargs)
 
     def run(self) -> dict[str, Any]:
-        """Observe until the local wall deadline, including poll and harvest I/O."""
-        started = self._clock()
+        """Observe passively until detached or the optional local observation timeout expires."""
         self._load_state()
-        now = self._now()
-        if self.wall_started_at is None:
-            self.wall_started_at = now
-        already_elapsed = max(0.0, (now - self.wall_started_at).total_seconds())
+        started = self._clock()
+        self.wall_started_at = self._now()
+        timeout = self.observation_timeout_s
         self._poll_snapshot = {}
         phase = "wait"
         harvest_partial = bool((self.last_state or {}).get("harvest_partial"))
 
         def elapsed() -> float:
-            return already_elapsed + (self._clock() - started)
+            return self._clock() - started
 
         def remaining() -> float:
-            left = self.max_wall_s - elapsed()
+            if timeout is None:
+                return float("inf")
+            left = timeout - elapsed()
             if left <= 0:
                 raise _MonitorDeadline
             return left
@@ -263,40 +266,42 @@ class KosmosMonitor:
         def expired(*_: Any) -> None:
             raise _MonitorDeadline
 
-        if not hasattr(signal, "setitimer"):
-            raise ValueError("Kosmos monitor deadline requires a POSIX main thread")
-        if any(signal.getitimer(signal.ITIMER_REAL)):
-            raise ValueError("Kosmos monitor requires an unused ITIMER_REAL timer")
-        previous = signal.signal(signal.SIGALRM, expired)
-        try:
-            signal.setitimer(signal.ITIMER_REAL, remaining())
-            if self.last_state is None:
-                self._persist({}, elapsed_s=elapsed())
-            while True:
-                remaining()
-                phase = "poll"
-                snapshot = self.poll()
-                self._persist(snapshot, elapsed_s=elapsed())
-                remaining()
-                phase = "budget_stop"
-                self._maybe_cap_stop(snapshot, elapsed())
-                remaining()
-                phase = "harvest"
-                harvest_partial = True
-                self.harvest()
-                harvest_partial = False
-                phase = "wait"
-                self._sleep(min(self.poll_interval_s, remaining()))
-        except _MonitorDeadline:
-            pass
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+        with contextlib.ExitStack() as cleanup:
+            if timeout is not None:
+                if not hasattr(signal, "setitimer"):
+                    raise ValueError("Kosmos observation timeout requires a POSIX main thread")
+                if any(signal.getitimer(signal.ITIMER_REAL)):
+                    raise ValueError("Kosmos observation timeout needs an unused ITIMER_REAL timer")
+                previous = signal.signal(signal.SIGALRM, expired)
+                cleanup.callback(signal.signal, signal.SIGALRM, previous)
+                cleanup.callback(signal.setitimer, signal.ITIMER_REAL, 0)
+            try:
+                if timeout is not None:
+                    signal.setitimer(signal.ITIMER_REAL, remaining())
+                if self.last_state is None:
+                    self._persist({}, elapsed_s=elapsed())
+                while True:
+                    remaining()
+                    phase = "poll"
+                    snapshot = self.poll()
+                    self._persist(snapshot, elapsed_s=elapsed())
+                    remaining()
+                    phase = "harvest"
+                    harvest_partial = True
+                    self.harvest()
+                    harvest_partial = False
+                    phase = "wait"
+                    self._sleep(min(self.poll_interval_s, remaining()))
+            except _MonitorDeadline:
+                exit_reason = "observation_timeout"
+            except KeyboardInterrupt:
+                exit_reason = "local_detach"
         return self._persist(
             {**(self.last_state or {}), **self._poll_snapshot},
             elapsed_s=elapsed(),
             final=True,
-            deadline_phase=phase,
+            observation_exit_reason=exit_reason,
+            deadline_phase=phase if exit_reason == "observation_timeout" else None,
             harvest_partial=harvest_partial or phase == "harvest",
         )
 
@@ -352,7 +357,7 @@ class KosmosMonitor:
             "monitor": True,
             "stop_reason": (self.last_state or {}).get("stop_reason"),
             "stop_requested": self.stop_requested,
-            "stop_confirmed": self.stop_confirmed,
+            "stop_confirmed": False,
             "kosmos_complete": False,
         }
         self.last_manifest = harvest_kosmos_session(
@@ -369,61 +374,16 @@ class KosmosMonitor:
         )
         return self.last_manifest
 
-    def _maybe_cap_stop(self, snapshot: dict[str, Any], elapsed: float) -> None:
-        spend = snapshot.get("spend") or {}
-        posted = spend.get("posted_total_usd")
-        if spend.get("usage_posted") and posted is not None and posted > self.max_usd:
-            def persist() -> None:
-                self._persist(snapshot, elapsed_s=elapsed)
-
-            if not self.stop_requested:
-                self.stop_requested = True
-                self.last_state = {**(self.last_state or {}), "stop_reason": "budget_cap"}
-                persist()
-                self._cancel_attempts.append(
-                    interrupt_chat_session(self.client, self.session_id, reason="budget_cap")
-                )
-                self._interrupted = True
-                persist()
-            self._cancel_project_children(snapshot.get("project_tasks") or [], persist)
-
-    def _cancel_project_children(self, rows: list[Any], persist: Any) -> None:
-        fn = getattr(self.client, "cancel_task", None)
-        for row in rows:
-            tid = _row_task_id(row)
-            if not tid or tid == self.session_id or tid in self._cancelled_ids:
-                continue
-            st = _row_status(row)
-            if st in _CHILD_TERMINAL:
-                continue
-            rec: dict[str, Any] = {
-                "id": tid,
-                "op": "cancel_task",
-                "reason": "budget_cap",
-            }
-            self._cancelled_ids.add(tid)
-            persist()
-            if fn is None:
-                rec["detail"] = "cancel_task not implemented on client"
-            else:
-                try:
-                    rec["returned"] = fn(tid)
-                except Exception as exc:
-                    rec["detail"] = f"{type(exc).__name__}: {exc}"
-                    rec["status"] = http_status(exc)
-            self._cancel_attempts.append(rec)
-            persist()
-
     def _persist(
         self, snapshot: dict[str, Any], *, elapsed_s: float, final: bool = False,
-        deadline_phase: str | None = None, harvest_partial: bool | None = None,
+        observation_exit_reason: str | None = None, deadline_phase: str | None = None,
+        harvest_partial: bool | None = None,
     ) -> dict[str, Any]:
         claimed = snapshot.get("sandbox_claimed")
         spend = snapshot.get("spend") or posted_session_and_project_usd(
             None, session_id=self.session_id, project_child_ids=[]
         )
-        wall_hit = final or elapsed_s >= self.max_wall_s
-        if wall_hit:
+        if final:
             monitor_status = "incomplete"
         elif claimed is True:
             monitor_status = "unknown_still_claimed"
@@ -431,8 +391,12 @@ class KosmosMonitor:
             monitor_status = "stop_requested"
         else:
             monitor_status = "watching"
+        base = {
+            k: v for k, v in (self.last_state or {}).items()
+            if k != "posted_spend_threshold_usd"
+        }
         state = {
-            **(self.last_state or {}),
+            **base,
             "schema_version": MONITOR_SCHEMA,
             "session_id": self.session_id,
             "project_id": self.project_id,
@@ -441,8 +405,7 @@ class KosmosMonitor:
             "polled_at": _iso(self._now()),
             "wall_started_at": _iso(self.wall_started_at) if self.wall_started_at else None,
             "elapsed_s": elapsed_s,
-            "max_usd": self.max_usd,
-            "max_wall_s": self.max_wall_s,
+            "observation_timeout_s": self.observation_timeout_s,
             "n_messages": snapshot.get("n_messages"),
             "tokens": snapshot.get("tokens") or _session_tokens(None),
             "project_task_statuses": snapshot.get("project_task_statuses") or {},
@@ -453,7 +416,8 @@ class KosmosMonitor:
             "sandbox_claimed": claimed,
             "sandbox_claim_scope": "project",
             "stop_requested": self.stop_requested,
-            "stop_confirmed": self.stop_confirmed,
+            "stop_confirmed": False,
+            "stop_outcomes": summarize_stop_attempts(self._cancel_attempts),
             "session_turn_observation": interrupt_turn_observation(self._cancel_attempts),
             "kosmos_complete": False,
             "monitor_status": monitor_status,
@@ -464,11 +428,15 @@ class KosmosMonitor:
                 "Posted USD is a lower bound. Unposted usage is not current spend. "
                 "Kestrel cannot guarantee a hard USD ceiling without incremental "
                 "provider usage or provider-enforced per-request budgets. "
+                "Passive monitor reattachment is read-only and never stops remote work. "
+                "Parent chat interrupt termination is unverified and does not stop workers; "
+                "worker cancellation is tracked separately via cancel_task and get_task. "
                 "Stable conversation, interrupt HTTP 200, missing children, and "
                 "local process exit do not mean Kosmos completed. "
                 "A sandbox claim belongs to the project and does not establish session activity."
             ),
             "final": final,
+            "observation_exit_reason": observation_exit_reason,
             "deadline_phase": deadline_phase,
             "harvest_partial": (
                 bool((self.last_state or {}).get("harvest_partial"))
@@ -507,11 +475,8 @@ class KosmosMonitor:
             raise ValueError(f"Kosmos persona does not match {self.state_path}")
         self.last_state = raw
         self.persona_id = self.persona_id or raw.get("persona_id")
-        started = _parse_iso(raw.get("wall_started_at"))
-        if started is not None:
-            self.wall_started_at = started
         self.stop_requested = bool(raw.get("stop_requested"))
-        # Older monitor state inferred confirmation from project claims; do not carry it forward.
+        # Never carry forward inferred parent stop confirmation from older receipts.
         self.stop_confirmed = False
         self._interrupted = bool(raw.get("interrupted"))
         attempts = raw.get("cancel_attempts") or []
@@ -585,10 +550,11 @@ def _session_tokens(usage: Any) -> dict[str, Any]:
     }
 
 
-def require_monitor_caps(max_usd: float | None, max_wall_s: float | None) -> None:
-    if max_usd is None or not isfinite(max_usd) or max_usd <= 0:
-        raise ValueError("Kosmos monitor requires a positive --max-usd (or saved cap)")
-    if max_wall_s is None or not isfinite(max_wall_s) or max_wall_s <= 0:
-        raise ValueError("Kosmos monitor requires a positive --max-wall-s (or saved cap)")
+def _require_positive_setting(value: float | None, option: str) -> None:
+    if value is None or not isfinite(value) or value <= 0:
+        raise ValueError(f"Kosmos requires a finite positive {option}")
 
 
+def validate_observation_timeout(observation_timeout_s: float | None) -> None:
+    if observation_timeout_s is not None:
+        _require_positive_setting(observation_timeout_s, "--observation-timeout-s")
