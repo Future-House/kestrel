@@ -17,7 +17,7 @@ import json
 import os
 import re
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -70,10 +70,14 @@ from kestrel.integrations.kosmos_logs import (
     _field,
     _messages,
     _payload_project_id,
+    _row_session_id,
     _row_task_id,
     as_id,
     assistant_turn_stopped,
+    child_session_activity_state,
+    extract_linked_child_session_ids,
     harvest_kosmos_session,
+    list_project_sessions,
     list_project_tasks,
     posted_session_and_project_usd,
     project_entry_names,
@@ -543,6 +547,8 @@ class KosmosAgentUnderTest:
         resolved_models: dict[str, str] | None = None,
         harness_addendum: str | None = None,
         upload_addendum: bool = False,
+        child_usage_poll_interval_s: float = 30.0,
+        child_usage_max_per_poll: int = 8,
         max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
         signed_url_opener: Any = None,
         sleep: Any = None,
@@ -663,6 +669,13 @@ class KosmosAgentUnderTest:
         self._span_log: SpanLog | None = None
         self._pending_headers: list[dict[str, Any]] = []
         self._seen_child_ids: set[str] = set()
+        self.child_usage_poll_interval_s = max(0.0, float(child_usage_poll_interval_s))
+        self.child_usage_max_per_poll = max(1, int(child_usage_max_per_poll))
+        self._linked_child_session_ids: list[str] = []
+        self._child_session_statuses_map: dict[str, str] = {}
+        self._child_session_usage: dict[str, Any] = {}
+        self._child_session_usage_polled_at: dict[str, float] = {}
+        self._child_session_usage_errors: dict[str, str] = {}
         self._last_project_tasks_error: str | None = None
         if self.complete_log_dir is not None:
             self._span_log = SpanLog.in_log_dir(self.complete_log_dir, vocab=self.span_vocab)
@@ -802,7 +815,14 @@ class KosmosAgentUnderTest:
             if eid in by_id:
                 self._emit_unknown_child(eid, agent=by_id[eid])
 
-    def _emit_unknown_child(self, eid: str, *, agent: Any = None) -> None:
+    def _emit_unknown_child(
+        self,
+        eid: str,
+        *,
+        agent: Any = None,
+        execution_type: str | None = None,
+        discovery_source: str | None = None,
+    ) -> None:
         if not eid or eid == self.last_session_id:
             return
         payload: dict[str, Any] = {
@@ -810,9 +830,139 @@ class KosmosAgentUnderTest:
             "parent_id": self.last_session_id,
             "role": "unknown",
         }
+        attrs: dict[str, Any] = {}
         if agent:
-            payload["attrs"] = {"agent": str(agent)[:80]}
+            attrs["agent"] = str(agent)[:80]
+        if execution_type:
+            attrs["execution_type"] = str(execution_type)
+        if discovery_source:
+            attrs["discovery_source"] = str(discovery_source)
+        if attrs:
+            payload["attrs"] = attrs
         self.emit_span(payload, if_absent=True)
+
+    def _record_linked_child_sessions(
+        self,
+        ids: Iterable[str],
+        *,
+        source: str,
+        statuses: Mapping[str, str] | None = None,
+    ) -> list[str]:
+        """Persist newly discovered child session IDs without duplicating IDs or spans."""
+        added: list[str] = []
+        existing = set(self._linked_child_session_ids)
+        for raw_cid in ids:
+            cid = as_id(raw_cid)
+            if not cid or cid == self.last_session_id:
+                continue
+            status_val = _status((statuses or {}).get(cid))
+            if cid not in existing:
+                existing.add(cid)
+                self._linked_child_session_ids.append(cid)
+                self._child_session_statuses_map[cid] = status_val
+                self._emit_unknown_child(
+                    cid,
+                    execution_type=SESSION_USAGE_TYPE,
+                    discovery_source=source,
+                )
+                added.append(cid)
+            elif status_val:
+                self._child_session_statuses_map[cid] = status_val
+        return added
+
+    def _discover_project_child_sessions(self) -> dict[str, str]:
+        """Prefer a project-scoped session listing API when the client supports it."""
+        if not self.project_id:
+            return dict(self._child_session_statuses_map)
+        _, rows, errors = list_project_sessions(self.client, self.project_id)
+        if not errors and rows:
+            discovered: dict[str, str] = {}
+            for row in rows:
+                sid = _row_session_id(row)
+                if not sid or sid == self.last_session_id:
+                    continue
+                if _payload_project_id(row) not in (None, self.project_id):
+                    continue
+                discovered[sid] = _status(_field(row, "status"))
+            if discovered:
+                self._record_linked_child_sessions(
+                    discovered.keys(), source="list_sessions", statuses=discovered
+                )
+        return dict(self._child_session_statuses_map)
+
+    def _discover_transcript_child_sessions(self, conv: Any) -> list[str]:
+        """Discover child chat session IDs referenced in conversation tool-call payloads."""
+        if conv is None:
+            return []
+        found = extract_linked_child_session_ids(
+            conv, parent_session_id=self.last_session_id
+        )
+        if not found:
+            return []
+        return self._record_linked_child_sessions(found, source="conversation_tool_payload")
+
+    def _poll_child_session_usage(self, *, force_all: bool = False) -> None:
+        """Query per-child session usage with polling-interval and fan-out throttling."""
+        if not self._linked_child_session_ids:
+            return
+        getter = getattr(self.client, "get_job_event_usage", None)
+        if getter is None:
+            return
+        now = self._monotonic()
+        if force_all:
+            due = list(self._linked_child_session_ids)
+        else:
+            never_polled = [
+                cid
+                for cid in self._linked_child_session_ids
+                if cid not in self._child_session_usage_polled_at
+            ]
+            stale = [
+                cid
+                for cid in self._linked_child_session_ids
+                if cid in self._child_session_usage_polled_at
+                and (now - self._child_session_usage_polled_at[cid])
+                >= self.child_usage_poll_interval_s
+            ]
+            stale.sort(key=lambda cid: self._child_session_usage_polled_at[cid])
+            due = [*never_polled, *stale][: self.child_usage_max_per_poll]
+        for cid in due:
+            self._child_session_usage_polled_at[cid] = now
+            try:
+                resp = getter(uuid_or_str(cid), execution_type_arg(SESSION_USAGE_TYPE))
+            except Exception as exc:
+                self._child_session_usage_errors[cid] = f"{type(exc).__name__}: {exc}"
+                continue
+            self._child_session_usage[cid] = resp
+            self._child_session_usage_errors.pop(cid, None)
+            agent = None
+            for ex in _field(resp, "executions") or []:
+                ex_id = (
+                    as_id(ex.get("execution_id"))
+                    if isinstance(ex, dict)
+                    else as_id(getattr(ex, "execution_id", None))
+                )
+                if ex_id == cid:
+                    agent = (
+                        ex.get("agent") if isinstance(ex, dict) else getattr(ex, "agent", None)
+                    )
+                    break
+            if agent:
+                self._emit_unknown_child(
+                    cid, agent=agent, execution_type=SESSION_USAGE_TYPE
+                )
+
+    def child_session_statuses(self) -> dict[str, str]:
+        """Return known or unknown (``""``) statuses for discovered linked child sessions."""
+        return dict(self._child_session_statuses_map)
+
+    def child_sessions_idle_proxy_state(self) -> tuple[str, str | None]:
+        """Return ``(state, reason)`` for idle-proxy guards over linked child sessions.
+
+        Prevents treating a project with active or unknown-status child sessions as idle solely
+        because ``GET /v0.1/trajectories`` returned zero active trajectories.
+        """
+        return child_session_activity_state(self._child_session_statuses_map)
 
     def _apply_structured_send_message_roles(self, conv: Any) -> None:
         """Named roles from arguments.role or a first-line display_text header. Never query."""
@@ -1029,7 +1179,7 @@ class KosmosAgentUnderTest:
         return out
 
     def _apply_span_protocol_from_dest(self, dest: Path) -> None:
-        """Replay send_message headers from harvested conversation. Does not read Heron query."""
+        """Replay send_message headers and linked child sessions from harvested conversation."""
         conv_path = Path(dest) / "conversation.json"
         conv = None
         if conv_path.is_file():
@@ -1037,6 +1187,7 @@ class KosmosAgentUnderTest:
                 conv = json.loads(conv_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 conv = None
+        self._discover_transcript_child_sessions(conv)
         self._apply_structured_send_message_roles(conv)
         self._resolve_pending_roles(self._harvest_child_ids())
 
@@ -1112,6 +1263,8 @@ class KosmosAgentUnderTest:
             history=self.history,
             history_sample_n=self.history_sample_n,
             cancel_attempts=list(self._cancel_attempts),
+            linked_child_session_ids=list(self._linked_child_session_ids),
+            child_session_usages=dict(self._child_session_usage),
             max_signed_url_bytes=self.max_signed_url_bytes,
             signed_url_opener=self.signed_url_opener,
             extra_manifest=_drop_empty(
@@ -1129,6 +1282,12 @@ class KosmosAgentUnderTest:
                 }
             ),
         )
+        man_linked = (self.last_manifest or {}).get("linked_child_session_ids") or []
+        if man_linked:
+            self._record_linked_child_sessions(man_linked, source="harvest_manifest")
+            self._save_watchdog_state(
+                linked_child_session_ids=list(self._linked_child_session_ids),
+            )
         extra = dict(self.last_usage.extra) if self.last_usage is not None else {}
         extra.update(self._manifest_meta(dest))
         if self.last_usage is not None:
@@ -1168,6 +1327,9 @@ class KosmosAgentUnderTest:
                 "project_id": self.project_id,
                 "persona_id": self.persona_id,
                 "child_execution_ids": man.get("child_execution_ids") or [],
+                "linked_child_session_ids": (
+                    man.get("linked_child_session_ids") or list(self._linked_child_session_ids)
+                ),
                 "n_executions": man.get("n_executions"),
                 "n_messages": man.get("n_messages"),
                 "n_trajectories_fetched": man.get("n_trajectories_fetched"),
@@ -1269,10 +1431,17 @@ class KosmosAgentUnderTest:
 
     def _scoped_spend(self, usage: Any, kids: list[str]) -> dict[str, Any]:
         return posted_session_and_project_usd(
-            usage, session_id=self.last_session_id or "", project_child_ids=kids
+            usage,
+            session_id=self.last_session_id or "",
+            project_child_ids=kids,
+            child_session_ids=self._linked_child_session_ids,
+            child_session_usages=self._child_session_usage,
+            child_session_errors=self._child_session_usage_errors,
         )
 
-    def _refresh_usage(self, kids: list[str] | None = None) -> Any:
+    def _refresh_usage(
+        self, kids: list[str] | None = None, *, force_child_usage: bool = False
+    ) -> Any:
         eid = self.usage_query.execution_id
         getter = getattr(self.client, "get_job_event_usage", None)
         response = None
@@ -1301,11 +1470,15 @@ class KosmosAgentUnderTest:
                 if self._last_sql_usage is not None else None
             )
         kids = kids if kids is not None else self._this_project_child_ids()
+        self._poll_child_session_usage(force_all=force_child_usage)
         spend = self._scoped_spend(response, kids)
         self.last_usage = self._session_chat_snapshot(response, snap, extra, spend)
         self._save_watchdog_state(
-            spend=spend, usage_posted=spend["usage_posted"], tokens=_session_tokens(response),
+            spend=spend,
+            usage_posted=spend["usage_posted"],
+            tokens=_session_tokens(response),
             project_child_ids=kids,
+            linked_child_session_ids=list(self._linked_child_session_ids),
         )
         self._note_children_from_usage(response, kids)
         return response
@@ -1313,12 +1486,17 @@ class KosmosAgentUnderTest:
     def _session_chat_snapshot(
         self, usage: Any, snap: UsageSnapshot, extra: dict[str, Any], spend: dict[str, Any]
     ) -> UsageSnapshot:
-        """AUT metrics are this Aries session plus this-project children, not persona tree."""
+        """AUT metrics are this session plus this-project trajectories and child sessions."""
         posted = spend["posted_total_usd"]
         child_usd = spend["posted_project_children_usd"]
         extra["persona_tree_remainder_usd"] = _field(usage, "subagent_cost_usd")
         extra["session_chat_usd"] = spend["posted_session_usd"]
+        extra["this_project_trajectory_usd"] = spend["posted_project_trajectories_usd"]
+        extra["this_project_child_session_usd"] = spend["posted_child_sessions_usd"]
         extra["this_project_child_usd"] = child_usd
+        extra["linked_child_session_ids"] = list(self._linked_child_session_ids)
+        extra["unposted_child_session_ids"] = list(spend["unposted_child_session_ids"])
+        extra["child_sessions_usage_complete"] = spend["child_sessions_usage_complete"]
         extra["posted_usd_is_lower_bound"] = True
         return snap.model_copy(
             update={
@@ -1330,11 +1508,15 @@ class KosmosAgentUnderTest:
                     kind=CostKind.PROVIDER_OBSERVED,
                     attribution_scope="session_and_this_project",
                 ),
-                "child_cost": CostAmount(
-                    amount=child_usd,
-                    currency="USD",
-                    kind=CostKind.PROVIDER_OBSERVED,
-                    attribution_scope="this_project_children",
+                "child_cost": (
+                    CostAmount(
+                        amount=child_usd,
+                        currency="USD",
+                        kind=CostKind.PROVIDER_OBSERVED,
+                        attribution_scope="this_project_children",
+                    )
+                    if child_usd is not None
+                    else None
                 ),
             }
         )
@@ -1607,6 +1789,9 @@ class KosmosAgentUnderTest:
             session_id = prior["session_id"]
             segments = list(prior["segments"])
             start_posted = prior["spend"].get("posted_total_usd")
+            prior_linked = prior.get("linked_child_session_ids") or []
+            if isinstance(prior_linked, list) and prior_linked:
+                self._record_linked_child_sessions(prior_linked, source="resume_state")
         else:
             if continuation is not None:
                 raise ValueError("Kosmos continuation requires resume state")
@@ -1644,6 +1829,7 @@ class KosmosAgentUnderTest:
             "stop_outcomes": summarize_stop_attempts([]),
             "kosmos_complete": False,
             "monitor_status": "launched",
+            "linked_child_session_ids": list(self._linked_child_session_ids),
         }
         if stage_binding is not None:
             self._watchdog_state.update(
@@ -1737,6 +1923,7 @@ class KosmosAgentUnderTest:
             while deadline is None or self._monotonic() < deadline:
                 self._last_project_tasks_error = None
                 statuses = self._project_child_statuses()
+                self._discover_project_child_sessions()
                 worker_error = self._last_project_tasks_error
                 usage = self._refresh_usage(list(statuses))
                 used_ids = set(_execution_ids(usage))
@@ -1750,6 +1937,9 @@ class KosmosAgentUnderTest:
                         conv = conv_fn(uuid_or_str(session_id))
                     except Exception:
                         conv = None
+                if self._discover_transcript_child_sessions(conv):
+                    usage = self._refresh_usage(list(statuses))
+                    used_ids = set(_execution_ids(usage))
                 elapsed = self._monotonic() - started
                 if stage_binding is not None:
                     self._save_watchdog_state(segment_elapsed_s=elapsed)
@@ -2662,7 +2852,8 @@ class KosmosAgentUnderTest:
             lock.unlink()
 
     def _finish_harvest(self) -> None:
-        self._refresh_usage()
+        self._discover_project_child_sessions()
+        self._refresh_usage(force_child_usage=True)
         if self.complete_log_dir is not None:
             self.complete_log(self.complete_log_dir)
             if self.last_session_id is not None:

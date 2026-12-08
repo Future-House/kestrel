@@ -453,6 +453,41 @@ are cumulative observations, and `posted_usd_delta` is their difference when bot
 Late posts can appear in a later segment, so deltas are not exact turn costs. Treat segmented
 runs separately from single-turn baselines.
 
+### Linked child chat sessions and live usage attribution
+
+Some Kosmos jobs spawn child chat sessions (`execution_type: "session"`) that are not listed by
+`GET /v0.1/trajectories?project_id=...`. Because `edison-client` currently exposes no
+project-scoped session listing endpoint, Kestrel discovers linked child chat sessions from two
+sources during polling and harvest:
+
+- a project-scoped `list_sessions(project_id=...)` endpoint when supported by the client
+  (excluding the parent `session_id`); and
+- transcript-linked discovery from `conversation.json` tool-call arguments and tool-result
+  payloads (explicit `chat:<uuid>` handles, `/subagents/<uuid>` paths, and structured
+  session-ID fields).
+
+Discovered child session IDs are deduplicated and persisted to `spans.jsonl` (without
+duplicating existing spans) and `monitor.json` (`linked_child_session_ids`). During polling,
+Kestrel queries `get_job_event_usage(child_id, execution_type="session")` with polling-interval
+(`child_usage_poll_interval_s`) and per-poll fan-out (`child_usage_max_per_poll`) throttling so
+large fan-outs do not stall polling. Spend is deduplicated strictly by `execution_id` across
+parent `usage_session.json`, project trajectories, and linked child sessions, and rolled into
+`monitor.json` (`spend.posted_project_trajectories_usd`, `spend.posted_child_sessions_usd`,
+`spend.posted_project_children_usd`, `spend.posted_total_usd`) and `stage_run.json`
+(`usage.cost`, `usage.child_cost`, and `usage.extra`). Child sessions whose usage has not posted
+or failed to read are listed explicitly in `unposted_child_session_ids` (and
+`child_session_usage_errors`), with `child_sessions_usage_complete: false`, rather than being
+assumed to cost `$0.00`.
+
+Heuristic idle-proxy interaction: because Edison public APIs expose no live turn-status endpoint
+for child chat sessions, `GET /v0.1/trajectories?project_id=...` returning zero active
+trajectories does not establish that a project with linked child chat sessions is idle.
+`KosmosAgentUnderTest.child_sessions_idle_proxy_state()` (backed by
+`child_session_activity_state()`) classifies linked child sessions as `"active"` (when a
+project-scoped session listing reports a non-terminal status) or `"unknown"` (when child
+session status is unavailable), so heuristic idle checks such as `handoff_continuation.py`
+must not classify the project as `"idle"` while active or unknown-status child sessions exist.
+
 The Python API uses `run_pipeline_stage(..., resume_state=Path(...), continuation=...)`
 with a fresh `KosmosAgentUnderTest` configured for the receipt's deployment and optional
 local `timeout_s`. For offline finalization, pass `finalize_state=Path(...)` and omit

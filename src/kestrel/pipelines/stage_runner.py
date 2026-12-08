@@ -643,7 +643,20 @@ def run_pipeline_stage(
         observed = [segment.get("elapsed_s") for segment in saved["segments"]]
         spend = saved.get("spend") or {}
         posted = spend.get("posted_total_usd") if spend.get("usage_posted") else None
+        child_posted = (
+            spend.get("posted_project_children_usd") if spend.get("usage_posted") else None
+        )
         tokens = saved.get("tokens") or {}
+        usage_extra: dict[str, Any] = {
+            "session_chat_usd": spend.get("posted_session_usd"),
+            "this_project_trajectory_usd": spend.get("posted_project_trajectories_usd"),
+            "this_project_child_session_usd": spend.get("posted_child_sessions_usd"),
+            "this_project_child_usd": spend.get("posted_project_children_usd"),
+            "linked_child_session_ids": list(saved.get("linked_child_session_ids") or []),
+            "unposted_child_session_ids": list(spend.get("unposted_child_session_ids") or []),
+            "child_sessions_usage_complete": spend.get("child_sessions_usage_complete", True),
+            "posted_usd_is_lower_bound": True,
+        }
         usage = UsageSnapshot(
             scope=UsageScope.STAGE,
             source=UsageSource.MIXED,
@@ -656,8 +669,16 @@ def run_pipeline_stage(
             cost=CostAmount(amount=posted, currency="USD", kind=CostKind.PROVIDER_OBSERVED,
                             attribution_scope="session_and_this_project")
             if posted is not None else None,
+            child_cost=CostAmount(
+                amount=child_posted,
+                currency="USD",
+                kind=CostKind.PROVIDER_OBSERVED,
+                attribution_scope="this_project_children",
+            )
+            if child_posted is not None else None,
             tokens=TokenCounts(input=tokens.get("input_token_count"),
                                output=tokens.get("completion_token_count")),
+            extra=usage_extra,
         )
     elif isinstance(resolved, PythonStageExecutor):
         producer = resolved.name

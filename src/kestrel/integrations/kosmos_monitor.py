@@ -26,10 +26,14 @@ from kestrel.integrations.kosmos_logs import (
     _field,
     _messages,
     _payload_project_id,
+    _row_session_id,
     _row_task_id,
+    as_id,
     dump_jsonable,
+    extract_linked_child_session_ids,
     harvest_kosmos_session,
     http_status,
+    list_project_sessions,
     list_project_tasks,
     uuid_or_str,
 )
@@ -50,6 +54,7 @@ POLL_OPS = frozenset(
         "get_tasks",
     }
 )
+OPTIONAL_POLL_OPS = frozenset({"list_sessions"})
 
 
 def _utc_now() -> datetime:
@@ -184,6 +189,8 @@ class KosmosMonitor:
         state_path: Path | None = None,
         poll_interval_s: float = 5.0,
         execution_type: Any = SESSION_USAGE_TYPE,
+        child_usage_poll_interval_s: float = 30.0,
+        child_usage_max_per_poll: int = 8,
         sleep: Any = None,
         now: Any = None,
     ):
@@ -214,6 +221,12 @@ class KosmosMonitor:
         self._poll_log: list[tuple[str, str | None]] = []
         self.last_state: dict[str, Any] | None = None
         self.last_manifest: dict[str, Any] | None = None
+        self.child_usage_poll_interval_s = max(0.0, float(child_usage_poll_interval_s))
+        self.child_usage_max_per_poll = max(1, int(child_usage_max_per_poll))
+        self._linked_child_session_ids: list[str] = []
+        self._child_session_usage: dict[str, Any] = {}
+        self._child_session_usage_polled_at: dict[str, float] = {}
+        self._child_session_usage_errors: dict[str, str] = {}
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> KosmosMonitor:
@@ -332,8 +345,15 @@ class KosmosMonitor:
             for row in tasks
             if (tid := _row_task_id(row))
         }
+        self._discover_child_sessions(conv)
+        self._poll_child_session_usage()
         spend = posted_session_and_project_usd(
-            usage, session_id=self.session_id, project_child_ids=child_ids
+            usage,
+            session_id=self.session_id,
+            project_child_ids=child_ids,
+            child_session_ids=self._linked_child_session_ids,
+            child_session_usages=self._child_session_usage,
+            child_session_errors=self._child_session_usage_errors,
         )
         snapshot.update({
             "usage": usage,
@@ -343,6 +363,7 @@ class KosmosMonitor:
             "project_tasks": tasks,
             "project_task_error": task_err,
             "project_child_ids": child_ids,
+            "linked_child_session_ids": list(self._linked_child_session_ids),
             "project_task_statuses": statuses,
             "spend": spend,
             "poll_ops": list(self._poll_log),
@@ -370,6 +391,8 @@ class KosmosMonitor:
             run_id=self.dest.name,
             execution_type=self.execution_type,
             cancel_attempts=list(self._cancel_attempts),
+            linked_child_session_ids=list(self._linked_child_session_ids),
+            child_session_usages=dict(self._child_session_usage),
             extra_manifest=extra,
         )
         return self.last_manifest
@@ -410,6 +433,11 @@ class KosmosMonitor:
             "tokens": snapshot.get("tokens") or _session_tokens(None),
             "project_task_statuses": snapshot.get("project_task_statuses") or {},
             "project_child_ids": snapshot.get("project_child_ids") or [],
+            "linked_child_session_ids": (
+                snapshot.get("linked_child_session_ids")
+                if "linked_child_session_ids" in snapshot
+                else list(self._linked_child_session_ids)
+            ),
             "spend": spend,
             "usage_posted": spend.get("usage_posted"),
             "posted_usd_is_lower_bound": True,
@@ -485,6 +513,12 @@ class KosmosMonitor:
         cancelled = raw.get("cancelled_ids") or []
         if isinstance(cancelled, list):
             self._cancelled_ids = {str(x) for x in cancelled if x}
+        linked = raw.get("linked_child_session_ids") or []
+        if isinstance(linked, list):
+            for item in linked:
+                cid = as_id(item)
+                if cid and cid != self.session_id and cid not in self._linked_child_session_ids:
+                    self._linked_child_session_ids.append(cid)
 
     def _usage(self) -> Any:
         getter = getattr(self.client, "get_job_event_usage", None)
@@ -538,6 +572,54 @@ class KosmosMonitor:
         if code and code >= 400 and err is None:
             err = f"get_tasks http {code}"
         return list(rows or []), err
+
+    def _discover_child_sessions(self, conv: Any) -> None:
+        if callable(getattr(self.client, "list_sessions", None)):
+            self._poll_log.append(("list_sessions", self.project_id))
+            _, rows, errors = list_project_sessions(self.client, self.project_id)
+            if not errors:
+                for row in rows:
+                    cid = _row_session_id(row)
+                    if (
+                        cid
+                        and cid != self.session_id
+                        and cid not in self._linked_child_session_ids
+                    ):
+                        self._linked_child_session_ids.append(cid)
+        for cid in extract_linked_child_session_ids(conv, parent_session_id=self.session_id):
+            if cid not in self._linked_child_session_ids:
+                self._linked_child_session_ids.append(cid)
+
+    def _poll_child_session_usage(self) -> None:
+        if not self._linked_child_session_ids:
+            return
+        getter = getattr(self.client, "get_job_event_usage", None)
+        if getter is None:
+            return
+        now = self._clock()
+        never_polled = [
+            cid
+            for cid in self._linked_child_session_ids
+            if cid not in self._child_session_usage_polled_at
+        ]
+        stale = [
+            cid
+            for cid in self._linked_child_session_ids
+            if cid in self._child_session_usage_polled_at
+            and (now - self._child_session_usage_polled_at[cid])
+            >= self.child_usage_poll_interval_s
+        ]
+        stale.sort(key=lambda cid: self._child_session_usage_polled_at[cid])
+        for cid in [*never_polled, *stale][: self.child_usage_max_per_poll]:
+            self._child_session_usage_polled_at[cid] = now
+            self._poll_log.append(("get_job_event_usage", cid))
+            try:
+                resp = getter(uuid_or_str(cid), execution_type_arg(SESSION_USAGE_TYPE))
+            except Exception as exc:
+                self._child_session_usage_errors[cid] = f"{type(exc).__name__}: {exc}"
+                continue
+            self._child_session_usage[cid] = resp
+            self._child_session_usage_errors.pop(cid, None)
 
 
 def _session_tokens(usage: Any) -> dict[str, Any]:

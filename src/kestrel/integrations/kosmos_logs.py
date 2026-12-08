@@ -14,7 +14,7 @@ import re
 import urllib.error
 import urllib.request
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -26,7 +26,22 @@ from kestrel.usage.spans import unique_executions, unique_known_usd
 
 _STATUS_RE = re.compile(r"\b([45]\d\d)\b")
 _UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-_CHAT_HANDLE_RE = re.compile(rf"\bchat:({_UUID_PATTERN})\b")
+_UUID_EXACT_RE = re.compile(rf"^{_UUID_PATTERN}$", re.IGNORECASE)
+_CHAT_HANDLE_RE = re.compile(rf"\bchat:({_UUID_PATTERN})\b", re.IGNORECASE)
+_SUBAGENT_PATH_RE = re.compile(rf"/subagents/({_UUID_PATTERN})\b", re.IGNORECASE)
+_CHILD_SESSION_KEYS = frozenset(
+    {
+        "child_session_id",
+        "worker_session_id",
+        "subagent_session_id",
+        "linked_session_id",
+        "session_id",
+    }
+)
+_CHILD_SESSION_KEY_TEXT_RE = re.compile(
+    rf"""["'](?:child_session_id|worker_session_id|subagent_session_id|linked_session_id|session_id)["']\s*[:=]\s*["']({_UUID_PATTERN})["']""",
+    re.IGNORECASE,
+)
 
 DEFAULT_KOSMOS_LOG_ROOT = Path("data/kosmos_logs")
 SESSION_USAGE_TYPE = "session"
@@ -168,20 +183,65 @@ def usage_has_posted(usage: Any) -> bool:
     return False
 
 
+def _own_session_usage(
+    usage: Any, session_id: str, fallback_row: Mapping[str, Any] | None = None
+) -> tuple[float | None, bool]:
+    """Return ``(cost_usd, posted)`` for ``session_id`` alone, ignoring sibling tree rows."""
+    rows = unique_executions(usage)
+    requested = as_id(_field(usage, "execution_id"))
+    raw_cost = _field(usage, "cost_usd") if requested in (None, session_id) else None
+    if raw_cost is None:
+        raw_cost = rows.get(session_id, {}).get("cost_usd")
+    if raw_cost is None and fallback_row is not None:
+        raw_cost = fallback_row.get("cost_usd")
+    cost = float(raw_cost) if raw_cost is not None else None
+    has_tokens = False
+    if requested in (None, session_id) and usage is not None:
+        has_tokens = any(
+            _field(usage, f) for f in ("input_token_count", "completion_token_count")
+        )
+    if not has_tokens:
+        for row in _executions(usage):
+            if row.get("execution_id") == session_id and (
+                row.get("input_token_count") or row.get("completion_token_count")
+            ):
+                has_tokens = True
+                break
+    posted = bool((cost is not None and cost > 0) or has_tokens)
+    return cost, posted
+
+
 def posted_session_and_project_usd(
     usage: Any,
     *,
     session_id: str,
     project_child_ids: list[str] | set[str],
     sub_project_child_ids: Iterable[str] = (),
-    child_session_ids: Iterable[str] = (),
+    child_session_ids: Iterable[str] | None = None,
     child_usages: Iterable[Any] = (),
+    child_session_usages: Mapping[str, Any] | None = None,
+    child_session_errors: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Count only the requested session and unique, attributed child executions."""
+    """Count only the requested session, unique project/sub-project trajectories, and child sessions.
+
+    Deduplicates strictly by ``execution_id`` across parent usage, project and sub-project
+    trajectories, and linked child chat sessions. Missing or unposted child usage is tracked
+    explicitly rather than assumed to be zero.
+    """
     rows = dict(unique_executions(usage))
     direct_kids = {eid for eid in project_child_ids if eid and eid != session_id}
     sub_proj_kids = {eid for eid in sub_project_child_ids if eid and eid != session_id}
-    child_sess_kids = {eid for eid in child_session_ids if eid and eid != session_id}
+
+    ordered_child_sessions: list[str] = []
+    seen_child_sess: set[str] = {session_id} if session_id else set()
+    for raw_cid in child_session_ids or ():
+        cid = as_id(raw_cid)
+        if not cid or cid in seen_child_sess or cid in direct_kids or cid in sub_proj_kids:
+            continue
+        seen_child_sess.add(cid)
+        ordered_child_sessions.append(cid)
+    child_sess_kids = set(ordered_child_sessions)
+
     traj_kids = direct_kids | sub_proj_kids
     all_kids = traj_kids | child_sess_kids
 
@@ -194,7 +254,13 @@ def posted_session_and_project_usd(
                 int(raw_row.get("completion_token_count") or 0),
             )
 
-    for c_usage in child_usages:
+    usages_by_id: dict[str, Any] = dict(child_session_usages or {})
+    all_child_usage_payloads: list[Any] = list(child_usages or ())
+    for cid, payload in usages_by_id.items():
+        if payload is not None:
+            all_child_usage_payloads.append(payload)
+
+    for c_usage in all_child_usage_payloads:
         if c_usage is None:
             continue
         for raw_row in _executions(c_usage):
@@ -213,6 +279,7 @@ def posted_session_and_project_usd(
                 rows[eid] = row
         c_req = as_id(_field(c_usage, "execution_id"))
         if c_req and c_req in child_sess_kids:
+            usages_by_id.setdefault(c_req, c_usage)
             c_cost = _field(c_usage, "cost_usd")
             c_in = int(_field(c_usage, "input_token_count") or 0)
             c_out = int(_field(c_usage, "completion_token_count") or 0)
@@ -236,51 +303,87 @@ def posted_session_and_project_usd(
         ):
             scoped_by_id[eid] = row
 
-    unposted_child_ids: list[str] = []
-    for eid in sorted(all_kids):
-        row = scoped_by_id.get(eid)
-        if row is None or row.get("cost_usd") is None:
-            unposted_child_ids.append(eid)
-            continue
-        if eid in child_sess_kids:
-            usd_val = float(row.get("cost_usd") or 0.0)
-            in_tok, out_tok = tokens_by_id.get(eid, (0, 0))
-            if usd_val == 0.0 and in_tok == 0 and out_tok == 0:
-                unposted_child_ids.append(eid)
-
-    requested = as_id(_field(usage, "execution_id"))
-    parent = _field(usage, "cost_usd") if requested in (None, session_id) else None
-    if parent is None:
-        parent = rows.get(session_id, {}).get("cost_usd")
-    session_usd = float(parent) if parent is not None else None
-    child_usd = unique_known_usd(list(scoped_by_id.values()))
+    session_usd, parent_posted = _own_session_usage(usage, session_id)
+    direct_traj_rows = [
+        r for eid, r in scoped_by_id.items() if eid in direct_kids
+    ]
+    traj_usd = unique_known_usd(direct_traj_rows)
     sub_proj_only = sub_proj_kids - direct_kids - child_sess_kids
     sub_proj_usd = unique_known_usd(
         [r for eid, r in scoped_by_id.items() if eid in sub_proj_only]
     )
-    child_sess_usd = unique_known_usd(
-        [r for eid, r in scoped_by_id.items() if eid in child_sess_kids]
-    )
+
+    child_sessions_usd = 0.0
+    posted_child_session_ids: list[str] = []
+    unposted_child_session_ids: list[str] = []
+    for cid in ordered_child_sessions:
+        cid_cost, cid_posted = _own_session_usage(
+            usages_by_id.get(cid), cid, fallback_row=rows.get(cid)
+        )
+        if cid_posted:
+            child_sessions_usd += cid_cost or 0.0
+            posted_child_session_ids.append(cid)
+        else:
+            unposted_child_session_ids.append(cid)
+
+    unposted_child_ids: list[str] = []
+    for eid in sorted(all_kids):
+        if eid in child_sess_kids:
+            if eid in unposted_child_session_ids:
+                unposted_child_ids.append(eid)
+            continue
+        row = scoped_by_id.get(eid)
+        if row is None or row.get("cost_usd") is None:
+            unposted_child_ids.append(eid)
+
+    errors_out = {
+        cid: str(err)
+        for cid, err in (child_session_errors or {}).items()
+        if cid in child_sess_kids and err
+    }
+
+    child_usd = unique_known_usd(list(scoped_by_id.values()))
     # Persona-tree activity alone does not show that scoped spend has posted.
-    posted = bool(session_usd or child_usd or (
-        requested in (None, session_id)
-        and any(_field(usage, f) for f in ("input_token_count", "completion_token_count"))
-    ))
-    total = (session_usd or 0.0) + child_usd if posted else None
+    posted = bool(parent_posted or child_usd > 0 or posted_child_session_ids)
+    if not ordered_child_sessions:
+        posted_child_sessions_usd: float | None = 0.0 if posted else None
+    elif posted_child_session_ids:
+        posted_child_sessions_usd = child_sessions_usd
+    else:
+        posted_child_sessions_usd = None
+
+    if not posted:
+        posted_children_usd: float | None = None
+    elif not ordered_child_sessions:
+        posted_children_usd = child_usd
+    elif posted_child_session_ids or traj_usd > 0 or sub_proj_usd > 0:
+        posted_children_usd = traj_usd + sub_proj_usd + child_sessions_usd
+    else:
+        posted_children_usd = None
+
+    total = (session_usd or 0.0) + traj_usd + sub_proj_usd + child_sessions_usd if posted else None
     child_usage_status = "unknown" if (not posted or unposted_child_ids) else "known"
     return {
         "usage_posted": posted,
         "posted_session_usd": session_usd if posted else None,
-        "posted_project_children_usd": child_usd if posted else None,
+        "posted_project_trajectories_usd": traj_usd if posted else None,
         "posted_sub_project_children_usd": sub_proj_usd if posted else None,
-        "posted_child_sessions_usd": child_sess_usd if posted else None,
+        "posted_child_sessions_usd": posted_child_sessions_usd,
+        "posted_project_children_usd": posted_children_usd,
         "posted_total_usd": total,
         "posted_usd_is_lower_bound": True,
         "current_spend": total,
         "attributed_child_ids": sorted(scoped_by_id),
         "unposted_child_ids": unposted_child_ids,
+        "unposted_child_session_ids": unposted_child_session_ids,
+        "child_sessions_usage_complete": len(unposted_child_session_ids) == 0,
+        "child_session_usage_errors": errors_out,
         "child_usage_status": child_usage_status,
-        "note": "Posted USD is a lower bound on provider-observed cost. subagent_* is excluded.",
+        "note": (
+            "Posted USD is a lower bound on provider-observed cost. "
+            "subagent_* is excluded; trajectories and linked child sessions are deduplicated "
+            "by execution_id."
+        ),
     }
 
 
@@ -546,6 +649,202 @@ def _row_task_id(row: Any) -> str | None:
         or getattr(row, "task_id", None)
         or getattr(row, "trajectory_id", None)
     )
+
+
+def _extract_session_ids_from_value(value: Any, out: list[str], seen: set[str]) -> None:
+    """Extract linked child session IDs from structured tool-call args or tool outputs."""
+
+    def add(raw: Any) -> None:
+        cid = as_id(raw)
+        if not cid:
+            return
+        norm = cid.lower() if _UUID_EXACT_RE.match(cid) else cid
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+
+    def scan_text(text: str) -> None:
+        for match in _CHAT_HANDLE_RE.findall(text):
+            add(match)
+        for match in _SUBAGENT_PATH_RE.findall(text):
+            add(match)
+        for match in _CHILD_SESSION_KEY_TEXT_RE.findall(text):
+            add(match)
+
+    def walk(obj: Any) -> None:
+        if obj is None:
+            return
+        if isinstance(obj, str):
+            scan_text(obj)
+            stripped = obj.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    return
+                walk(parsed)
+            return
+        if isinstance(obj, Mapping):
+            for key, val in obj.items():
+                key_s = str(key)
+                if key_s in _CHILD_SESSION_KEYS and isinstance(val, str):
+                    val_s = val.strip()
+                    if val_s.lower().startswith("chat:"):
+                        val_s = val_s[5:].strip()
+                    if val_s:
+                        add(val_s)
+                elif key_s in {"handle", "worker_handle", "chat_handle"} and isinstance(val, str):
+                    scan_text(val)
+                else:
+                    walk(val)
+            return
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                walk(item)
+
+    walk(value)
+
+
+def extract_linked_child_session_ids(
+    conv: Any,
+    *,
+    parent_session_id: str | None = None,
+    exclude_ids: Iterable[str] | None = None,
+) -> list[str]:
+    """Discover linked child chat session IDs from conversation tool-call payloads and results.
+
+    Scans ``tool_calls`` arguments and tool-result message bodies for explicit ``chat:<uuid>``
+    handles, ``/subagents/<uuid>`` workspace paths, and structured session-ID fields without
+    duplicating IDs or returning the parent session ID.
+    """
+    excluded: set[str] = set()
+    if parent_session_id:
+        pid = as_id(parent_session_id)
+        if pid:
+            excluded.add(pid.lower() if _UUID_EXACT_RE.match(pid) else pid)
+    for raw in exclude_ids or ():
+        eid = as_id(raw)
+        if eid:
+            excluded.add(eid.lower() if _UUID_EXACT_RE.match(eid) else eid)
+
+    found: list[str] = []
+    seen: set[str] = set(excluded)
+    for msg in _messages(conv):
+        data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
+        for item in data.get("tool_calls") or []:
+            if not isinstance(item, Mapping):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+            args = item.get("arguments")
+            if args is None and isinstance(fn, Mapping):
+                args = fn.get("arguments")
+            if args is not None:
+                _extract_session_ids_from_value(args, found, seen)
+        if data.get("role") == "tool" or data.get("tool_call_id"):
+            _extract_session_ids_from_value(data.get("content"), found, seen)
+    return found
+
+
+def _row_session_id(row: Any) -> str | None:
+    if isinstance(row, Mapping):
+        return as_id(row.get("session_id") or row.get("id"))
+    return as_id(getattr(row, "session_id", None) or getattr(row, "id", None))
+
+
+def list_project_sessions(
+    client: Any, project_id: str
+) -> tuple[int, list[Any], list[dict[str, Any]]]:
+    """Call a project-scoped ``list_sessions(project_id=)`` endpoint when the client supports it.
+
+    Returns ``(0, [], [])`` without error when ``list_sessions`` is not implemented on the client
+    (as in ``edison-client`` 0.18.x/0.19.x). Never performs an unscoped org-wide listing.
+    """
+    if not project_id:
+        raise ValueError("project_id is required for list_sessions")
+    getter = getattr(client, "list_sessions", None)
+    if not callable(getter):
+        return 0, [], []
+    errors: list[dict[str, Any]] = []
+    rows: list[Any] = []
+    last_code = 0
+    pid = uuid_or_str(project_id)
+    for page in range(MAX_PAGES):
+        offset = page * GET_TASKS_PAGE
+        try:
+            payload = getter(project_id=pid, limit=GET_TASKS_PAGE, offset=offset)
+            code, err = 200, None
+        except TypeError as exc:
+            if page > 0 or ("limit" not in str(exc) and "offset" not in str(exc)):
+                code, payload, err = 0, None, f"{type(exc).__name__}: {exc}"
+            else:
+                code, payload, err = _call("list_sessions", getter, project_id=pid)
+                last_code = code or last_code
+                if err:
+                    errors.append(
+                        {
+                            "op": "list_sessions",
+                            "id": project_id,
+                            "status": code or None,
+                            "detail": err,
+                            "offset": 0,
+                        }
+                    )
+                else:
+                    if isinstance(payload, Mapping):
+                        chunk = list(payload.get("sessions") or payload.get("items") or [])
+                    else:
+                        chunk = list(payload or [])
+                    rows.extend(
+                        r for r in chunk if _payload_project_id(r) in (None, str(project_id))
+                    )
+                break
+        except Exception as exc:
+            code, payload, err = http_status(exc) or 0, None, f"{type(exc).__name__}: {exc}"
+        last_code = code or last_code
+        if err:
+            errors.append(
+                {
+                    "op": "list_sessions",
+                    "id": project_id,
+                    "status": code or None,
+                    "detail": err,
+                    "offset": offset,
+                }
+            )
+            break
+        if isinstance(payload, Mapping):
+            chunk = list(payload.get("sessions") or payload.get("items") or [])
+        else:
+            chunk = list(payload or [])
+        rows.extend(r for r in chunk if _payload_project_id(r) in (None, str(project_id)))
+        if len(chunk) < GET_TASKS_PAGE:
+            break
+    return last_code or 200, rows, errors
+
+
+def child_session_activity_state(
+    child_session_statuses: Mapping[str, str | None],
+) -> tuple[str, str | None]:
+    """Classify linked child-session liveness for idle-proxy guards.
+
+    Returns ``(state, reason)`` where ``state`` is ``"none"``, ``"terminal"``, ``"active"``, or
+    ``"unknown"``. Callers implementing a heuristic idle proxy must not treat a project as idle
+    when this returns ``"active"`` or ``"unknown"`` even if ``GET /v0.1/trajectories`` reports
+    zero active trajectories.
+    """
+    if not child_session_statuses:
+        return "none", None
+    has_unknown = False
+    for raw_status in child_session_statuses.values():
+        norm = _norm_status(raw_status)
+        if not norm:
+            has_unknown = True
+            continue
+        if norm not in _WORKER_TERMINAL:
+            return "active", "child_session_active"
+    if has_unknown:
+        return "unknown", "child_session_status_unknown"
+    return "terminal", None
 
 
 def list_project_tasks(
@@ -936,6 +1235,8 @@ def harvest_kosmos_session(
     cancel_attempts: list[dict[str, Any]] | None = None,
     extra_manifest: dict[str, Any] | None = None,
     get_only: bool = False,
+    linked_child_session_ids: Iterable[str] | None = None,
+    child_session_usages: Mapping[str, Any] | None = None,
     max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
     signed_url_opener: Any = None,
 ) -> dict[str, Any]:
@@ -1223,6 +1524,54 @@ def harvest_kosmos_session(
         for eid in project_task_ids
         if eid and eid != session_id and eid not in foreign_ids
     ]
+    discovered_child_sessions: list[str] = list(child_session_ids)
+    seen_child_sessions: set[str] = {session_id, *foreign_ids, *discovered_child_sessions}
+    if project_id:
+        scode_sess, srows_sess, serrs_sess = list_project_sessions(client, project_id)
+        if scode_sess:
+            status_codes["list_sessions"] = scode_sess
+        errors.extend(serrs_sess)
+        if scode_sess and not serrs_sess:
+            record("project_sessions.json", srows_sess)
+        for srow in srows_sess:
+            csid = _row_session_id(srow)
+            if csid and csid not in seen_child_sessions:
+                seen_child_sessions.add(csid)
+                discovered_child_sessions.append(csid)
+    for csid in extract_linked_child_session_ids(
+        conv, parent_session_id=session_id, exclude_ids=foreign_ids
+    ):
+        if csid not in seen_child_sessions:
+            seen_child_sessions.add(csid)
+            discovered_child_sessions.append(csid)
+    for raw_csid in linked_child_session_ids or ():
+        csid = as_id(raw_csid)
+        if csid and csid not in seen_child_sessions:
+            seen_child_sessions.add(csid)
+            discovered_child_sessions.append(csid)
+
+    fetched_child_usages: dict[str, Any] = dict(child_session_usages or {})
+    child_usage_errors: dict[str, str] = {}
+    child_usage_status: dict[str, int | None] = {}
+    for csid in discovered_child_sessions:
+        if csid in fetched_child_usages and fetched_child_usages[csid] is not None:
+            continue
+        ccode, cusage, cerr = _call(
+            "get_job_event_usage",
+            usage_fn,
+            uuid_or_str(csid),
+            execution_type_arg(SESSION_USAGE_TYPE),
+        )
+        child_usage_status[csid] = ccode or None
+        if cerr:
+            note_err("get_job_event_usage", csid, ccode, cerr, execution_type=SESSION_USAGE_TYPE)
+            child_usage_errors[csid] = cerr
+        else:
+            fetched_child_usages[csid] = cusage
+            record(f"child_sessions/{csid}.usage.json", cusage)
+    if child_usage_status:
+        status_codes["child_session_usage"] = child_usage_status
+
     sub_project_children = [
         eid
         for eid in sub_project_task_ids
@@ -1233,8 +1582,9 @@ def harvest_kosmos_session(
         session_id=session_id,
         project_child_ids=this_project,
         sub_project_child_ids=sub_project_children,
-        child_session_ids=child_session_ids,
-        child_usages=list(child_session_usages.values()),
+        child_session_ids=discovered_child_sessions,
+        child_session_usages=fetched_child_usages,
+        child_session_errors=child_usage_errors,
     )
     msgs = _messages(conv)
     seen_pref: set[str] = set()
@@ -1286,6 +1636,8 @@ def harvest_kosmos_session(
         "foreign_execution_ids": foreign_ids,
         "union_task_ids": union_ids,
         "project_task_ids": project_task_ids,
+        "linked_child_session_ids": discovered_child_sessions,
+        "n_linked_child_sessions": len(discovered_child_sessions),
         "history_sample_ids": sorted(history_ids),
         "agent_state_lens": state_lens,
         "cancel": cancel_block,
@@ -1294,7 +1646,11 @@ def harvest_kosmos_session(
             "subagent": usd_child,
             "subagent_scope": "persona_tree_remainder_not_this_session",
             "session_and_this_project": spend["posted_total_usd"],
+            "this_project_trajectories": spend["posted_project_trajectories_usd"],
+            "this_project_child_sessions": spend["posted_child_sessions_usd"],
             "this_project_children": spend["posted_project_children_usd"],
+            "unposted_child_session_ids": spend["unposted_child_session_ids"],
+            "child_sessions_usage_complete": spend["child_sessions_usage_complete"],
             "sub_project_children": spend["posted_sub_project_children_usd"],
             "child_sessions": spend["posted_child_sessions_usd"],
             "attributed_child_ids": spend["attributed_child_ids"],
