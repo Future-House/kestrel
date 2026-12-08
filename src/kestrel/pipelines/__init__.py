@@ -1,5 +1,14 @@
 """Portable pipeline packages: import, create, validate, pin, export, stage tasks, and runner."""
 
+from kestrel.execution.handoff_continuation import (
+    HandoffReviewDecision,
+    HandoffReviewRecommendation,
+    HandoffReviewRequest,
+    ModelReviewAuthorization,
+    apply_handoff_review_decision,
+    inspect_handoff_review,
+    record_handoff_review_recommendation,
+)
 from kestrel.pipelines.importer import ImportProposal, ImportReport, import_pipeline, inspect_source
 from kestrel.pipelines.package import (
     DEFAULT_PIPELINE_ROOT,
@@ -19,6 +28,7 @@ from kestrel.pipelines.package import (
 from kestrel.pipelines.stage_runner import (
     PIPELINE_RUN_SCHEMA_VERSION,
     STAGE_RUN_SCHEMA_VERSION,
+    HandoffContinuationPolicy,
     PipelineRunRecord,
     PythonStageExecutor,
     StageContext,
@@ -34,8 +44,13 @@ __all__ = [
     "PIPELINE_RUN_SCHEMA_VERSION",
     "PROVENANCE_SCHEMA_VERSION",
     "STAGE_RUN_SCHEMA_VERSION",
+    "HandoffContinuationPolicy",
+    "HandoffReviewDecision",
+    "HandoffReviewRecommendation",
+    "HandoffReviewRequest",
     "ImportProposal",
     "ImportReport",
+    "ModelReviewAuthorization",
     "PipelineError",
     "PipelineManifest",
     "PipelineRunRecord",
@@ -45,14 +60,17 @@ __all__ = [
     "StageRunRecord",
     "StageTask",
     "ValidationReport",
+    "apply_handoff_review_decision",
     "build_stage_task",
     "export_package",
     "import_pipeline",
+    "inspect_handoff_review",
     "inspect_source",
     "load_manifest",
     "load_provenance",
     "new_pipeline",
     "pin_package",
+    "record_handoff_review_recommendation",
     "run_pipeline",
     "run_pipeline_stage",
     "validate_package",

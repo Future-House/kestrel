@@ -1150,3 +1150,198 @@ def test_kosmos_modules_do_not_import_edison_client():
     assert "edison_client" not in sys.modules
     assert kosmos.KosmosAgentUnderTest is KosmosAgentUnderTest
     assert logs.harvest_kosmos_session is harvest_kosmos_session
+
+
+def test_sub_project_and_child_session_usage_attribution_deduplicated(tmp_path):
+    sub_proj_1 = "8914056a-1111-1111-1111-111111111111"
+    sub_proj_2 = "6eba0758-2222-2222-2222-222222222222"
+    sub_traj_1 = "0022039d-2610-467e-9d03-7f4837a17d34"
+    sub_traj_2 = "05932246-8834-4695-b21d-4e7278fa85e8"
+    child_sess_1 = "f1dbdd2f-7757-4579-8f33-a977e63a463b"
+    child_sess_2 = "a03cb32c-e24a-4dfb-b498-bd3ec112e35e"
+    unrelated_in_child = "99999999-9999-9999-9999-999999999999"
+
+    class RlmSnClient(FakeKosmos):
+        def get_session(self, session_id):
+            sid = str(session_id)
+            if sid == child_sess_1:
+                return [{"id": sid, "type_id": sub_proj_1, "type": "project"}]
+            if sid == child_sess_2:
+                return [{"id": sid, "type_id": sub_proj_2, "type": "project"}]
+            return [{"id": sid, "type_id": PROJECT, "type": "project"}]
+
+        def get_conversation(self, session_id, **kwargs):
+            return DumpNS(
+                session_id=SESSION,
+                has_more=False,
+                messages=[
+                    {"role": "user", "content": "run workers", "tool_calls": None},
+                    {
+                        "role": "tool",
+                        "name": "run_cell",
+                        "content": (
+                            f"Returned handle: 'chat:{child_sess_1}'\n"
+                            f"workspace: /workspace/projects/{PROJECT}/subagents/{child_sess_2}"
+                        ),
+                        "tool_calls": None,
+                    },
+                    {"role": "assistant", "content": "done", "tool_calls": None},
+                ],
+            )
+
+        def get_tasks(self, project_id=None, **kwargs):
+            # Parent project has no direct trajectories; sub_proj_1 lists sub_traj_1.
+            if str(project_id) == sub_proj_1:
+                return [DumpNS(id=sub_traj_1, project_id=sub_proj_1, status="success")]
+            return []
+
+        def get_task(self, task_id=None, **kwargs):
+            tid = str(task_id)
+            if tid == sub_traj_1:
+                return DumpNS(
+                    status="success",
+                    task_id=tid,
+                    project_id=sub_proj_1,
+                    job_name="job-futurehouse-data-analysis-heron",
+                    query="analyze worker output",
+                )
+            if tid == sub_traj_2:
+                return DumpNS(
+                    status="success",
+                    task_id=tid,
+                    project_id=sub_proj_2,
+                    job_name="job-futurehouse-data-analysis-heron",
+                    query=f"read /workspace/projects/{PROJECT}/subagents/{child_sess_2}/in.json",
+                )
+            if tid == FOREIGN:
+                return DumpNS(
+                    status="success",
+                    task_id=tid,
+                    project_id="other-unrelated-project",
+                    job_name="job-futurehouse-data-analysis-heron",
+                    query="unrelated persona sibling run",
+                )
+            raise Http404()
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            eid = str(execution_id)
+            if eid == child_sess_1:
+                return DumpNS(
+                    execution_id=child_sess_1,
+                    execution_type="session",
+                    input_token_count=4723,
+                    completion_token_count=177,
+                    cost_usd=0.028925,
+                    subagent_cost_usd=99.0,
+                    executions=[
+                        DumpNS(
+                            execution_id=child_sess_1,
+                            execution_type="session",
+                            agent="job-futurehouse-data-analysis-chat",
+                            cost_usd=0.028925,
+                            input_token_count=4723,
+                            completion_token_count=177,
+                        ),
+                        # Duplicate of sub_traj_1 already present in parent usage: must count once.
+                        DumpNS(
+                            execution_id=sub_traj_1,
+                            execution_type="trajectory",
+                            agent="job-futurehouse-data-analysis-heron",
+                            cost_usd=0.25,
+                            input_token_count=100,
+                            completion_token_count=10,
+                        ),
+                        # Unrelated persona-tree row: must be ignored.
+                        DumpNS(
+                            execution_id=unrelated_in_child,
+                            execution_type="trajectory",
+                            agent="job-futurehouse-data-analysis-heron",
+                            cost_usd=88.0,
+                            input_token_count=999,
+                            completion_token_count=99,
+                        ),
+                    ],
+                )
+            if eid == child_sess_2:
+                # Unposted zeros -> must be marked unknown in unposted_child_ids.
+                return DumpNS(
+                    execution_id=child_sess_2,
+                    execution_type="session",
+                    input_token_count=0,
+                    completion_token_count=0,
+                    cost_usd=0.0,
+                    subagent_cost_usd=0.0,
+                    executions=[],
+                )
+            return DumpNS(
+                execution_id=SESSION,
+                execution_type="session",
+                input_token_count=1000,
+                completion_token_count=100,
+                cost_usd=1.0,
+                subagent_cost_usd=10.74,
+                executions=[
+                    DumpNS(
+                        execution_id=SESSION,
+                        execution_type="session",
+                        agent="job-futurehouse-rlm-sn",
+                        cost_usd=1.0,
+                        input_token_count=1000,
+                        completion_token_count=100,
+                    ),
+                    DumpNS(
+                        execution_id=sub_traj_1,
+                        execution_type="trajectory",
+                        agent="job-futurehouse-data-analysis-heron",
+                        cost_usd=0.25,
+                        input_token_count=100,
+                        completion_token_count=10,
+                    ),
+                    DumpNS(
+                        execution_id=sub_traj_2,
+                        execution_type="trajectory",
+                        agent="job-futurehouse-data-analysis-heron",
+                        cost_usd=0.50,
+                        input_token_count=200,
+                        completion_token_count=20,
+                    ),
+                    DumpNS(
+                        execution_id=FOREIGN,
+                        execution_type="trajectory",
+                        agent="job-futurehouse-data-analysis-heron",
+                        cost_usd=9.99,
+                        input_token_count=300,
+                        completion_token_count=30,
+                    ),
+                ],
+            )
+
+    fake = RlmSnClient()
+    dest = tmp_path / "rlm_sn_harvest"
+    man = harvest_kosmos_session(fake, dest, session_id=SESSION, project_id=PROJECT)
+
+    assert set(man["child_session_ids"]) == {child_sess_1, child_sess_2}
+    assert set(man["sub_project_ids"]) == {sub_proj_1, sub_proj_2}
+    assert set(man["sub_project_task_ids"]) == {sub_traj_1, sub_traj_2}
+    assert man["foreign_execution_ids"] == [FOREIGN]
+    assert (dest / f"trajectories/{sub_traj_1}.json").is_file()
+    assert (dest / f"trajectories/{sub_traj_2}.json").is_file()
+    assert not (dest / f"trajectories/{FOREIGN}.json").exists()
+
+    cost = man["cost_usd"]
+    assert cost["sub_project_children"] == pytest.approx(0.75)
+    assert cost["child_sessions"] == pytest.approx(0.028925)
+    assert cost["this_project_children"] == pytest.approx(0.778925)
+    assert cost["session_and_this_project"] == pytest.approx(1.778925)
+    assert cost["unposted_child_ids"] == [child_sess_2]
+    assert cost["child_usage_status"] == "unknown"
+
+    # Verify KosmosAgentUnderTest.complete_log syncs the attributed child spend onto last_usage.
+    agent = _agent(fake, tmp_path, min_runtime_s=0, usage_post_timeout_s=0)
+    run = run_artifact(kosmos_test_artifact(), agent, complete_log_root=tmp_path, run_id="rlm_run")
+    assert run.usage is not None
+    assert run.usage.child_cost.amount == pytest.approx(0.778925)
+    assert run.usage.cost.amount == pytest.approx(1.778925)
+    assert run.usage.extra["this_project_child_usd"] == pytest.approx(0.778925)
+    assert run.usage.extra["child_usage_status"] == "unknown"
+    assert run.usage.extra["unposted_child_ids"] == [child_sess_2]

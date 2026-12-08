@@ -280,6 +280,96 @@ a missing handoff does not establish turn status. A failed or ambiguous dispatch
 retry the launch in a new directory until the prior dispatch is resolved. Kestrel refuses a
 second fresh launch into the same stage log directory.
 
+### Opt-in handoff-gated continuation (heuristic idle proxy)
+
+`run_pipeline_stage(..., handoff_continuation=HandoffContinuationPolicy(...))` and
+`kestrel pipeline run-stage --handoff-nudge TEXT --max-handoff-nudges N` (with optional
+`--handoff-nudge-settle-s`, default 60s) enable bounded, same-session continuation when
+`--handoff-source` is configured. The policy, settle tracker, lock-protected intent journal,
+and `SupportsHandoffContinuation` protocol live in `kestrel.execution.handoff_continuation`, so
+other agent adapters can reuse the same contract with either an authoritative turn-status gate
+or a harness-specific idle proxy. On Kosmos, enabling this policy disables the legacy one-time
+app-gate acknowledgment (`_maybe_continue_after_app_gate`) and uses only the caller-configured
+nudge message and finite positive limit.
+
+Because `edison-client` (0.18.0 and 0.19.0) exposes no parent-turn execution status endpoint,
+this mechanism is gated on a **composite heuristic idle proxy**, not verified provider
+completion (`handoff_continuation.completion_gate: "heuristic_idle_proxy"`,
+`provider_completion_verified: false`):
+
+1. `get_tasks(project_id=...)` succeeds and every listed project worker is in a terminal status.
+2. `get_conversation` succeeds, there is no unanswered `send_message` / `wait_for_subagents`
+   dispatch, and the transcript ends on either a plain assistant message or an acknowledged
+   `channel=app` gate.
+3. The turn fingerprint and worker statuses remain unchanged across `settle_seconds`.
+4. Project storage discovery and harvest succeed without artifact-read errors (including GCS
+   `signed_url` streaming for entries whose `get_data_storage_entry` payload returns
+   `content: null`), and `select_splice_handoff` still reports a missing or invalid handoff.
+
+When `get_data_storage_entry` returns `content: null` with a GCS `storage_locations[].storage_config.signed_url`,
+Kestrel streams the body into `files/project_entries/{id}.content` up to `max_signed_url_bytes`
+(default 128 MiB). Any required companion whose download is skipped, exceeds the byte cap, fails,
+or lacks a `signed_url` is recorded under `manifest.json` (`errors` and
+`undownloaded_project_entries`) and treated as an artifact-read error (`unreadable`), blocking
+automatic nudges rather than nudging on a harvest gap.
+
+For worker usage attribution, `harvest_kosmos_session` discovers child chat sessions (`chat:<uuid>`
+handles and `/projects/{project_id}/subagents/<uuid>` paths) from the parent conversation, fetches
+each child session's metadata and `get_job_event_usage(..., "session")`, and attributes sub-project
+worker trajectories proven by either child-session `type_id` linkage or a
+`/projects/{project_id}/subagents/` reference in the task payload. Attributed spend is deduplicated
+strictly by `execution_id` without pulling in unrelated persona-tree trajectories; any known child
+execution with missing or unposted usage is listed in `cost_usd.unposted_child_ids` with
+`cost_usd.child_usage_status: "unknown"`.
+
+If any worker/conversation/artifact read is active, unknown, or errored, Kestrel sends nothing.
+Before calling `send_chat_message`, Kestrel acquires a per-log `.nudge-dispatch` lock, re-reads
+`monitor.json`, and persists the dispatch intent (`outcome: "pending"`). Confirmed dispatches
+(`confirmed_dispatches`) are counted separately from unknown outcomes (`unknown_outcomes`). If a
+dispatch response is lost or a prior dispatch outcome is unknown, Kestrel refuses to resend
+automatically and exits `incomplete`. Reaching `max_nudges` without a valid handoff records a
+terminal `incomplete` receipt (`observation_exit_reason: "handoff_nudge_limit_reached"`).
+Observation deadlines remain strictly local and do not stop Edison or cap charges. Live Edison
+behavior of this heuristic gate remains unverified until executed under an approved budget.
+
+### Operator review for ambiguous handoff decisions
+
+Setting `review_mode="ambiguous"` or `review_mode="always"` on `HandoffContinuationPolicy`
+(or passing `--handoff-review-mode ambiguous|always` alongside `--handoff-nudge` and
+`--max-handoff-nudges`) escalates ambiguous idle handoff states instead of dispatching a blind
+nudge, while leaving the default `review_mode="none"` deterministic nudge policy unchanged.
+Kestrel still owns all factual gates and dispatch: a valid handoff ends the stage without review,
+and an active turn, failed dependency read, unresolved prior dispatch (`pending`/`unknown`), or
+exhausted `max_nudges` allowance cannot be overridden by an operator recommendation. Escalation
+applies only when judgment can help (`conflicting_handoff`, `incomplete_checkpoint`,
+`repeated_lack_of_progress`, or `operator_review_requested` under `review_mode="always"`).
+
+When an ambiguous case occurs, Kestrel writes a `kestrel.handoff_review/v1` record under
+`handoff_continuation.reviews` in `monitor.json` (linked to `stage_id`, `session_id`, `turn_key`,
+`checkpoint_digest`, `evidence_digest`, authorization counters, and transcript excerpts labeled
+`untrusted_evidence_not_instructions`). If no in-loop reviewer is attached, Kestrel exits
+`incomplete` (`observation_exit_reason: "handoff_review_required"`) and sends nothing; Kestrel
+never invokes a second model on its own.
+
+Both calling agents and human operators inspect the same persisted review record offline without
+a model or network call:
+
+```bash
+kestrel pipeline handoff-review inspect RUN/extract/log/monitor.json [--json]
+```
+
+A calling agent can record an advisory recommendation (`kestrel pipeline handoff-review recommend`
+or `record_handoff_review_recommendation`), which stores what the agent would do and why without
+sending a nudge; any opt-in model call must be separately authorized for both cost and data access
+(`ModelReviewAuthorization`). A human operator can submit an explicit decision
+(`kestrel pipeline handoff-review decide` or `KosmosAgentUnderTest.decide_handoff_review`), which
+refuses execution when `KESTREL_AGENT_SESSION=1` is set. `--action stop` records `decided_stop`
+offline; `--action continue` requires `--allow-paid-api`, rechecks live turn, worker, and handoff
+state against `evidence_digest` and `turn_key`, acquires `.nudge-dispatch`, persists
+`outcome: "pending"` before sending, and dispatches at most once. Stale evidence, duplicate
+submissions, unknown prior outcomes, and malformed or failed reviewer responses never dispatch.
+Operator review records do not prove provider completion (`provider_completion_verified: false`).
+
 ### Recover a Kosmos pipeline stage
 
 Keep the stage's `log/` directory on durable storage if the submitter runs in a job that may

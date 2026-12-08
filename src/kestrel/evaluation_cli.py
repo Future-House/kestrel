@@ -72,11 +72,16 @@ app.add_typer(kosmos_app, name="kosmos")
 pipeline_app = typer.Typer(
     help=(
         "Pipeline packages: inspect, import, new, validate, pin, export, "
-        "stage-task, run-stage, run."
+        "stage-task, run-stage, run, handoff-review."
     ),
     no_args_is_help=True,
 )
 app.add_typer(pipeline_app, name="pipeline")
+handoff_review_app = typer.Typer(
+    help="Inspect ambiguous handoff reviews, record advisory recommendations, or apply decisions.",
+    no_args_is_help=True,
+)
+pipeline_app.add_typer(handoff_review_app, name="handoff-review")
 synthetic_app = typer.Typer(
     help="Audited synthetic-fixture builder (spec -> generate -> verify -> review -> lock).",
     no_args_is_help=True,
@@ -2529,6 +2534,270 @@ def pipeline_handoff_report(
         _pipeline_fail(exc)
 
 
+@handoff_review_app.command("inspect")
+def pipeline_handoff_review_inspect(
+    state: Annotated[Path, typer.Argument(help="Kosmos monitor.json state path.")],
+    review_id: Annotated[
+        str | None, typer.Option("--review-id", help="Specific review ID to inspect.")
+    ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit the full structured review packet as JSON.")
+    ] = False,
+) -> None:
+    """Inspect an ambiguous handoff review offline without any model or network call."""
+    from kestrel.execution.handoff_continuation import inspect_handoff_review
+
+    try:
+        packet = inspect_handoff_review(state, review_id=review_id)
+        if as_json:
+            typer.echo(json.dumps(packet, indent=2))
+            return
+        rev = packet["review"]
+        ev = rev.get("evidence") or {}
+        auth = ev.get("authorization") or {}
+        hc_ev = ev.get("handoff_check") or {}
+        turn_ev = ev.get("turn_assessment") or {}
+        typer.echo(f"Review ID:          {rev.get('review_id')}")
+        typer.echo(f"Status:             {rev.get('status')}")
+        typer.echo(f"Stage / Session:    {packet.get('stage_id')} / {packet.get('session_id')}")
+        typer.echo(f"Turn Key:           {rev.get('turn_key')}")
+        typer.echo(f"Evidence Digest:    {rev.get('evidence_digest')}")
+        typer.echo(f"Ambiguity Reason:   {rev.get('ambiguity_reason')}")
+        typer.echo(f"Ambiguity Summary:  {rev.get('ambiguity_summary')}")
+        typer.echo(
+            f"Available Actions:  {', '.join(rev.get('available_actions') or [])} "
+            "(agent recommendations are advisory only)"
+        )
+        typer.echo(
+            f"Turn Gate:          {turn_ev.get('state')} ({turn_ev.get('reason')}; "
+            f"provider_completion_verified={turn_ev.get('provider_completion_verified')})"
+        )
+        typer.echo(
+            f"Handoff Check:      {hc_ev.get('outcome')} ({hc_ev.get('reason')}; "
+            f"missing={hc_ev.get('missing')})"
+        )
+        typer.echo(
+            f"Authorization:      {auth.get('confirmed_dispatches', 0)}/{auth.get('max_nudges')} "
+            f"confirmed, remaining={auth.get('remaining_nudges')}, "
+            f"unknown_outcomes={auth.get('unknown_outcomes', 0)}, "
+            f"eligible_to_continue={auth.get('eligible_to_continue')}"
+        )
+        recs = rev.get("recommendations") or []
+        if recs:
+            typer.echo(f"Recommendations:    {len(recs)} recorded (advisory only)")
+            for rec in recs:
+                typer.echo(
+                    f"  - {rec.get('actor')}: recommend {rec.get('recommended_action')} "
+                    f"({rec.get('rationale')})"
+                )
+        if rev.get("decision"):
+            dec = rev["decision"]
+            typer.echo(
+                f"Decision:           {dec.get('actor')} chose {dec.get('action')} "
+                f"({dec.get('rationale')})"
+            )
+    except (ValueError, RuntimeError, OSError, KeyError) as exc:
+        _pipeline_fail(exc)
+
+
+@handoff_review_app.command("recommend")
+def pipeline_handoff_review_recommend(
+    state: Annotated[Path, typer.Argument(help="Kosmos monitor.json state path.")],
+    action: Annotated[
+        str, typer.Option("--action", help="Advisory recommendation: 'continue' or 'stop'.")
+    ],
+    actor: Annotated[
+        str, typer.Option("--actor", help="Calling agent identifier, e.g. 'agent:caller'.")
+    ],
+    rationale: Annotated[
+        str, typer.Option("--rationale", help="Short explanation grounded in observed evidence.")
+    ],
+    evidence_digest: Annotated[
+        str, typer.Option("--evidence-digest", help="Digest from the inspected review snapshot.")
+    ],
+    turn_key: Annotated[
+        str, typer.Option("--turn-key", help="Turn key from the inspected review snapshot.")
+    ],
+    review_id: Annotated[
+        str | None, typer.Option("--review-id", help="Specific review ID to recommend on.")
+    ] = None,
+    suggested_message: Annotated[
+        str | None,
+        typer.Option("--message", help="Optional suggested continuation message (advisory only)."),
+    ] = None,
+) -> None:
+    """Record an advisory agent recommendation on a review without dispatching any nudge."""
+    from kestrel.execution.handoff_continuation import (
+        HandoffReviewRecommendation,
+        record_handoff_review_recommendation,
+    )
+
+    try:
+        rec = HandoffReviewRecommendation(
+            actor=actor,
+            recommended_action=action,  # type: ignore[arg-type]
+            rationale=rationale,
+            evidence_digest=evidence_digest,
+            turn_key=turn_key,
+            review_id=review_id,
+            suggested_message=suggested_message,
+        )
+        updated = record_handoff_review_recommendation(state, rec)
+        typer.echo(json.dumps(updated, indent=2))
+    except (ValueError, RuntimeError, OSError, PermissionError) as exc:
+        _pipeline_fail(exc)
+
+
+@handoff_review_app.command("decide")
+def pipeline_handoff_review_decide(
+    state: Annotated[Path, typer.Argument(help="Kosmos monitor.json state path.")],
+    action: Annotated[
+        str, typer.Option("--action", help="Explicit human decision: 'continue' or 'stop'.")
+    ],
+    actor: Annotated[
+        str, typer.Option("--actor", help="Human operator identifier, e.g. 'human:alice'.")
+    ],
+    rationale: Annotated[
+        str, typer.Option("--rationale", help="Reason for the decision.")
+    ],
+    evidence_digest: Annotated[
+        str, typer.Option("--evidence-digest", help="Digest from the inspected review snapshot.")
+    ],
+    turn_key: Annotated[
+        str, typer.Option("--turn-key", help="Turn key from the inspected review snapshot.")
+    ],
+    review_id: Annotated[
+        str | None, typer.Option("--review-id", help="Specific review ID to decide.")
+    ] = None,
+    message: Annotated[
+        str | None,
+        typer.Option(
+            "--message", help="Optional custom continuation message for --action continue."
+        ),
+    ] = None,
+    allow_paid_api: Annotated[
+        bool,
+        typer.Option(
+            "--allow-paid-api", help="Authorize paid Kosmos dispatch for --action continue."
+        ),
+    ] = False,
+    job_name: Annotated[
+        str | None, typer.Option("--job-name", help="Kosmos job name override.")
+    ] = None,
+    deployment_suffix: Annotated[
+        str | None, typer.Option("--deployment-suffix", help="Edison deployment suffix.")
+    ] = None,
+    api_stage: Annotated[
+        str | None, typer.Option("--api-stage", help="Edison API stage (dev, staging, prod).")
+    ] = None,
+    service_uri: Annotated[
+        str | None, typer.Option("--service-uri", help="Custom Edison API base URL (no secrets).")
+    ] = None,
+    deployment_revision: Annotated[
+        str | None, typer.Option("--deployment-revision", help="Deployed branch commit SHA.")
+    ] = None,
+    branch: Annotated[
+        str | None, typer.Option("--branch", help="Deployed Kosmos git branch name.")
+    ] = None,
+) -> None:
+    """Apply an explicit human decision to an ambiguous handoff review.
+
+    Refuses in agent sessions (KESTREL_AGENT_SESSION=1). '--action stop' runs offline.
+    '--action continue' requires '--allow-paid-api', rechecks live turn/worker/handoff
+    state against the pinned evidence digest, persists intent before sending, and
+    dispatches at most once.
+    """
+    from kestrel.agent_session import AgentSessionRefused
+    from kestrel.execution.handoff_continuation import (
+        HandoffReviewDecision,
+        apply_handoff_review_decision,
+    )
+
+    try:
+        decision = HandoffReviewDecision(
+            actor=actor,
+            action=action,  # type: ignore[arg-type]
+            rationale=rationale,
+            evidence_digest=evidence_digest,
+            turn_key=turn_key,
+            review_id=review_id,
+            message=message,
+        )
+        if decision.action == "stop":
+            result = apply_handoff_review_decision(state, decision)
+        else:
+            if not allow_paid_api:
+                raise RuntimeError("Continuing a Kosmos stage requires --allow-paid-api")
+            from kestrel.integrations.kosmos import KosmosAgentUnderTest
+            from kestrel.integrations.kosmos_monitor import read_monitor_state
+
+            prior = read_monitor_state(state)
+            deployment = prior.get("deployment_provenance") or {}
+            kw: dict = {
+                key: deployment[key]
+                for key in (
+                    "job_name",
+                    "api_stage",
+                    "service_uri",
+                    "deployment_suffix",
+                    "deployment_revision",
+                    "branch",
+                    "resolved_models",
+                )
+                if key in deployment
+            }
+            if job_name:
+                kw["job_name"] = job_name
+            if deployment_suffix:
+                kw["deployment_suffix"] = deployment_suffix
+            if api_stage:
+                kw["api_stage"] = api_stage
+            if service_uri:
+                kw["service_uri"] = service_uri
+            if deployment_revision:
+                kw["deployment_revision"] = deployment_revision
+            if branch:
+                kw["branch"] = branch
+            executor = KosmosAgentUnderTest.from_env(**kw)
+            result = executor.decide_handoff_review(state, decision)
+        typer.echo(json.dumps(result, indent=2))
+        if result.get("status") not in {"decided_continue", "decided_stop"}:
+            raise typer.Exit(1)
+    except (ValueError, RuntimeError, OSError, PermissionError, AgentSessionRefused) as exc:
+        _pipeline_fail(exc)
+
+
+def _build_handoff_continuation(
+    nudge: str | None,
+    max_nudges: int | None,
+    settle_s: float | None,
+    review_mode: str | None = None,
+):
+    if nudge is None and max_nudges is None:
+        if settle_s is not None:
+            raise ValueError(
+                "--handoff-nudge-settle-s requires --handoff-nudge and --max-handoff-nudges"
+            )
+        if review_mode is not None and review_mode != "none":
+            raise ValueError(
+                "--handoff-review-mode requires --handoff-nudge and --max-handoff-nudges"
+            )
+        return None
+    if nudge is None or max_nudges is None:
+        raise ValueError("--handoff-nudge and --max-handoff-nudges must be specified together")
+    from kestrel.execution.handoff_continuation import (
+        DEFAULT_HANDOFF_NUDGE_SETTLE_S,
+        HandoffContinuationPolicy,
+    )
+
+    return HandoffContinuationPolicy(
+        message=nudge,
+        max_nudges=max_nudges,
+        settle_seconds=DEFAULT_HANDOFF_NUDGE_SETTLE_S if settle_s is None else settle_s,
+        review_mode=(review_mode or "none"),  # type: ignore[arg-type]
+    )
+
+
 @pipeline_app.command("run-stage")
 def pipeline_run_stage(
     package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
@@ -2600,6 +2869,40 @@ def pipeline_run_stage(
         bool,
         typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
     ] = True,
+    handoff_nudge: Annotated[
+        str | None,
+        typer.Option(
+            "--handoff-nudge",
+            help=(
+                "Opt-in same-session continuation message sent after the heuristic idle proxy "
+                "when the required handoff is still missing or invalid."
+            ),
+        ),
+    ] = None,
+    max_handoff_nudges: Annotated[
+        int | None,
+        typer.Option(
+            "--max-handoff-nudges",
+            help="Finite positive maximum number of automatic handoff-gated nudges.",
+        ),
+    ] = None,
+    handoff_nudge_settle_s: Annotated[
+        float | None,
+        typer.Option(
+            "--handoff-nudge-settle-s",
+            help="Unchanged conversation/worker settle window in seconds for the idle proxy.",
+        ),
+    ] = None,
+    handoff_review_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--handoff-review-mode",
+            help=(
+                "Operator review escalation mode for handoff continuation: "
+                "'none' (deterministic default), 'ambiguous', or 'always'."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Execute, resume, or finalize one stage and freeze its verified handoff.
 
@@ -2613,10 +2916,14 @@ def pipeline_run_stage(
             if allow_paid_api or any(v is not None for v in (
                 executor, resume_state, continuation, observation_timeout_s, ttl_seconds,
                 job_name, deployment_suffix, api_stage, service_uri, deployment_revision, branch,
+                handoff_nudge, max_handoff_nudges, handoff_nudge_settle_s, handoff_review_mode,
             )):
                 raise ValueError("--finalize is offline and does not accept executor options")
         elif executor is None:
             raise ValueError("Use --executor to execute or resume a stage")
+        hc_policy = _build_handoff_continuation(
+            handoff_nudge, max_handoff_nudges, handoff_nudge_settle_s, handoff_review_mode
+        )
         if resume_state is not None and executor not in {"kosmos", "edison-chat"}:
             raise ValueError("--resume-state requires --executor kosmos")
         built_exec = _build_cli_stage_executor(
@@ -2651,6 +2958,7 @@ def pipeline_run_stage(
                 k: Path(v) for k, v in _pairs(list(runtime_input or []), "--input").items()
             },
             handoff_source_name=handoff_source,
+            handoff_continuation=hc_policy,
             freeze_dir=freeze_dir,
             resume_state=resume_state,
             continuation=continuation,
@@ -2739,11 +3047,48 @@ def pipeline_run(
         bool,
         typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
     ] = True,
+    handoff_nudge: Annotated[
+        str | None,
+        typer.Option(
+            "--handoff-nudge",
+            help=(
+                "Opt-in same-session continuation message sent after the heuristic idle proxy "
+                "when the required handoff is still missing or invalid."
+            ),
+        ),
+    ] = None,
+    max_handoff_nudges: Annotated[
+        int | None,
+        typer.Option(
+            "--max-handoff-nudges",
+            help="Finite positive maximum number of automatic handoff-gated nudges.",
+        ),
+    ] = None,
+    handoff_nudge_settle_s: Annotated[
+        float | None,
+        typer.Option(
+            "--handoff-nudge-settle-s",
+            help="Unchanged conversation/worker settle window in seconds for the idle proxy.",
+        ),
+    ] = None,
+    handoff_review_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--handoff-review-mode",
+            help=(
+                "Operator review escalation mode for handoff continuation: "
+                "'none' (deterministic default), 'ambiguous', or 'always'."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Run pipeline stages in order, chaining verified handoffs across stages."""
     from kestrel.pipelines import PipelineError, run_pipeline
 
     try:
+        hc_policy = _build_handoff_continuation(
+            handoff_nudge, max_handoff_nudges, handoff_nudge_settle_s, handoff_review_mode
+        )
         common = dict(
             allow_paid_api=allow_paid_api,
             observation_timeout_s=observation_timeout_s,
@@ -2778,6 +3123,7 @@ def pipeline_run(
                 k: Path(v) for k, v in _pairs(list(handoff or []), "--handoff").items()
             },
             handoff_source_name=handoff_source,
+            handoff_continuation=hc_policy,
             freeze_dir=freeze_dir,
             max_batch_usd=max_batch_usd,
         )

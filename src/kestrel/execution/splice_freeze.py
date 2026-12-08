@@ -96,8 +96,41 @@ def named_bytes(log_dir: Path, name: str) -> Iterator[bytes]:
             payload = json.loads(path.read_bytes())
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if _entry_name(payload) == name and (text := _entry_text(payload)):
+        if _entry_name(payload) != name:
+            continue
+        if text := _entry_text(payload):
             yield text.encode("utf-8")
+            continue
+        sidecar = path.with_suffix(".content")
+        if sidecar.is_file():
+            try:
+                data = sidecar.read_bytes()
+            except OSError:
+                continue
+            if data:
+                yield data
+
+
+def undownloaded_named_entries(log_dir: Path, names: Sequence[str] | set[str]) -> list[str]:
+    """Return required names present in project_entries metadata with no readable body."""
+    log_dir = Path(log_dir)
+    entries_dir = log_dir / "files" / "project_entries"
+    if not entries_dir.is_dir():
+        return []
+    present_in_entries: set[str] = set()
+    for path in sorted(entries_dir.glob("*.json")):
+        try:
+            payload = json.loads(path.read_bytes())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        entry_name = _entry_name(payload)
+        if entry_name:
+            present_in_entries.add(entry_name)
+    undownloaded: list[str] = []
+    for name in sorted(set(names)):
+        if name in present_in_entries and next(named_bytes(log_dir, name), None) is None:
+            undownloaded.append(name)
+    return undownloaded
 
 
 def _write_named(log_dir: Path, name: str) -> Path | None:

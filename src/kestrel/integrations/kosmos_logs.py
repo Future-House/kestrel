@@ -11,22 +11,31 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
+import urllib.request
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from kestrel.integrations.edison_usage import execution_type_arg
 from kestrel.usage.spans import unique_executions, unique_known_usd
 
 _STATUS_RE = re.compile(r"\b([45]\d\d)\b")
+_UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_CHAT_HANDLE_RE = re.compile(rf"\bchat:({_UUID_PATTERN})\b")
 
 DEFAULT_KOSMOS_LOG_ROOT = Path("data/kosmos_logs")
 SESSION_USAGE_TYPE = "session"
 GET_TASKS_PAGE = 200
 SEARCH_PAGE = 100
 MAX_PAGES = 50
+DEFAULT_MAX_SIGNED_URL_BYTES = 128 * 1024 * 1024
+DEFAULT_SIGNED_URL_TIMEOUT_S = 120.0
+_SIGNED_URL_CHUNK_BYTES = 64 * 1024
 
 _PROVENANCE_PATH = "/v0.1/data-storage/provenance/data-entries"
 _BODY_KEYS = frozenset({"content", "entry_data", "file_bytes", "bytes"})
@@ -160,34 +169,117 @@ def usage_has_posted(usage: Any) -> bool:
 
 
 def posted_session_and_project_usd(
-    usage: Any, *, session_id: str, project_child_ids: list[str] | set[str]
+    usage: Any,
+    *,
+    session_id: str,
+    project_child_ids: list[str] | set[str],
+    sub_project_child_ids: Iterable[str] = (),
+    child_session_ids: Iterable[str] = (),
+    child_usages: Iterable[Any] = (),
 ) -> dict[str, Any]:
-    """Count only the requested session and unique, project-listed child executions."""
-    rows = unique_executions(usage)
-    kids = set(project_child_ids) - {session_id}
-    scoped = [
-        row for eid, row in rows.items()
-        if eid in kids and (row.get("execution_type") or "").lower() != SESSION_USAGE_TYPE
-    ]
+    """Count only the requested session and unique, attributed child executions."""
+    rows = dict(unique_executions(usage))
+    direct_kids = {eid for eid in project_child_ids if eid and eid != session_id}
+    sub_proj_kids = {eid for eid in sub_project_child_ids if eid and eid != session_id}
+    child_sess_kids = {eid for eid in child_session_ids if eid and eid != session_id}
+    traj_kids = direct_kids | sub_proj_kids
+    all_kids = traj_kids | child_sess_kids
+
+    tokens_by_id: dict[str, tuple[int, int]] = {}
+    for raw_row in _executions(usage):
+        eid = raw_row.get("execution_id")
+        if eid and eid not in tokens_by_id:
+            tokens_by_id[eid] = (
+                int(raw_row.get("input_token_count") or 0),
+                int(raw_row.get("completion_token_count") or 0),
+            )
+
+    for c_usage in child_usages:
+        if c_usage is None:
+            continue
+        for raw_row in _executions(c_usage):
+            eid = raw_row.get("execution_id")
+            if eid and eid in all_kids and eid not in tokens_by_id:
+                tokens_by_id[eid] = (
+                    int(raw_row.get("input_token_count") or 0),
+                    int(raw_row.get("completion_token_count") or 0),
+                )
+        for eid, row in unique_executions(c_usage).items():
+            if eid not in all_kids:
+                continue
+            if eid not in rows or (
+                rows[eid].get("cost_usd") is None and row.get("cost_usd") is not None
+            ):
+                rows[eid] = row
+        c_req = as_id(_field(c_usage, "execution_id"))
+        if c_req and c_req in child_sess_kids:
+            c_cost = _field(c_usage, "cost_usd")
+            c_in = int(_field(c_usage, "input_token_count") or 0)
+            c_out = int(_field(c_usage, "completion_token_count") or 0)
+            if c_req not in tokens_by_id or tokens_by_id[c_req] == (0, 0):
+                tokens_by_id[c_req] = (c_in, c_out)
+            if c_req not in rows and (c_cost is not None or c_in or c_out):
+                rows[c_req] = {
+                    "execution_id": c_req,
+                    "execution_type": as_id(_field(c_usage, "execution_type"))
+                    or SESSION_USAGE_TYPE,
+                    "cost_usd": c_cost,
+                    "agent": _field(c_usage, "agent"),
+                }
+            elif c_req in rows and rows[c_req].get("cost_usd") is None and c_cost is not None:
+                rows[c_req] = {**rows[c_req], "cost_usd": c_cost}
+
+    scoped_by_id: dict[str, dict[str, Any]] = {}
+    for eid, row in rows.items():
+        if eid in child_sess_kids or (
+            eid in traj_kids and (row.get("execution_type") or "").lower() != SESSION_USAGE_TYPE
+        ):
+            scoped_by_id[eid] = row
+
+    unposted_child_ids: list[str] = []
+    for eid in sorted(all_kids):
+        row = scoped_by_id.get(eid)
+        if row is None or row.get("cost_usd") is None:
+            unposted_child_ids.append(eid)
+            continue
+        if eid in child_sess_kids:
+            usd_val = float(row.get("cost_usd") or 0.0)
+            in_tok, out_tok = tokens_by_id.get(eid, (0, 0))
+            if usd_val == 0.0 and in_tok == 0 and out_tok == 0:
+                unposted_child_ids.append(eid)
+
     requested = as_id(_field(usage, "execution_id"))
     parent = _field(usage, "cost_usd") if requested in (None, session_id) else None
     if parent is None:
         parent = rows.get(session_id, {}).get("cost_usd")
     session_usd = float(parent) if parent is not None else None
-    child_usd = unique_known_usd(scoped)
+    child_usd = unique_known_usd(list(scoped_by_id.values()))
+    sub_proj_only = sub_proj_kids - direct_kids - child_sess_kids
+    sub_proj_usd = unique_known_usd(
+        [r for eid, r in scoped_by_id.items() if eid in sub_proj_only]
+    )
+    child_sess_usd = unique_known_usd(
+        [r for eid, r in scoped_by_id.items() if eid in child_sess_kids]
+    )
     # Persona-tree activity alone does not show that scoped spend has posted.
     posted = bool(session_usd or child_usd or (
         requested in (None, session_id)
         and any(_field(usage, f) for f in ("input_token_count", "completion_token_count"))
     ))
     total = (session_usd or 0.0) + child_usd if posted else None
+    child_usage_status = "unknown" if (not posted or unposted_child_ids) else "known"
     return {
         "usage_posted": posted,
         "posted_session_usd": session_usd if posted else None,
         "posted_project_children_usd": child_usd if posted else None,
+        "posted_sub_project_children_usd": sub_proj_usd if posted else None,
+        "posted_child_sessions_usd": child_sess_usd if posted else None,
         "posted_total_usd": total,
         "posted_usd_is_lower_bound": True,
         "current_spend": total,
+        "attributed_child_ids": sorted(scoped_by_id),
+        "unposted_child_ids": unposted_child_ids,
+        "child_usage_status": child_usage_status,
         "note": "Posted USD is a lower bound on provider-observed cost. subagent_* is excluded.",
     }
 
@@ -557,6 +649,220 @@ def _search_entry_id(row: Any) -> str | None:
     return as_id(dumped.get("id") or dumped.get("data_storage_id") or dumped.get("entry_id"))
 
 
+def _entry_name(entry: Any) -> str:
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return ""
+    ds = dumped.get("data_storage") if isinstance(dumped.get("data_storage"), dict) else dumped
+    raw = ds.get("name") if isinstance(ds, dict) else None
+    return str(raw or "")
+
+
+def _entry_is_collection(entry: Any) -> bool:
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return False
+    ds = dumped.get("data_storage") if isinstance(dumped.get("data_storage"), dict) else dumped
+    return bool(ds.get("is_collection")) if isinstance(ds, dict) else False
+
+
+def _entry_has_inline_content(entry: Any) -> bool:
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return False
+    for key in ("content", "entry_data"):
+        val = dumped.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    ds = dumped.get("data_storage")
+    if isinstance(ds, dict):
+        val = ds.get("content")
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def _entry_content_is_null(entry: Any) -> bool:
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return False
+    if "content" in dumped and dumped.get("content") is None:
+        return True
+    ds = dumped.get("data_storage")
+    return isinstance(ds, dict) and "content" in ds and ds.get("content") is None
+
+
+def _entry_signed_url(entry: Any) -> str | None:
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return None
+    locations = dumped.get("storage_locations")
+    if not isinstance(locations, list):
+        return None
+    fallback: str | None = None
+    for loc in locations:
+        if not isinstance(loc, dict):
+            continue
+        cfg = loc.get("storage_config")
+        if not isinstance(cfg, dict):
+            continue
+        url = cfg.get("signed_url")
+        if not isinstance(url, str) or not url.strip():
+            continue
+        cleaned = url.strip()
+        if str(cfg.get("storage_type") or "").lower() == "gcs":
+            return cleaned
+        if fallback is None:
+            fallback = cleaned
+    return fallback
+
+
+def _redact_url_error(detail: str, url: str) -> str:
+    if "?" in url:
+        base = url.split("?", 1)[0]
+        detail = detail.replace(url, f"{base}?<redacted>")
+    return detail
+
+
+def _download_signed_url(
+    url: str,
+    target: Path,
+    *,
+    max_bytes: int | None,
+    timeout_s: float = DEFAULT_SIGNED_URL_TIMEOUT_S,
+    opener: Any = None,
+) -> tuple[int, int, str | None, str | None]:
+    """Stream a GCS signed_url into ``target`` atomically while enforcing ``max_bytes``."""
+    if max_bytes is not None and max_bytes <= 0:
+        return 0, 0, "signed_url download skipped (max_signed_url_bytes <= 0)", "skipped"
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return 0, 0, f"unsupported signed_url scheme: {parsed.scheme or 'none'}", "invalid_url"
+    open_fn = opener if opener is not None else urllib.request.urlopen
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        try:
+            resp = open_fn(url, timeout=timeout_s)
+        except TypeError as exc:
+            if opener is None or "timeout" not in str(exc):
+                raise
+            resp = open_fn(url)
+        with resp:
+            code = int(getattr(resp, "status", None) or getattr(resp, "code", None) or 200)
+            if code >= 400:
+                return code, 0, f"signed_url HTTP {code}", "download_failed"
+            headers = getattr(resp, "headers", None)
+            raw_len = headers.get("Content-Length") if headers is not None else None
+            if raw_len is not None and max_bytes is not None:
+                try:
+                    content_len = int(raw_len)
+                except (TypeError, ValueError):
+                    content_len = None
+                if content_len is not None and content_len > max_bytes:
+                    return (
+                        code,
+                        0,
+                        f"signed_url content-length {content_len} exceeds "
+                        f"max_signed_url_bytes ({max_bytes})",
+                        "size_cap_exceeded",
+                    )
+            total = 0
+            with NamedTemporaryFile(mode="wb", dir=target.parent, delete=False) as temp:
+                staged = Path(temp.name)
+                try:
+                    while True:
+                        chunk = resp.read(_SIGNED_URL_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8")
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            temp.close()
+                            staged.unlink(missing_ok=True)
+                            return (
+                                code,
+                                total,
+                                f"signed_url body exceeds max_signed_url_bytes ({max_bytes})",
+                                "size_cap_exceeded",
+                            )
+                        temp.write(chunk)
+                    temp.close()
+                    staged.replace(target)
+                finally:
+                    staged.unlink(missing_ok=True)
+            return code, total, None, None
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        detail = _redact_url_error(f"HTTPError: {code} {getattr(exc, 'reason', '')}".strip(), url)
+        return code, 0, detail, "download_failed"
+    except Exception as exc:
+        detail = _redact_url_error(f"{type(exc).__name__}: {exc}", url)
+        return http_status(exc) or 0, 0, detail, "download_failed"
+
+
+def extract_child_session_ids(
+    conv: Any,
+    *,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> list[str]:
+    """Extract child chat session UUIDs from parent conversation handles and subagent paths."""
+    subagent_re = (
+        re.compile(rf"/projects/{re.escape(str(project_id))}/subagents/({_UUID_PATTERN})\b")
+        if project_id
+        else None
+    )
+    exclude = str(session_id).lower() if session_id else ""
+    seen: set[str] = set()
+    out: list[str] = []
+    for msg in _messages(conv):
+        dumped = dump_jsonable(msg)
+        if isinstance(dumped, dict):
+            chunks = [
+                json.dumps(dumped.get("content"), default=str),
+                json.dumps(dumped.get("tool_calls"), default=str),
+            ]
+        else:
+            chunks = [json.dumps(dumped, default=str)]
+        for text in chunks:
+            for match in _CHAT_HANDLE_RE.finditer(text):
+                cid = match.group(1).lower()
+                if cid != exclude and cid not in seen:
+                    seen.add(cid)
+                    out.append(cid)
+            if subagent_re is not None:
+                for match in subagent_re.finditer(text):
+                    cid = match.group(1).lower()
+                    if cid != exclude and cid not in seen:
+                        seen.add(cid)
+                        out.append(cid)
+    return out
+
+
+def _session_project_id(session_payload: Any) -> str | None:
+    dumped = dump_jsonable(session_payload)
+    items = dumped if isinstance(dumped, list) else [dumped]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        pid = as_id(item.get("project_id"))
+        if pid:
+            return pid
+        if item.get("type") in (None, "project"):
+            tid = as_id(item.get("type_id"))
+            if tid:
+                return tid
+    return None
+
+
+def _task_references_project_subagents(task: Any, project_id: str) -> bool:
+    if not project_id or task is None:
+        return False
+    marker = f"/projects/{project_id}/subagents/"
+    return marker in json.dumps(dump_jsonable(task), default=str)
+
+
 _WORKER_TERMINAL = frozenset(
     {"success", "fail", "failed", "cancelled", "truncated", "interrupted"}
 )
@@ -630,6 +936,8 @@ def harvest_kosmos_session(
     cancel_attempts: list[dict[str, Any]] | None = None,
     extra_manifest: dict[str, Any] | None = None,
     get_only: bool = False,
+    max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
+    signed_url_opener: Any = None,
 ) -> dict[str, Any]:
     """GET session/usage/conversation/tasks/files and write verbatim JSON under ``dest``.
 
@@ -709,6 +1017,37 @@ def harvest_kosmos_session(
             seen_ids[eid] = None
 
     project_task_ids: list[str] = []
+    sub_project_ids: list[str] = []
+    sub_project_task_ids: list[str] = []
+    child_session_ids = extract_child_session_ids(
+        conv, session_id=session_id, project_id=project_id
+    )
+    child_session_usages: dict[str, Any] = {}
+    if child_session_ids:
+        get_session_fn = getattr(client, "get_session", None)
+        for cid in child_session_ids:
+            csid = uuid_or_str(cid)
+            if callable(get_session_fn):
+                cscode, csess, cserr = _call("get_session", get_session_fn, csid)
+                status_codes.setdefault("child_sessions", {})[cid] = cscode or None
+                if cserr:
+                    note_err("get_session", cid, cscode, cserr, scope="child_session")
+                else:
+                    record(f"child_sessions/{cid}.json", csess)
+                    sub_pid = _session_project_id(csess)
+                    if sub_pid and sub_pid != str(project_id) and sub_pid not in sub_project_ids:
+                        sub_project_ids.append(sub_pid)
+            if callable(usage_fn):
+                cucode, cusage, cuerr = _call(
+                    "get_job_event_usage", usage_fn, csid, execution_type_arg(execution_type)
+                )
+                status_codes.setdefault("child_session_usage", {})[cid] = cucode or None
+                if cuerr:
+                    note_err("get_job_event_usage", cid, cucode, cuerr, scope="child_session")
+                else:
+                    record(f"child_sessions/{cid}.usage.json", cusage)
+                    child_session_usages[cid] = cusage
+
     if project_id:
         tcode, trows, terrs = _page_get_tasks(client, project_id)
         status_codes["get_tasks"] = tcode or None
@@ -720,6 +1059,18 @@ def harvest_kosmos_session(
             if tid and _payload_project_id(trow) in (None, project_id):
                 project_task_ids.append(tid)
                 if not get_only or tid != session_id:
+                    seen_ids.setdefault(tid, None)
+        for sub_pid in list(sub_project_ids):
+            stcode, strows, sterrs = _page_get_tasks(client, sub_pid)
+            status_codes.setdefault("sub_project_get_tasks", {})[sub_pid] = stcode or None
+            errors.extend(sterrs)
+            if not sterrs:
+                record(f"sub_projects/{sub_pid}/tasks.json", strows)
+            for strow in strows:
+                tid = _row_task_id(strow)
+                if tid and tid != session_id and _payload_project_id(strow) in (None, sub_pid):
+                    if tid not in sub_project_task_ids:
+                        sub_project_task_ids.append(tid)
                     seen_ids.setdefault(tid, None)
         disc_fn = getattr(client, "list_discoveries_for_project", None)
         dcode, discs, derr = _call("list_discoveries_for_project", disc_fn, uuid_or_str(project_id))
@@ -755,8 +1106,14 @@ def harvest_kosmos_session(
             continue
         pid = _payload_project_id(task)
         if project_id and pid and pid != str(project_id):
-            foreign_ids.append(eid)
-            continue
+            if pid in sub_project_ids or _task_references_project_subagents(task, project_id):
+                if eid != session_id and eid not in sub_project_task_ids:
+                    sub_project_task_ids.append(eid)
+                if pid not in sub_project_ids:
+                    sub_project_ids.append(pid)
+            else:
+                foreign_ids.append(eid)
+                continue
         rel = f"trajectories/{eid}.json"
         record(rel, task)
         n_traj_ok += 1
@@ -793,6 +1150,8 @@ def harvest_kosmos_session(
 
     n_project_files = 0
     n_project_bodies = 0
+    n_project_signed_url_downloads = 0
+    undownloaded_entries: list[dict[str, Any]] = []
     if project_id and not get_only:
         scode, srows, serrs = _page_project_search(client, project_id)
         status_codes["project_search"] = scode or None
@@ -813,6 +1172,49 @@ def harvest_kosmos_session(
                     continue
                 record(f"files/project_entries/{eid}.json", entry)
                 n_project_bodies += 1
+                if not _entry_has_inline_content(entry) and not _entry_is_collection(entry):
+                    entry_name = _entry_name(entry) or None
+                    signed_url = _entry_signed_url(entry)
+                    if signed_url:
+                        content_rel = f"files/project_entries/{eid}.content"
+                        dl_code, dl_bytes, dl_err, dl_reason = _download_signed_url(
+                            signed_url,
+                            dest / content_rel,
+                            max_bytes=max_signed_url_bytes,
+                            opener=signed_url_opener,
+                        )
+                        status_codes.setdefault("project_entry_downloads", {})[eid] = (
+                            dl_code or None
+                        )
+                        if dl_err:
+                            (dest / content_rel).unlink(missing_ok=True)
+                            note_err(
+                                "download_data_storage_signed_url",
+                                eid,
+                                dl_code,
+                                dl_err,
+                                name=entry_name,
+                                reason=dl_reason,
+                            )
+                            undownloaded_entries.append(
+                                {"id": eid, "name": entry_name, "reason": dl_reason}
+                            )
+                        else:
+                            byte_sizes[content_rel] = dl_bytes
+                            rel_paths.append(content_rel)
+                            n_project_signed_url_downloads += 1
+                    elif _entry_content_is_null(entry):
+                        note_err(
+                            "download_data_storage_signed_url",
+                            eid,
+                            0,
+                            "data storage entry has content: null and no signed_url",
+                            name=entry_name,
+                            reason="missing_signed_url",
+                        )
+                        undownloaded_entries.append(
+                            {"id": eid, "name": entry_name, "reason": "missing_signed_url"}
+                        )
 
     usd_parent = _field(usage, "cost_usd")
     usd_child = _field(usage, "subagent_cost_usd")
@@ -821,8 +1223,18 @@ def harvest_kosmos_session(
         for eid in project_task_ids
         if eid and eid != session_id and eid not in foreign_ids
     ]
+    sub_project_children = [
+        eid
+        for eid in sub_project_task_ids
+        if eid and eid != session_id and eid not in foreign_ids
+    ]
     spend = posted_session_and_project_usd(
-        usage, session_id=session_id, project_child_ids=this_project
+        usage,
+        session_id=session_id,
+        project_child_ids=this_project,
+        sub_project_child_ids=sub_project_children,
+        child_session_ids=child_session_ids,
+        child_usages=list(child_session_usages.values()),
     )
     msgs = _messages(conv)
     seen_pref: set[str] = set()
@@ -864,8 +1276,13 @@ def harvest_kosmos_session(
         "n_files": n_files,
         "n_project_search_hits": n_project_files,
         "n_project_entry_bodies": n_project_bodies,
+        "n_project_signed_url_downloads": n_project_signed_url_downloads,
+        "undownloaded_project_entries": undownloaded_entries,
         "n_child_execution_ids": len(child_ids),
         "child_execution_ids": child_ids,
+        "child_session_ids": child_session_ids,
+        "sub_project_ids": sub_project_ids,
+        "sub_project_task_ids": sub_project_task_ids,
         "foreign_execution_ids": foreign_ids,
         "union_task_ids": union_ids,
         "project_task_ids": project_task_ids,
@@ -878,6 +1295,11 @@ def harvest_kosmos_session(
             "subagent_scope": "persona_tree_remainder_not_this_session",
             "session_and_this_project": spend["posted_total_usd"],
             "this_project_children": spend["posted_project_children_usd"],
+            "sub_project_children": spend["posted_sub_project_children_usd"],
+            "child_sessions": spend["posted_child_sessions_usd"],
+            "attributed_child_ids": spend["attributed_child_ids"],
+            "unposted_child_ids": spend["unposted_child_ids"],
+            "child_usage_status": spend["child_usage_status"],
             "posted_usd_is_lower_bound": True,
             "kind": "provider_observed",
             "executions_scope": "raw_provider_usage_tree",

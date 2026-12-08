@@ -12,23 +12,49 @@ written under ``data/kosmos_logs/<run_id>/``.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import signal
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from kestrel.agent_session import AgentSessionRefused, refuse_in_agent_session
 from kestrel.execution.attachments import (
     data_storage_ids_from_task,
     normalize_attachments,
     upload_attachments,
 )
+from kestrel.execution.handoff_continuation import (
+    AmbiguityReason,
+    HandoffCheckResult,
+    HandoffContinuationPolicy,
+    HandoffReviewDecision,
+    HandoffReviewRecommendation,
+    NudgeSendOutcome,
+    SettleTracker,
+    TurnIdleAssessment,
+    apply_handoff_review_decision,
+    build_handoff_review_evidence,
+    build_handoff_review_request,
+    classify_handoff_ambiguity,
+    compute_evidence_digest,
+    dispatch_handoff_nudge,
+    evaluate_review_decision_eligibility,
+    handoff_continuation_snapshot,
+)
 from kestrel.execution.runner import AgentIncomplete
-from kestrel.execution.splice_freeze import HandoffSpec, select_splice_handoff
+from kestrel.execution.splice_freeze import (
+    HandoffSpec,
+    named_bytes,
+    select_splice_handoff,
+    undownloaded_named_entries,
+)
 from kestrel.integrations.edison import (
     _status,
     render_edison_query,
@@ -37,16 +63,21 @@ from kestrel.integrations.edison import (
 )
 from kestrel.integrations.edison_usage import execution_type_arg, snapshot_from_job_event_usage
 from kestrel.integrations.kosmos_logs import (
+    _WORKER_TERMINAL,
     DEFAULT_KOSMOS_LOG_ROOT,
+    DEFAULT_MAX_SIGNED_URL_BYTES,
     SESSION_USAGE_TYPE,
     _field,
+    _messages,
     _payload_project_id,
     _row_task_id,
     as_id,
+    assistant_turn_stopped,
     harvest_kosmos_session,
     list_project_tasks,
     posted_session_and_project_usd,
     project_entry_names,
+    unanswered_child_dispatch,
     uuid_or_str,
     write_json,
 )
@@ -82,6 +113,126 @@ _CHAT_FAILED = frozenset({"failed", "fail"})
 DEFAULT_TIMEOUT_S = 720.0
 DEFAULT_TTL_SECONDS = 14_400
 DEFAULT_USAGE_POST_TIMEOUT_S = 90.0
+HEURISTIC_IDLE_GATE_KIND = "heuristic_idle_proxy"
+
+
+def _turn_key_from_conversation(conv: Any, *, gate_id: str | None = None) -> str:
+    msgs = _messages(conv)
+    last = _message_dict(msgs[-1])
+    if gate_id:
+        return f"gate:{len(msgs)}:{gate_id}"
+    msg_id = as_id(last.get("message_id") or last.get("id"))
+    if msg_id:
+        return f"msg:{len(msgs)}:{msg_id}"
+    canonical = json.dumps(
+        {
+            "role": last.get("role"),
+            "content": last.get("content"),
+            "tool_call_id": last.get("tool_call_id"),
+            "tool_calls": last.get("tool_calls"),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"msg:{len(msgs)}:{digest}"
+
+
+def _evaluate_heuristic_turn_idle(
+    conv: Any,
+    worker_statuses: dict[str, str],
+    worker_error: str | None,
+) -> TurnIdleAssessment:
+    """Classify Kosmos turn state as ``active``, ``idle``, or ``unknown``.
+
+    Edison public APIs (edison-client 0.18.0/0.19.0) expose no parent-turn status
+    endpoint, so this assessment always records ``provider_completion_verified=False``.
+    """
+    def _res(
+        state: Any,
+        reason: str,
+        turn_key: str | None = None,
+        sig: tuple[Any, ...] | None = None,
+    ) -> TurnIdleAssessment:
+        return TurnIdleAssessment(
+            state=state,
+            gate_kind=HEURISTIC_IDLE_GATE_KIND,
+            provider_completion_verified=False,
+            reason=reason,
+            turn_key=turn_key,
+            settle_signature=sig,
+        )
+
+    if worker_error is not None:
+        return _res("unknown", "project_tasks_unavailable")
+    for status in worker_statuses.values():
+        if not status:
+            return _res("unknown", "worker_status_unknown")
+        if status not in _WORKER_TERMINAL:
+            return _res("active", "worker_active")
+    if conv is None:
+        return _res("unknown", "conversation_unavailable")
+    if not _messages(conv):
+        return _res("unknown", "conversation_empty")
+    if unanswered_child_dispatch(conv):
+        return _res("active", "unanswered_child_dispatch")
+    gate = _acknowledged_app_gate(conv)
+    if gate is not None:
+        turn_key = _turn_key_from_conversation(conv, gate_id=gate)
+        reason = "acknowledged_app_gate"
+    elif assistant_turn_stopped(conv):
+        turn_key = _turn_key_from_conversation(conv)
+        reason = "assistant_turn_stopped"
+    else:
+        return _res("active", "parent_turn_not_stopped")
+    sig = (turn_key, tuple(sorted(worker_statuses.items())))
+    return _res("idle", reason, turn_key=turn_key, sig=sig)
+
+
+def _handoff_candidate_summaries(
+    dest: Path,
+    handoff_spec: HandoffSpec,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """Summarize readable handoff manifest candidates on disk without any model call."""
+    seen: dict[str, dict[str, Any]] = {}
+    for body in named_bytes(dest, handoff_spec.source_name):
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
+        if digest in seen:
+            continue
+        summary: dict[str, Any] = {"sha256": digest, "bytes": len(body)}
+        try:
+            parsed = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            summary["parse_error"] = type(exc).__name__
+        else:
+            if isinstance(parsed, dict):
+                pending = parsed.get("pending")
+                completed = parsed.get("completed")
+                outputs = parsed.get("outputs")
+                summary.update(
+                    {
+                        "stage_id": parsed.get("stage_id") or parsed.get("splice_id"),
+                        "session_id": parsed.get("session_id"),
+                        "run_id": parsed.get("run_id") or parsed.get("extraction_run_id"),
+                        "pending": list(pending) if isinstance(pending, list) else pending,
+                        "completed_count": len(completed) if isinstance(completed, list) else None,
+                        "output_names": [
+                            str(item.get("name"))
+                            for item in (outputs if isinstance(outputs, list) else [])
+                            if isinstance(item, dict) and item.get("name")
+                        ],
+                    }
+                )
+            else:
+                summary["parse_error"] = "not_a_json_object"
+        seen[digest] = summary
+    if not seen:
+        return None, []
+    ordered_digests = sorted(seen)
+    checkpoint_digest = (
+        "sha256:" + hashlib.sha256(",".join(ordered_digests).encode("utf-8")).hexdigest()
+    )
+    return checkpoint_digest, [seen[d] for d in ordered_digests]
 
 # First line of Aries send_message.display_text only. Never Heron query or the body.
 CHILD_SPAN_HEADER_RE = re.compile(
@@ -383,6 +534,7 @@ class KosmosAgentUnderTest:
         span_vocab: SpanVocab | list[str] | None = None,
         span_addendum: bool = False,
         required_handoff: HandoffSpec | None = None,
+        handoff_continuation: HandoffContinuationPolicy | None = None,
         api_stage: str | None = None,
         service_uri: str | None = None,
         deployment_suffix: str | None = None,
@@ -391,6 +543,8 @@ class KosmosAgentUnderTest:
         resolved_models: dict[str, str] | None = None,
         harness_addendum: str | None = None,
         upload_addendum: bool = False,
+        max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
+        signed_url_opener: Any = None,
         sleep: Any = None,
         monotonic: Any = None,
     ):
@@ -435,6 +589,8 @@ class KosmosAgentUnderTest:
             else None
         )
         self.upload_addendum = bool(upload_addendum)
+        self.max_signed_url_bytes = max_signed_url_bytes
+        self.signed_url_opener = signed_url_opener
         self.persona_id = persona_id
         self.project_id = str(project_id) if project_id else None
         if persona_name is not None and str(persona_name).strip():
@@ -470,6 +626,13 @@ class KosmosAgentUnderTest:
         self.attachment_bases = [Path(b) for b in (attachment_bases or [])]
         self.span_addendum = bool(span_addendum)
         self.required_handoff = required_handoff
+        if handoff_continuation is not None and not isinstance(
+            handoff_continuation, HandoffContinuationPolicy
+        ):
+            raise TypeError(
+                "handoff_continuation must be a HandoffContinuationPolicy or None"
+            )
+        self.handoff_continuation = handoff_continuation
         self._uploaded: list[dict[str, Any]] = []
         self._send_meta: dict[str, Any] = {}
         self._n_user_sends = 0
@@ -500,8 +663,13 @@ class KosmosAgentUnderTest:
         self._span_log: SpanLog | None = None
         self._pending_headers: list[dict[str, Any]] = []
         self._seen_child_ids: set[str] = set()
+        self._last_project_tasks_error: str | None = None
         if self.complete_log_dir is not None:
             self._span_log = SpanLog.in_log_dir(self.complete_log_dir, vocab=self.span_vocab)
+
+    def handoff_continuation_state(self) -> dict[str, Any] | None:
+        raw = self._watchdog_state.get("handoff_continuation")
+        return dict(raw) if isinstance(raw, dict) else None
 
     def deployment_provenance(self) -> dict[str, Any]:
         """Secret-free deployment and target provenance for run records."""
@@ -944,6 +1112,8 @@ class KosmosAgentUnderTest:
             history=self.history,
             history_sample_n=self.history_sample_n,
             cancel_attempts=list(self._cancel_attempts),
+            max_signed_url_bytes=self.max_signed_url_bytes,
+            signed_url_opener=self.signed_url_opener,
             extra_manifest=_drop_empty(
                 {
                     "stop_reason": self._stop_reason,
@@ -954,6 +1124,7 @@ class KosmosAgentUnderTest:
                     "send": dict(self._send_meta),
                     "span_addendum_sent": self._span_addendum_sent,
                     "continue_sent": self._continue_sent,
+                    "handoff_continuation": self._watchdog_state.get("handoff_continuation"),
                     "deployment_provenance": self.deployment_provenance(),
                 }
             ),
@@ -961,7 +1132,31 @@ class KosmosAgentUnderTest:
         extra = dict(self.last_usage.extra) if self.last_usage is not None else {}
         extra.update(self._manifest_meta(dest))
         if self.last_usage is not None:
-            self.last_usage = self.last_usage.model_copy(update={"extra": extra})
+            cost_block = (self.last_manifest or {}).get("cost_usd") or {}
+            updates: dict[str, Any] = {"extra": extra}
+            if isinstance(cost_block, dict):
+                extra["this_project_child_usd"] = cost_block.get("this_project_children")
+                extra["sub_project_child_usd"] = cost_block.get("sub_project_children")
+                extra["child_session_usd"] = cost_block.get("child_sessions")
+                extra["child_usage_status"] = cost_block.get("child_usage_status")
+                extra["unposted_child_ids"] = cost_block.get("unposted_child_ids") or []
+                total_usd = cost_block.get("session_and_this_project")
+                child_usd = cost_block.get("this_project_children")
+                if total_usd is not None:
+                    updates["cost"] = CostAmount(
+                        amount=total_usd,
+                        currency="USD",
+                        kind=CostKind.PROVIDER_OBSERVED,
+                        attribution_scope="session_and_this_project",
+                    )
+                if child_usd is not None:
+                    updates["child_cost"] = CostAmount(
+                        amount=child_usd,
+                        currency="USD",
+                        kind=CostKind.PROVIDER_OBSERVED,
+                        attribution_scope="this_project_children",
+                    )
+            self.last_usage = self.last_usage.model_copy(update=updates)
         self._write_span_log(dest)
 
     def _manifest_meta(self, dest: Path) -> dict[str, Any]:
@@ -986,6 +1181,10 @@ class KosmosAgentUnderTest:
                 or self._send_meta.get("n_attachments"),
                 "span_addendum_sent": self._span_addendum_sent,
                 "continue_sent": self._continue_sent,
+                "handoff_continuation": (
+                    man.get("handoff_continuation")
+                    or self._watchdog_state.get("handoff_continuation")
+                ),
                 "deployment_provenance": self.deployment_provenance(),
                 "api_stage": self.api_stage,
                 "service_uri": self.service_uri,
@@ -1154,15 +1353,26 @@ class KosmosAgentUnderTest:
         return send_status in _CHAT_FAILED
 
     def _project_child_statuses(self) -> dict[str, str]:
+        self._last_project_tasks_error = None
         if not self.project_id:
+            self._last_project_tasks_error = "missing_project_id"
             return {}
-        _, rows, _ = list_project_tasks(self.client, self.project_id)
-        return {
-            tid: _status(_field(row, "status"))
-            for row in rows
-            if (tid := _row_task_id(row)) and tid != self.last_session_id
-            and _payload_project_id(row) in (None, self.project_id)
-        }
+        code, rows, errors = list_project_tasks(self.client, self.project_id)
+        if errors:
+            self._last_project_tasks_error = str(errors[0].get("detail") or errors[0])
+            return {}
+        if code and code >= 400:
+            self._last_project_tasks_error = f"get_tasks http {code}"
+            return {}
+        statuses: dict[str, str] = {}
+        for row in rows:
+            tid = _row_task_id(row)
+            if not tid or tid == self.last_session_id:
+                continue
+            if _payload_project_id(row) not in (None, self.project_id):
+                continue
+            statuses[tid] = _status(_field(row, "status"))
+        return statuses
 
     def _this_project_child_ids(self) -> list[str]:
         return list(self._project_child_statuses())
@@ -1367,7 +1577,10 @@ class KosmosAgentUnderTest:
             self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
         dest = self.complete_log_dir
         state_path = dest / MONITOR_STATE_NAME
-        auto_continue = self.timeout_s is not None and resume_state is None
+        policy = self.handoff_continuation
+        if policy is not None and self.required_handoff is None:
+            raise ValueError("Handoff-gated continuation requires required_handoff")
+        auto_continue = self.timeout_s is not None and resume_state is None and policy is None
         if self.timeout_s is None and self.required_handoff is None:
             raise ValueError("Kosmos execution without an observation timeout requires a handoff")
         segments: list[dict[str, Any]] = []
@@ -1446,6 +1659,41 @@ class KosmosAgentUnderTest:
                     "starting_posted_usd": start_posted,
                 }],
             )
+        if policy is not None:
+            prior_hc = (
+                resume_state.get("handoff_continuation")
+                if isinstance(resume_state, dict)
+                else None
+            )
+            prior_dispatches = (
+                [dict(d) for d in prior_hc.get("dispatches", []) if isinstance(d, dict)]
+                if isinstance(prior_hc, dict)
+                else []
+            )
+            prior_reviews = (
+                [dict(r) for r in prior_hc.get("reviews", []) if isinstance(r, dict)]
+                if isinstance(prior_hc, dict)
+                else []
+            )
+            prior_pending_review_id = (
+                prior_hc.get("pending_review_id") if isinstance(prior_hc, dict) else None
+            )
+            self._watchdog_state["handoff_continuation"] = handoff_continuation_snapshot(
+                policy,
+                prior_dispatches,
+                completion_gate=HEURISTIC_IDLE_GATE_KIND,
+                provider_completion_verified=False,
+                limit_reached=bool(
+                    isinstance(prior_hc, dict) and prior_hc.get("limit_reached")
+                ),
+                blocked_reason=(
+                    prior_hc.get("blocked_reason")
+                    if isinstance(prior_hc, dict)
+                    else None
+                ),
+                reviews=prior_reviews or None,
+                pending_review_id=prior_pending_review_id,
+            )
         if resume_state is not None:
             sent = self._dispatch_continuation(state_path, resume_state, continuation)
         else:
@@ -1483,10 +1731,13 @@ class KosmosAgentUnderTest:
         handoff_validated = False
         timed_out = False
         continued_gate = None
+        settle_tracker = SettleTracker(policy.settle_seconds) if policy is not None else None
         bound = self._bind_watchdog_signals()
         try:
             while deadline is None or self._monotonic() < deadline:
+                self._last_project_tasks_error = None
                 statuses = self._project_child_statuses()
+                worker_error = self._last_project_tasks_error
                 usage = self._refresh_usage(list(statuses))
                 used_ids = set(_execution_ids(usage))
                 kids = [tid for tid, status in statuses.items()
@@ -1525,30 +1776,131 @@ class KosmosAgentUnderTest:
                     break
                 if self.required_handoff is not None:
                     names = project_entry_names(self.client, project_id)
-                    if names is not None:
-                        selected = None
-                        if set(self.required_handoff.names) <= names:
+                    if policy is None:
+                        if names is not None:
+                            selected = None
+                            if set(self.required_handoff.names) <= names:
+                                observed_at = self._monotonic()
+                                if deadline is not None and observed_at >= deadline:
+                                    timed_out = True
+                                    break
+                                self.complete_log(dest)
+                                _, _, selected = select_splice_handoff(
+                                    dest, **self.required_handoff.kwargs(session_id)
+                                )
+                            if selected is not None and all(
+                                s in _TERMINAL for s in statuses.values()
+                            ):
+                                self.last_session_elapsed_s = observed_at - started
+                                handoff_validated = True
+                                break
+                            if (
+                                auto_continue and selected is None
+                                and (gate := _acknowledged_app_gate(conv))
+                            ):
+                                if self._maybe_continue_after_app_gate(conv):
+                                    continued_gate = gate
+                                elif continued_gate is not None and continued_gate != gate:
+                                    self._stop_reason = "handoff_blocked"
+                                    break
+                    else:
+                        assert settle_tracker is not None
+                        assessment = _evaluate_heuristic_turn_idle(conv, statuses, worker_error)
+                        settled = settle_tracker.observe(assessment, self._monotonic())
+
+                        handoff_result: HandoffCheckResult | None = None
+                        workers_terminal = (
+                            worker_error is None
+                            and all(s in _WORKER_TERMINAL for s in statuses.values())
+                        )
+                        if (
+                            workers_terminal
+                            and names is not None
+                            and set(self.required_handoff.names) <= names
+                        ):
                             observed_at = self._monotonic()
                             if deadline is not None and observed_at >= deadline:
                                 timed_out = True
                                 break
-                            self.complete_log(dest)
-                            _, _, selected = select_splice_handoff(
-                                dest, **self.required_handoff.kwargs(session_id)
+                            handoff_result = self._check_required_handoff(
+                                dest, session_id, names
                             )
-                        if selected is not None and all(s in _TERMINAL for s in statuses.values()):
-                            self.last_session_elapsed_s = observed_at - started
-                            handoff_validated = True
-                            break
-                        if (
-                            auto_continue and selected is None
-                            and (gate := _acknowledged_app_gate(conv))
-                        ):
-                            if self._maybe_continue_after_app_gate(conv):
-                                continued_gate = gate
-                            elif continued_gate is not None and continued_gate != gate:
-                                self._stop_reason = "handoff_blocked"
+                            if handoff_result.outcome == "valid" and handoff_result.selected:
+                                self.last_session_elapsed_s = observed_at - started
+                                handoff_validated = True
                                 break
+
+                        if assessment.state == "idle" and settled:
+                            if handoff_result is None:
+                                observed_at = self._monotonic()
+                                if deadline is not None and observed_at >= deadline:
+                                    timed_out = True
+                                    break
+                                handoff_result = self._check_required_handoff(
+                                    dest, session_id, names
+                                )
+                                if handoff_result.outcome == "valid" and handoff_result.selected:
+                                    self.last_session_elapsed_s = observed_at - started
+                                    handoff_validated = True
+                                    break
+                            if handoff_result.outcome == "invalid":
+                                dispatches_now, _ = self._load_handoff_continuation_parts(
+                                    state_path
+                                )
+                                ambiguity = classify_handoff_ambiguity(
+                                    policy=policy,
+                                    assessment=assessment,
+                                    handoff=handoff_result,
+                                    dispatches=dispatches_now,
+                                )
+                                if ambiguity is not None:
+                                    action = self._handle_ambiguous_handoff_review(
+                                        state_path=state_path,
+                                        dest=dest,
+                                        session_id=session_id,
+                                        project_id=project_id,
+                                        policy=policy,
+                                        assessment=assessment,
+                                        handoff=handoff_result,
+                                        conv=conv,
+                                        statuses=statuses,
+                                        worker_error=worker_error,
+                                        ambiguity=ambiguity,
+                                    )
+                                else:
+                                    action = self._maybe_dispatch_handoff_nudge(
+                                        state_path=state_path,
+                                        policy=policy,
+                                        assessment=assessment,
+                                        handoff=handoff_result,
+                                    )
+                                if action == "handoff_valid":
+                                    self.last_session_elapsed_s = self._monotonic() - started
+                                    handoff_validated = True
+                                    break
+                                if action == "dispatched":
+                                    settle_tracker.reset()
+                                elif action == "review_required":
+                                    self._stop_reason = "handoff_review_required"
+                                    break
+                                elif action == "reviewer_failed":
+                                    self._stop_reason = "handoff_review_failed"
+                                    break
+                                elif action == "review_stopped":
+                                    self._stop_reason = "handoff_review_stopped"
+                                    break
+                                elif action == "review_rejected":
+                                    self._stop_reason = "handoff_review_rejected"
+                                    break
+                                elif action == "limit_reached":
+                                    self._stop_reason = "handoff_nudge_limit_reached"
+                                    break
+                                elif action == "unknown_outcome":
+                                    self._stop_reason = "handoff_nudge_outcome_unknown"
+                                    break
+                                elif action == "dispatch_failed":
+                                    self._stop_reason = "handoff_nudge_dispatch_failed"
+                                    break
                 if self.poll_interval_s:
                     remaining = (
                         self.poll_interval_s if deadline is None else deadline - self._monotonic()
@@ -1626,6 +1978,62 @@ class KosmosAgentUnderTest:
             self._save_watchdog_state(monitor_status="incomplete", final=True)
             raise AgentIncomplete("handoff_blocked: another app gate after one continuation",
                                   response=mapped)
+        if self._stop_reason == "handoff_nudge_limit_reached":
+            self._save_watchdog_state(
+                observation_exit_reason="handoff_nudge_limit_reached",
+                monitor_status="incomplete",
+                final=True,
+                stop_requested=False,
+                stop_confirmed=False,
+            )
+            raise AgentIncomplete(
+                f"kosmos session {session_id}: handoff continuation limit reached "
+                "without a valid handoff",
+                response=mapped,
+            )
+        if self._stop_reason == "handoff_nudge_outcome_unknown":
+            self._save_watchdog_state(
+                observation_exit_reason="handoff_nudge_outcome_unknown",
+                monitor_status="incomplete",
+                final=True,
+                stop_requested=False,
+                stop_confirmed=False,
+            )
+            raise AgentIncomplete(
+                f"kosmos session {session_id}: handoff continuation dispatch outcome unknown; "
+                "automatic resend disabled",
+                response=mapped,
+            )
+        if self._stop_reason == "handoff_nudge_dispatch_failed":
+            self._save_watchdog_state(
+                observation_exit_reason="handoff_nudge_dispatch_failed",
+                monitor_status="incomplete",
+                final=True,
+                stop_requested=False,
+                stop_confirmed=False,
+            )
+            raise AgentIncomplete(
+                f"kosmos session {session_id}: handoff continuation dispatch failed",
+                response=mapped,
+            )
+        if self._stop_reason in {
+            "handoff_review_required",
+            "handoff_review_failed",
+            "handoff_review_stopped",
+            "handoff_review_rejected",
+        }:
+            self._save_watchdog_state(
+                observation_exit_reason=self._stop_reason,
+                monitor_status="incomplete",
+                final=True,
+                stop_requested=False,
+                stop_confirmed=False,
+            )
+            raise AgentIncomplete(
+                f"kosmos session {session_id}: {self._stop_reason} "
+                f"(inspect {state_path.resolve()})",
+                response=mapped,
+            )
         if timed_out:
             self._save_watchdog_state(
                 observation_exit_reason="observation_timeout",
@@ -1644,6 +2052,580 @@ class KosmosAgentUnderTest:
             "provider completion unknown",
             response=mapped,
         )
+
+    def _check_required_handoff(
+        self,
+        dest: Path,
+        session_id: str,
+        names: set[str] | None,
+    ) -> HandoffCheckResult:
+        """Validate the run-linked handoff, distinguishing valid, invalid, and unreadable."""
+        assert self.required_handoff is not None
+        if names is None:
+            return HandoffCheckResult("unreadable", "project_search_failed")
+        required = set(self.required_handoff.names)
+        if not (required <= names):
+            return HandoffCheckResult(
+                "invalid", "missing_handoff_files", missing=tuple(sorted(required - names))
+            )
+        self.complete_log(dest)
+        man = self.last_manifest or {}
+        read_errors = [
+            err for err in (man.get("errors") or [])
+            if isinstance(err, dict)
+            and (
+                err.get("op") in {"search_data_storage", "get_data_storage_entry"}
+                or (
+                    err.get("op") == "download_data_storage_signed_url"
+                    and (not err.get("name") or err.get("name") in required)
+                )
+            )
+        ]
+        if read_errors:
+            return HandoffCheckResult("unreadable", "artifact_read_failed")
+        undownloaded = undownloaded_named_entries(dest, required)
+        if undownloaded:
+            return HandoffCheckResult(
+                "unreadable",
+                "artifact_read_failed",
+                missing=tuple(undownloaded),
+            )
+        status, missing, selected = select_splice_handoff(
+            dest, **self.required_handoff.kwargs(session_id)
+        )
+        if selected is not None:
+            return HandoffCheckResult("valid", "handoff_valid", selected=selected)
+        return HandoffCheckResult("invalid", f"handoff_{status}", missing=tuple(missing))
+
+    def _load_handoff_continuation_parts(
+        self,
+        state_path: Path,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        persisted = read_monitor_state(state_path) if state_path.is_file() else {}
+        persisted_hc = persisted.get("handoff_continuation")
+        local_hc = self._watchdog_state.get("handoff_continuation") or {}
+        if isinstance(persisted_hc, dict) and isinstance(persisted_hc.get("dispatches"), list):
+            dispatches = [dict(d) for d in persisted_hc["dispatches"] if isinstance(d, dict)]
+        else:
+            dispatches = [
+                dict(d) for d in (local_hc.get("dispatches") or []) if isinstance(d, dict)
+            ]
+        if isinstance(persisted_hc, dict) and isinstance(persisted_hc.get("reviews"), list):
+            reviews = [dict(r) for r in persisted_hc["reviews"] if isinstance(r, dict)]
+        else:
+            reviews = [dict(r) for r in (local_hc.get("reviews") or []) if isinstance(r, dict)]
+        return dispatches, reviews
+
+    def _send_handoff_nudge_once(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        message: str,
+    ) -> tuple[NudgeSendOutcome, str | None, str | None]:
+        send = getattr(self.client, "send_chat_message", None)
+        if not callable(send):
+            return "unknown", None, "client has no send_chat_message"
+        sent = send(
+            session_id=uuid_or_str(session_id),
+            project_id=uuid_or_str(project_id),
+            message=message,
+            job_name=self.job_name,
+            **self._sandbox_options(),
+        )
+        returned_sid = self._sent_session_id(sent)
+        if returned_sid != session_id:
+            return (
+                "unknown",
+                None,
+                f"session_id mismatch: expected {session_id!r}, got {returned_sid!r}",
+            )
+        dispatch_status = _status(_field(sent, "status"))
+        if self._chat_failed(dispatch_status):
+            return (
+                "failed",
+                dispatch_status or None,
+                f"provider returned dispatch status {dispatch_status}",
+            )
+        return "confirmed", dispatch_status or None, None
+
+    def _build_review_evidence_for_kosmos(
+        self,
+        *,
+        dest: Path,
+        policy: HandoffContinuationPolicy,
+        assessment: TurnIdleAssessment,
+        handoff: HandoffCheckResult,
+        dispatches: list[dict[str, Any]],
+        conv: Any,
+        statuses: dict[str, str],
+        worker_error: str | None,
+    ) -> tuple[str | None, dict[str, Any]]:
+        assert self.required_handoff is not None
+        if handoff.outcome == "unreadable":
+            checkpoint_digest, candidate_summaries = None, []
+        else:
+            checkpoint_digest, candidate_summaries = _handoff_candidate_summaries(
+                dest, self.required_handoff
+            )
+        msgs = [_message_dict(m) for m in _messages(conv)]
+        evidence = build_handoff_review_evidence(
+            policy=policy,
+            assessment=assessment,
+            handoff=handoff,
+            dispatches=dispatches,
+            worker_statuses=statuses,
+            worker_error=worker_error,
+            required_files=self.required_handoff.names,
+            source_name=self.required_handoff.source_name,
+            candidate_summaries=candidate_summaries,
+            checkpoint_digest=checkpoint_digest,
+            transcript_messages=msgs,
+        )
+        return checkpoint_digest, evidence
+
+    def _recheck_live_state_for_review(
+        self,
+        *,
+        dest: Path,
+        session_id: str,
+        project_id: str,
+        policy: HandoffContinuationPolicy,
+        dispatches: list[dict[str, Any]],
+    ) -> tuple[TurnIdleAssessment, HandoffCheckResult, str]:
+        """Re-read live Kosmos workers, conversation, and handoff before any dispatch."""
+        prev_project_id = self.project_id
+        prev_session_id = self.last_session_id
+        self.project_id = project_id
+        self.last_session_id = session_id
+        try:
+            self._last_project_tasks_error = None
+            statuses = self._project_child_statuses()
+            worker_error = self._last_project_tasks_error
+            conv = None
+            conv_fn = getattr(self.client, "get_conversation", None)
+            if conv_fn is not None:
+                try:
+                    conv = conv_fn(uuid_or_str(session_id), limit=50)
+                except TypeError:
+                    conv = conv_fn(uuid_or_str(session_id))
+                except Exception:
+                    conv = None
+            live_assessment = _evaluate_heuristic_turn_idle(conv, statuses, worker_error)
+            names = project_entry_names(self.client, project_id)
+            live_handoff = self._check_required_handoff(dest, session_id, names)
+            _, live_evidence = self._build_review_evidence_for_kosmos(
+                dest=dest,
+                policy=policy,
+                assessment=live_assessment,
+                handoff=live_handoff,
+                dispatches=dispatches,
+                conv=conv,
+                statuses=statuses,
+                worker_error=worker_error,
+            )
+            return live_assessment, live_handoff, compute_evidence_digest(live_evidence)
+        finally:
+            self.project_id = prev_project_id
+            self.last_session_id = prev_session_id
+
+    def _handle_ambiguous_handoff_review(
+        self,
+        *,
+        state_path: Path,
+        dest: Path,
+        session_id: str,
+        project_id: str | None,
+        policy: HandoffContinuationPolicy,
+        assessment: TurnIdleAssessment,
+        handoff: HandoffCheckResult,
+        conv: Any,
+        statuses: dict[str, str],
+        worker_error: str | None,
+        ambiguity: tuple[AmbiguityReason, str],
+    ) -> str:
+        """Persist a shared review packet and handle optional in-loop reviewer responses."""
+        assert assessment.turn_key is not None
+        dispatches, reviews = self._load_handoff_continuation_parts(state_path)
+        checkpoint_digest, evidence = self._build_review_evidence_for_kosmos(
+            dest=dest,
+            policy=policy,
+            assessment=assessment,
+            handoff=handoff,
+            dispatches=dispatches,
+            conv=conv,
+            statuses=statuses,
+            worker_error=worker_error,
+        )
+        binding = (
+            self._watchdog_state.get("stage_binding")
+            if isinstance(self._watchdog_state.get("stage_binding"), dict)
+            else {}
+        )
+        review_req = build_handoff_review_request(
+            ambiguity_reason=ambiguity[0],
+            ambiguity_summary=ambiguity[1],
+            session_id=session_id,
+            turn_key=assessment.turn_key,
+            evidence=evidence,
+            stage_id=binding.get("stage_id") or (
+                self.required_handoff.stage_id if self.required_handoff else None
+            ),
+            pipeline_id=binding.get("pipeline_id"),
+            project_id=project_id,
+            checkpoint_digest=checkpoint_digest,
+        )
+        review_dict = review_req.to_dict()
+        reviews.append(review_dict)
+        review_idx = len(reviews) - 1
+
+        def _persist(
+            *,
+            blocked_reason: str | None = None,
+            pending_review_id: str | None = review_req.review_id,
+        ) -> None:
+            self._save_watchdog_state(
+                handoff_continuation=handoff_continuation_snapshot(
+                    policy,
+                    dispatches,
+                    completion_gate=assessment.gate_kind,
+                    provider_completion_verified=assessment.provider_completion_verified,
+                    blocked_reason=blocked_reason,
+                    reviews=reviews,
+                    pending_review_id=pending_review_id,
+                )
+            )
+
+        _persist(blocked_reason="operator_review_required")
+
+        if policy.reviewer is None:
+            return "review_required"
+
+        try:
+            response = policy.reviewer(review_req)
+        except Exception as exc:
+            review_dict["status"] = "reviewer_failed"
+            review_dict["error"] = f"{type(exc).__name__}: {exc}"
+            _persist(blocked_reason="operator_review_failed")
+            return "reviewer_failed"
+
+        if response is None:
+            return "review_required"
+
+        if isinstance(response, HandoffReviewRecommendation):
+            if (
+                response.evidence_digest != review_req.evidence_digest
+                or response.turn_key != review_req.turn_key
+            ):
+                review_dict["rejections"].append(
+                    {
+                        "rejected_at": datetime.now(UTC).isoformat(),
+                        "actor": response.actor,
+                        "action": response.recommended_action,
+                        "reasons": ["stale_recommendation"],
+                    }
+                )
+                review_dict["status"] = "reviewer_failed"
+                _persist(blocked_reason="operator_review_failed")
+                return "reviewer_failed"
+            rec_dict = response.to_dict()
+            rec_dict["review_id"] = review_req.review_id
+            review_dict["recommendations"].append(rec_dict)
+            review_dict["status"] = "recommended"
+            _persist(blocked_reason="operator_review_recommended")
+            return "review_required"
+
+        if isinstance(response, HandoffReviewDecision):
+            try:
+                refuse_in_agent_session("handoff continuation decision")
+            except AgentSessionRefused as exc:
+                review_dict["rejections"].append(
+                    {
+                        "rejected_at": datetime.now(UTC).isoformat(),
+                        "actor": response.actor,
+                        "action": response.action,
+                        "reasons": ["agent_session_refused"],
+                        "error": str(exc),
+                    }
+                )
+                review_dict["status"] = "rejected"
+                _persist(blocked_reason="agent_session_refused")
+                return "review_rejected"
+
+            if response.action == "stop":
+                if (
+                    response.evidence_digest != review_req.evidence_digest
+                    or response.turn_key != review_req.turn_key
+                ):
+                    review_dict["rejections"].append(
+                        {
+                            "rejected_at": datetime.now(UTC).isoformat(),
+                            "actor": response.actor,
+                            "action": response.action,
+                            "reasons": ["stale_decision"],
+                        }
+                    )
+                    review_dict["status"] = "rejected"
+                    _persist(blocked_reason="stale_decision")
+                    return "review_rejected"
+                dec_dict = response.to_dict()
+                dec_dict["review_id"] = review_req.review_id
+                review_dict["decision"] = dec_dict
+                review_dict["status"] = "decided_stop"
+                _persist(blocked_reason="operator_stopped", pending_review_id=None)
+                return "review_stopped"
+
+            # Explicit human continue decision: live recheck before any dispatch.
+            if not project_id:
+                review_dict["status"] = "rejected"
+                _persist(blocked_reason="missing_project_id")
+                return "review_rejected"
+            live_assessment, live_handoff, live_digest = self._recheck_live_state_for_review(
+                dest=dest,
+                session_id=session_id,
+                project_id=project_id,
+                policy=policy,
+                dispatches=dispatches,
+            )
+            if live_handoff.outcome == "valid" and live_handoff.selected:
+                review_dict["rejections"].append(
+                    {
+                        "rejected_at": datetime.now(UTC).isoformat(),
+                        "actor": response.actor,
+                        "action": response.action,
+                        "reasons": ["handoff_already_valid"],
+                    }
+                )
+                review_dict["status"] = "rejected"
+                _persist(blocked_reason=None, pending_review_id=None)
+                return "handoff_valid"
+
+            reject_reasons = evaluate_review_decision_eligibility(
+                review=review_dict,
+                decision=response,
+                policy=policy,
+                dispatches=dispatches,
+                live_assessment=live_assessment,
+                live_handoff=live_handoff,
+                live_evidence_digest=live_digest,
+            )
+            if reject_reasons:
+                review_dict["rejections"].append(
+                    {
+                        "rejected_at": datetime.now(UTC).isoformat(),
+                        "actor": response.actor,
+                        "action": response.action,
+                        "reasons": reject_reasons,
+                    }
+                )
+                review_dict["status"] = "rejected"
+                _persist(blocked_reason=reject_reasons[0])
+                return "review_rejected"
+
+            dec_dict = response.to_dict()
+            dec_dict["review_id"] = review_req.review_id
+
+            def _save_with_review(snapshot: dict[str, Any]) -> None:
+                snap = dict(snapshot)
+                revs = [dict(r) for r in (snap.get("reviews") or reviews) if isinstance(r, dict)]
+                if review_idx < len(revs):
+                    rev = dict(revs[review_idx])
+                    rev["decision"] = dec_dict
+                    disps = snap.get("dispatches") or []
+                    matching = [
+                        d
+                        for d in disps
+                        if isinstance(d, dict) and d.get("review_id") == review_req.review_id
+                    ]
+                    if matching:
+                        outcome = matching[-1].get("outcome")
+                        rev["dispatch_outcome"] = outcome
+                        if outcome == "confirmed":
+                            rev["status"] = "decided_continue"
+                            snap["pending_review_id"] = None
+                        elif outcome in {"unknown", "failed"}:
+                            rev["status"] = "rejected"
+                    revs[review_idx] = rev
+                snap["reviews"] = revs
+                self._save_watchdog_state(handoff_continuation=snap)
+
+            return self._maybe_dispatch_handoff_nudge(
+                state_path=state_path,
+                policy=policy,
+                assessment=live_assessment,
+                handoff=live_handoff,
+                message_override=response.message,
+                audit_meta={
+                    "review_id": review_req.review_id,
+                    "decision_actor": response.actor,
+                    "decision_rationale": response.rationale,
+                    "evidence_digest": response.evidence_digest,
+                },
+                reviews=reviews,
+                pending_review_id=review_req.review_id,
+                save_override=_save_with_review,
+            )
+
+        review_dict["status"] = "reviewer_failed"
+        review_dict["error"] = (
+            f"Malformed reviewer response of type {type(response).__name__}; "
+            "expected HandoffReviewRecommendation, HandoffReviewDecision, or None"
+        )
+        _persist(blocked_reason="operator_review_failed")
+        return "reviewer_failed"
+
+    def decide_handoff_review(
+        self,
+        state_path: str | Path,
+        decision: HandoffReviewDecision,
+        *,
+        required_handoff: HandoffSpec | None = None,
+    ) -> dict[str, Any]:
+        """Apply an explicit human review decision against a persisted ``monitor.json``."""
+        path = Path(state_path)
+        prior = read_monitor_state(path)
+        if decision.action == "stop":
+            return apply_handoff_review_decision(path, decision)
+
+        saved_deploy = prior.get("deployment_provenance")
+        if saved_deploy is not None and saved_deploy != self.deployment_provenance():
+            raise ValueError("Kosmos deployment provenance does not match monitor state")
+
+        hc = prior.get("handoff_continuation")
+        if not isinstance(hc, dict):
+            raise ValueError(f"Monitor state {path} has no handoff_continuation block")
+        reviews = hc.get("reviews") or []
+        target_id = decision.review_id or hc.get("pending_review_id")
+        target_review = next(
+            (r for r in reviews if isinstance(r, dict) and r.get("review_id") == target_id),
+            reviews[-1] if reviews and isinstance(reviews[-1], dict) else None,
+        )
+        if target_review is None:
+            raise ValueError(f"Monitor state {path} has no handoff review record")
+
+        spec = required_handoff or self.required_handoff
+        if spec is None:
+            hc_ev = (target_review.get("evidence") or {}).get("handoff_check") or {}
+            src_name = hc_ev.get("source_name")
+            req_files = hc_ev.get("required_files")
+            stage_id = target_review.get("stage_id") or (
+                (prior.get("stage_binding") or {}).get("stage_id")
+            )
+            if not src_name or not req_files:
+                raise ValueError("Cannot determine required_handoff spec from review record")
+            spec = HandoffSpec(
+                source_name=str(src_name),
+                names=tuple(str(n) for n in req_files),
+                stage_id=str(stage_id) if stage_id else None,
+            )
+
+        dest = Path(prior["complete_log_dir"])
+        session_id = str(prior["session_id"])
+        project_id = str(prior["project_id"])
+        default_msg = (
+            hc.get("default_message")
+            or ((target_review.get("evidence") or {}).get("authorization") or {}).get(
+                "default_message"
+            )
+            or decision.message
+        )
+        if not isinstance(default_msg, str) or not default_msg.strip():
+            raise ValueError("No continuation message available for review decision")
+        policy = HandoffContinuationPolicy(
+            message=default_msg,
+            max_nudges=int(hc["max_nudges"]),
+            settle_seconds=float(hc.get("settle_seconds", 60.0)),
+            review_mode=hc.get("review_mode", "ambiguous"),
+        )
+        prev_spec = self.required_handoff
+        self.required_handoff = spec
+        try:
+            def _recheck() -> tuple[TurnIdleAssessment, HandoffCheckResult, str]:
+                latest = read_monitor_state(path)
+                latest_hc = latest.get("handoff_continuation") or {}
+                dispatches = [
+                    dict(d)
+                    for d in (latest_hc.get("dispatches") or [])
+                    if isinstance(d, dict)
+                ]
+                return self._recheck_live_state_for_review(
+                    dest=dest,
+                    session_id=session_id,
+                    project_id=project_id,
+                    policy=policy,
+                    dispatches=dispatches,
+                )
+
+            def _send(msg: str) -> tuple[NudgeSendOutcome, str | None, str | None]:
+                return self._send_handoff_nudge_once(
+                    session_id=session_id,
+                    project_id=project_id,
+                    message=msg,
+                )
+
+            return apply_handoff_review_decision(
+                path,
+                decision,
+                recheck=_recheck,
+                send_nudge=_send,
+            )
+        finally:
+            self.required_handoff = prev_spec
+
+    def _maybe_dispatch_handoff_nudge(
+        self,
+        *,
+        state_path: Path,
+        policy: HandoffContinuationPolicy,
+        assessment: TurnIdleAssessment,
+        handoff: HandoffCheckResult,
+        message_override: str | None = None,
+        audit_meta: dict[str, Any] | None = None,
+        reviews: list[dict[str, Any]] | None = None,
+        pending_review_id: str | None = None,
+        save_override: Callable[[dict[str, Any]], None] | None = None,
+    ) -> str:
+        """Delegate locked intent persistence and bounded dispatch to the generic controller."""
+        if not self.last_session_id or not self.project_id:
+            return "unknown_outcome"
+        send = getattr(self.client, "send_chat_message", None)
+        if not callable(send):
+            return "unknown_outcome"
+
+        def _load() -> list[dict[str, Any]]:
+            dispatches, _ = self._load_handoff_continuation_parts(state_path)
+            return dispatches
+
+        def _save(snapshot: dict[str, Any]) -> None:
+            if save_override is not None:
+                save_override(snapshot)
+            else:
+                self._save_watchdog_state(handoff_continuation=snapshot)
+
+        def _send(message: str) -> tuple[NudgeSendOutcome, str | None, str | None]:
+            return self._send_handoff_nudge_once(
+                session_id=self.last_session_id or "",
+                project_id=self.project_id or "",
+                message=message,
+            )
+
+        action = dispatch_handoff_nudge(
+            lock_path=state_path.with_name(".nudge-dispatch"),
+            policy=policy,
+            assessment=assessment,
+            handoff=handoff,
+            load_dispatches=_load,
+            save_snapshot=_save,
+            send_nudge=_send,
+            message_override=message_override,
+            audit_meta=audit_meta,
+            reviews=reviews,
+            pending_review_id=pending_review_id,
+        )
+        if action == "dispatched":
+            self._n_user_sends += 1
+            self._send_meta["n_user_sends"] = self._n_user_sends
+        return action
 
     def _dispatch_continuation(
         self, state_path: Path, prior: dict[str, Any], message: str | None,
@@ -1811,6 +2793,13 @@ def _materialize_harvested_span_ledger(dest: Path) -> Path | None:
         if name != "kestrel_spans.jsonl":
             continue
         body = _entry_text(payload)
+        if not body:
+            sidecar = path.with_suffix(".content")
+            if sidecar.is_file():
+                try:
+                    body = sidecar.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    body = ""
         if not body:
             continue
         named.write_text(body if body.endswith("\n") else body + "\n", encoding="utf-8")

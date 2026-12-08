@@ -26,6 +26,10 @@ from uuid import uuid4
 from pydantic import Field, JsonValue
 
 from kestrel.api.files import atomic_write_text
+from kestrel.execution.handoff_continuation import (
+    HandoffContinuationPolicy,
+    SupportsHandoffContinuation,
+)
 from kestrel.execution.runner import AgentIncomplete, AgentUnderTest
 from kestrel.execution.splice_freeze import (
     HandoffSpec,
@@ -478,6 +482,7 @@ def run_pipeline_stage(
     resume_state: Path | None = None,
     continuation: str | None = None,
     finalize_state: Path | None = None,
+    handoff_continuation: HandoffContinuationPolicy | None = None,
 ) -> StageRunRecord:
     """Execute or recover one stage and write its receipt and verified handoff.
 
@@ -493,6 +498,17 @@ def run_pipeline_stage(
         raise PipelineError("Resume requires a nonempty explicit continuation message")
     if (executor is None) != (finalize_state is not None):
         raise PipelineError("An executor is required except for offline finalization")
+    if handoff_continuation is not None:
+        if not isinstance(handoff_continuation, HandoffContinuationPolicy):
+            raise PipelineError(
+                "handoff_continuation must be a HandoffContinuationPolicy or None"
+            )
+        if finalize_state is not None:
+            raise PipelineError(
+                "Handoff-gated continuation cannot be used with offline finalization"
+            )
+        if handoff_source_name is None:
+            raise PipelineError("Handoff-gated continuation requires handoff_source_name")
     recovery_path = resume_state or finalize_state
     saved = read_monitor_state(Path(recovery_path)) if recovery_path is not None else None
     pkg = Path(pkg).resolve()
@@ -596,6 +612,10 @@ def run_pipeline_stage(
     )
     if resume_state is not None and not isinstance(resolved, KosmosAgentUnderTest):
         raise PipelineError("Only a Kosmos executor supports same-session resume")
+    if handoff_continuation is not None and not isinstance(resolved, SupportsHandoffContinuation):
+        raise PipelineError(
+            f"Executor {type(resolved).__name__} does not support handoff-gated continuation"
+        )
     stage_kind: StageKind = "python" if isinstance(resolved, PythonStageExecutor) else "agent"
 
     started_at = _utc_now()
@@ -617,6 +637,8 @@ def run_pipeline_stage(
         }
         provenance.update(deployment=saved["deployment_provenance"],
                           finalized_from_monitor=True, posted_usd_is_lower_bound=True)
+        if isinstance(saved.get("handoff_continuation"), dict):
+            provenance["handoff_continuation"] = saved["handoff_continuation"]
         started_at = saved["segments"][0]["launched_at"]
         observed = [segment.get("elapsed_s") for segment in saved["segments"]]
         spend = saved.get("spend") or {}
@@ -708,6 +730,11 @@ def run_pipeline_stage(
             log_dir = Path(actual_log_dir).resolve()
         else:
             log_dir.mkdir(parents=True, exist_ok=True)
+        if isinstance(resolved, SupportsHandoffContinuation) and handoff_continuation is not None:
+            if resolved.handoff_continuation is None:
+                resolved.handoff_continuation = handoff_continuation
+            elif resolved.handoff_continuation != handoff_continuation:
+                raise PipelineError("Executor handoff_continuation differs from stage policy")
         if isinstance(resolved, KosmosAgentUnderTest):
             if (
                 (handoff_spec is not None and resolved.required_handoff != handoff_spec)
@@ -764,6 +791,15 @@ def run_pipeline_stage(
             state_path.is_file()
         ):
             saved = read_monitor_state(state_path)
+        if isinstance(resolved, SupportsHandoffContinuation):
+            hc_state = resolved.handoff_continuation_state()
+            if isinstance(hc_state, dict):
+                provenance["handoff_continuation"] = hc_state
+        if (
+            "handoff_continuation" not in provenance
+            and isinstance((saved or {}).get("handoff_continuation"), dict)
+        ):
+            provenance["handoff_continuation"] = (saved or {})["handoff_continuation"]
 
     finished_at = _utc_now()
     elapsed_seconds = (
@@ -859,6 +895,8 @@ def run_pipeline(
     initial_handoffs: Mapping[str, Path] | None = None,
     handoff_source_name: str | None = None,
     stage_handoff_sources: Mapping[str, str | None] | None = None,
+    handoff_continuation: HandoffContinuationPolicy | None = None,
+    stage_handoff_continuations: Mapping[str, HandoffContinuationPolicy | None] | None = None,
     freeze_dir: Path | None = None,
     max_batch_usd: float | None = None,
     stop_on_incomplete: bool = True,
@@ -968,6 +1006,11 @@ def run_pipeline(
             if stage_handoff_sources and sid in stage_handoff_sources
             else handoff_source_name
         )
+        h_cont = (
+            stage_handoff_continuations[sid]
+            if stage_handoff_continuations and sid in stage_handoff_continuations
+            else (None if is_python else handoff_continuation)
+        )
 
         rec = run_pipeline_stage(
             pkg,
@@ -978,6 +1021,7 @@ def run_pipeline(
             handoffs=stage_handoffs,
             extra_inputs=s_extra,
             handoff_source_name=h_src,
+            handoff_continuation=h_cont,
             freeze_dir=freeze_root,
             run_id=f"{rid}:{sid}",
         )
