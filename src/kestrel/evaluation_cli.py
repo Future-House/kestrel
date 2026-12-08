@@ -568,6 +568,70 @@ def counterfactual_report(
     typer.echo(json.dumps({"json": str(json_path), "markdown": str(md_path)}))
 
 
+@app.command("compare-report")
+def compare_report(
+    out: Annotated[
+        Path, typer.Option("--out", help="New output directory for report and figures.")
+    ],
+    input_json: Annotated[
+        Path | None,
+        typer.Option("--input", help="Canonical kestrel.ab_comparison/v1 JSON to render."),
+    ] = None,
+    arm_a: Annotated[
+        Path | None,
+        typer.Option("--arm-a", help="Arm A JSON file or Kestrel run directory."),
+    ] = None,
+    arm_b: Annotated[
+        Path | None,
+        typer.Option("--arm-b", help="Arm B JSON file or Kestrel run directory."),
+    ] = None,
+    label_a: Annotated[
+        str | None, typer.Option("--label-a", help="Display label for Arm A.")
+    ] = None,
+    label_b: Annotated[
+        str | None, typer.Option("--label-b", help="Display label for Arm B.")
+    ] = None,
+    anchor: Annotated[
+        Path | None,
+        typer.Option("--anchor", help="Optional working-anchor item list (JSON or text)."),
+    ] = None,
+    audit: Annotated[
+        Path | None,
+        typer.Option("--audit", help="Optional blinded adjudication audit JSON."),
+    ] = None,
+    study_title: Annotated[
+        str | None, typer.Option("--title", help="Study title for comparison.json and report.md.")
+    ] = None,
+    no_figures: Annotated[
+        bool,
+        typer.Option("--no-figures", help="Write comparison.json and report.md without plots."),
+    ] = False,
+) -> None:
+    """Compare two arms and write comparison.json, report.md, and publication figures."""
+    from kestrel.reports.compare import report
+
+    try:
+        output = report(
+            out,
+            input_json=input_json,
+            arm_a=arm_a,
+            arm_b=arm_b,
+            label_a=label_a,
+            label_b=label_b,
+            anchor=anchor,
+            audit=audit,
+            study_title=study_title,
+            render_figures=not no_figures,
+        )
+    except ImportError as exc:
+        typer.echo(f"Error: Install fhkestrel[reports] to render report figures ({exc}).", err=True)
+        raise typer.Exit(1) from exc
+    except (ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(output)
+
+
 @bench_app.command("report")
 def bench_report(
     run: Annotated[str, typer.Option(help="Run id or run directory.")],

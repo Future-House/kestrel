@@ -213,6 +213,26 @@ kestrel review summary "$STUDY" "$RUBRIC_VERSION" --runs-dir results
 
 Inspect review packages before sending them to reviewers. HTML attachments use a neutral extension by default; opt in with `--allow-html` only for trusted files. For retrospective comparisons, inspect `review coverage` before outcome judging. `review judge-prompts` exposes inputs for model review, and `review judge --replay` uses recorded responses. Live judging requires prior authorization and a model, USD cap, and wall-time cap. Report model scores separately from independent reviewer judgments.
 
+## Compare two arms with publication figures
+
+Install the `reports` extra (`fhkestrel[reports]`) to render deterministic SVG and PNG figures alongside the canonical comparison JSON and Markdown summary. Run `kestrel compare-report` on two arm JSON files or Kestrel run directories, or re-render directly from a saved `kestrel.ab_comparison/v1` JSON file with `--input`:
+
+```sh
+kestrel compare-report \
+  --arm-a path/to/arm_a_run \
+  --arm-b path/to/arm_b_run \
+  --label-a "Arm A" --label-b "Arm B" \
+  --anchor path/to/anchor.json \
+  --audit path/to/blinded_audit.json \
+  --title "Head-to-head comparison" \
+  --out path/to/comparison_out
+
+# Re-render report.md and figures from a canonical comparison.json
+kestrel compare-report --input path/to/comparison_out/comparison.json --out path/to/rerender_out
+```
+
+The command requires a fresh `--out` directory and writes `comparison.json` (`kestrel.ab_comparison/v1`, with SHA-256 output checksums), `report.md`, and paired `*.svg` / `*.png` figures (`overlap_and_anchor`, `deterministic_checks`, `blinded_support`, and `cost_and_yield`, each generated when its corresponding input section is present). Pass `--no-figures` to write only `comparison.json` and `report.md` without Matplotlib. Working-anchor agreement metrics (recall, precision, F1, Jaccard, and overlap concordance) measure concordance against a reference set rather than primary-source ground truth, so supply `--audit` for blinded primary-source support rates with 95% Wilson score confidence intervals. Unposted spend remains `null` in `comparison.json` and is never plotted at `$0` in `cost_and_yield`; lower-bound, upper-bound, multi-turn, and incomplete child-usage caveats are carried through to both the Markdown table and figure annotations.
+
 ## Read existing run records
 
 `kestrel.models.run.load_bench_run()` validates decoded `run.json`, and `kestrel.api.store.RunStore` opens saved runs. `kestrel.api.usage.UsageStore` projects saved measurements, and `kestrel.api.run_review.run_review()` links execution and evidence records that may contain excerpts. Keep these projections private unless cleared for disclosure. See [pipeline packages](pipelines.md) for stage execution and recovery. To reproduce software retired from a frozen study, use the pinned historical revision and environment rather than substituting a new method.
