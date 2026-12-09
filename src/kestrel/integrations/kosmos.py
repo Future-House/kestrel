@@ -80,6 +80,7 @@ from kestrel.integrations.kosmos_logs import (
     _session_created_at,
     as_id,
     assistant_turn_stopped,
+    build_spend_snapshot,
     child_session_activity_state,
     extract_child_session_ids,
     extract_linked_child_session_ids,
@@ -90,6 +91,7 @@ from kestrel.integrations.kosmos_logs import (
     project_entry_names,
     project_entry_revision_key,
     project_entry_snapshot,
+    summarize_turn_spend,
     unanswered_child_dispatch,
     uuid_or_str,
     verify_child_session_scope,
@@ -1472,6 +1474,10 @@ class KosmosAgentUnderTest:
                     man.get("handoff_continuation")
                     or self._watchdog_state.get("handoff_continuation")
                 ),
+                "turn_spend": (
+                    man.get("turn_spend")
+                    or self._watchdog_state.get("turn_spend")
+                ),
                 "deployment_provenance": self.deployment_provenance(),
                 "api_stage": self.api_stage,
                 "service_uri": self.service_uri,
@@ -1549,9 +1555,82 @@ class KosmosAgentUnderTest:
         self.project_id = str(pid)
         return self.project_id
 
+    def _current_turn_spend_summary(self) -> dict[str, Any]:
+        hc = self._watchdog_state.get("handoff_continuation")
+        dispatches = (
+            hc.get("dispatches")
+            if isinstance(hc, dict) and isinstance(hc.get("dispatches"), list)
+            else None
+        )
+        return summarize_turn_spend(
+            dispatches,
+            self._watchdog_state.get("spend"),
+            final_tokens=self._watchdog_state.get("tokens"),
+        )
+
+    def _capture_pre_nudge_spend(self) -> dict[str, Any]:
+        """Refresh and capture scoped posted spend right before a continuation nudge."""
+        if getattr(self, "usage_query", None) is not None and self.usage_query.execution_id:
+            kids = list(self._watchdog_state.get("project_child_ids") or [])
+            with contextlib.suppress(Exception):
+                self._refresh_usage(kids=kids, force_child_usage=True)
+        return build_spend_snapshot(
+            self._watchdog_state.get("spend"),
+            tokens=self._watchdog_state.get("tokens"),
+        )
+
+    def _capture_pre_nudge_spend_from_state(
+        self,
+        state_path: Path,
+        *,
+        session_id: str,
+        project_id: str,
+    ) -> dict[str, Any]:
+        """Capture scoped posted spend for an out-of-band review dispatch."""
+        latest = read_monitor_state(state_path)
+        fallback_spend = latest.get("spend")
+        fallback_tokens = latest.get("tokens")
+        getter = getattr(self.client, "get_job_event_usage", None)
+        if getter is not None:
+            response = None
+            with contextlib.suppress(Exception):
+                response = getter(uuid_or_str(session_id), execution_type_arg(self.execution_type))
+            if response is not None:
+                kids = [
+                    str(x)
+                    for x in (latest.get("project_child_ids") or [])
+                    if x and str(x) != session_id
+                ]
+                linked = [
+                    str(x)
+                    for x in (latest.get("linked_child_session_ids") or [])
+                    if x and str(x) != session_id
+                ]
+                child_usages: dict[str, Any] = {}
+                child_errors: dict[str, str] = {}
+                for cid in linked:
+                    try:
+                        child_usages[cid] = getter(
+                            uuid_or_str(cid),
+                            execution_type_arg(SESSION_USAGE_TYPE),
+                        )
+                    except Exception as exc:
+                        child_errors[cid] = f"{type(exc).__name__}: {exc}"
+                spend = posted_session_and_project_usd(
+                    response,
+                    session_id=session_id,
+                    project_child_ids=kids,
+                    child_session_ids=linked,
+                    child_session_usages=child_usages,
+                    child_session_errors=child_errors,
+                )
+                return build_spend_snapshot(spend, tokens=_session_tokens(response))
+        return build_spend_snapshot(fallback_spend, tokens=fallback_tokens)
+
     def _save_watchdog_state(self, **fields: Any) -> None:
         if self._watchdog_state and self.complete_log_dir is not None:
             self._watchdog_state.update(fields)
+            self._watchdog_state["turn_spend"] = self._current_turn_spend_summary()
             write_monitor_state(self.complete_log_dir / MONITOR_STATE_NAME, self._watchdog_state)
 
     def _scoped_spend(self, usage: Any, kids: list[str]) -> dict[str, Any]:
@@ -3039,12 +3118,43 @@ class KosmosAgentUnderTest:
                     message=msg,
                 )
 
-            return apply_handoff_review_decision(
+            refreshed_live: dict[str, Any] = {}
+
+            def _capture_spend() -> dict[str, Any]:
+                snap = self._capture_pre_nudge_spend_from_state(
+                    path,
+                    session_id=session_id,
+                    project_id=project_id,
+                )
+                refreshed_live["snap"] = snap
+                return snap
+
+            result = apply_handoff_review_decision(
                 path,
                 decision,
                 recheck=_recheck,
                 send_nudge=_send,
+                capture_pre_nudge_spend=_capture_spend,
             )
+            if result.get("dispatched"):
+                latest = read_monitor_state(path)
+                latest_hc = latest.get("handoff_continuation")
+                latest_disps = (
+                    latest_hc.get("dispatches")
+                    if isinstance(latest_hc, dict) and isinstance(latest_hc.get("dispatches"), list)
+                    else None
+                )
+                final_spend = refreshed_live.get("snap") or latest.get("spend")
+                final_tokens = (
+                    (refreshed_live.get("snap") or {}).get("tokens") or latest.get("tokens")
+                )
+                latest["turn_spend"] = summarize_turn_spend(
+                    latest_disps,
+                    final_spend,
+                    final_tokens=final_tokens,
+                )
+                write_monitor_state(path, latest)
+            return result
         finally:
             self.required_handoff = prev_spec
 
@@ -3097,6 +3207,7 @@ class KosmosAgentUnderTest:
             audit_meta=audit_meta,
             reviews=reviews,
             pending_review_id=pending_review_id,
+            capture_pre_nudge_spend=self._capture_pre_nudge_spend,
         )
         if action == "dispatched":
             self._n_user_sends += 1

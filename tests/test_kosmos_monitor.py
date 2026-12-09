@@ -1229,3 +1229,101 @@ def test_stage_runner_extracts_upstream_handoff_exclusion_ids(tmp_path):
     sess_ids, proj_ids = _upstream_handoff_exclusion_ids({"upstream_stage": hdir})
     assert sess_ids == {upstream_sess}
     assert proj_ids == {upstream_proj}
+
+def test_monitor_reattach_preserves_pre_nudge_spend_and_updates_turn_spend(tmp_path):
+    dest = tmp_path / "reattach-turn-spend"
+    dest.mkdir(parents=True)
+    state_path = dest / MONITOR_STATE_NAME
+    pre_nudge = {
+        "captured_at": "2026-12-08T10:00:00+00:00",
+        "usage_posted": True,
+        "posted_session_usd": 0.50,
+        "posted_project_trajectories_usd": 0.0,
+        "posted_sub_project_children_usd": 0.0,
+        "posted_child_sessions_usd": 0.0,
+        "posted_project_children_usd": 0.0,
+        "posted_total_usd": 0.50,
+        "tokens": {
+            "input_token_count": 1000,
+            "completion_token_count": 200,
+            "subagent_input_token_count": 0,
+            "subagent_completion_token_count": 0,
+        },
+        "child_usage_status": "known",
+        "unposted_child_ids": [],
+        "posted_usd_is_lower_bound": True,
+    }
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "kestrel.kosmos_monitor/v1",
+                "session_id": SESSION,
+                "project_id": PROJECT,
+                "persona_id": "persona-1",
+                "complete_log_dir": str(dest.resolve()),
+                "handoff_continuation": {
+                    "enabled": True,
+                    "completion_gate": "heuristic_idle_proxy",
+                    "provider_completion_verified": False,
+                    "max_nudges": 2,
+                    "settle_seconds": 60.0,
+                    "confirmed_dispatches": 1,
+                    "unknown_outcomes": 0,
+                    "limit_reached": False,
+                    "blocked_reason": None,
+                    "dispatches": [
+                        {
+                            "ordinal": 1,
+                            "trigger_turn_key": "turn-1",
+                            "outcome": "confirmed",
+                            "pre_nudge_spend": pre_nudge,
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _LiveSpendFake(RecordingFake):
+        def get_job_event_usage(self, execution_id, execution_type):
+            return {
+                "execution_id": SESSION,
+                "execution_type": "session",
+                "cost_usd": 1.35,
+                "subagent_cost_usd": 0.0,
+                "input_token_count": 2500,
+                "completion_token_count": 500,
+                "executions": [
+                    {
+                        "execution_id": SESSION,
+                        "execution_type": "session",
+                        "agent": "aries",
+                        "cost_usd": 1.35,
+                    }
+                ],
+            }
+
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            self.task_list_calls.append(
+                {"project_id": project_id, "limit": limit, "offset": offset, **kwargs}
+            )
+            return []
+
+    fake = _LiveSpendFake()
+    clock = Clock()
+    mon = _monitor(fake, dest, clock, observation_timeout_s=1)
+    state = mon.run()
+    manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+
+    assert state["handoff_continuation"]["dispatches"][0]["pre_nudge_spend"] == pre_nudge
+    for doc in (state, manifest):
+        ts = doc["turn_spend"]
+        assert ts["n_turns"] == 2
+        assert ts["n_confirmed_nudges"] == 1
+        assert ts["eventual_consistency_approximate"] is True
+        t1, t2 = ts["turn_spend_deltas"]
+        assert t1["delta_status"] == "known"
+        assert t1["posted_total_usd"] == pytest.approx(0.50)
+        assert t2["delta_status"] == "known"
+        assert t2["posted_total_usd"] == pytest.approx(0.85)

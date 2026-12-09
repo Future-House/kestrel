@@ -2393,5 +2393,323 @@ def test_awaiting_human_unreadable_handoff_does_not_send_spurious_continuation(
     assert len(client.sent) == 1
     assert rec.handoff_path is not None and Path(rec.handoff_path).is_file()
 
+def test_per_turn_spend_zero_nudge_single_turn_run(tmp_path: Path) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock(step_s=1.0)
+    client = _ScriptedKosmosClient(
+        entries=_valid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+    )
+    policy = HandoffContinuationPolicy(message="Finish.", max_nudges=2, settle_seconds=2.0)
+    executor = _make_aut(client, clock, timeout_s=60.0, policy=policy)
+
+    receipt = run_pipeline_stage(
+        pkg,
+        "extract",
+        output_dir=tmp_path / "run-zero-nudge",
+        params={"CASE_ID": "zero-nudge"},
+        executor=executor,
+        handoff_source_name="stage_handoff.json",
+        handoff_continuation=policy,
+    )
+
+    assert receipt.status == "completed"
+    assert len(client.sent) == 1
+    log_dir = tmp_path / "run-zero-nudge" / "extract" / "log"
+    for filename in ("monitor.json", "manifest.json"):
+        doc = json.loads((log_dir / filename).read_text(encoding="utf-8"))
+        ts = doc["turn_spend"]
+        assert ts["n_turns"] == 1
+        assert ts["n_confirmed_nudges"] == 0
+        assert ts["eventual_consistency_approximate"] is True
+        assert ts["posted_usd_is_lower_bound"] is True
+        assert "eventually consistent" in ts["note"]
+        assert len(ts["turn_spend_snapshots"]) == 1
+        assert ts["turn_spend_snapshots"][0]["boundary"] == "final"
+        assert ts["turn_spend_snapshots"][0]["spend"]["posted_total_usd"] == pytest.approx(0.5)
+        assert len(ts["turn_spend_deltas"]) == 1
+        t1 = ts["turn_spend_deltas"][0]
+        assert t1["turn"] == 1
+        assert t1["start_boundary"] == "session_start"
+        assert t1["end_boundary"] == "final"
+        assert t1["nudge_ordinal"] is None
+        assert t1["delta_status"] == "known"
+        assert t1["delta_reason"] is None
+        assert t1["posted_session_usd"] == pytest.approx(0.5)
+        assert t1["posted_total_usd"] == pytest.approx(0.5)
 
 
+def test_per_turn_spend_multi_nudge_parent_and_child_incremental(tmp_path: Path) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock(step_s=1.0)
+    child_sess = "33333333-3333-4333-8333-333333333333"
+    traj_id = "44444444-4444-4444-8444-444444444444"
+
+    class _IncrementalSpendClient(_ScriptedKosmosClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.turn = 1
+
+        def list_sessions(self, **kwargs: Any) -> list[dict[str, Any]]:
+            if self.turn >= 2:
+                return [{"session_id": child_sess, "project_id": self.project_id}]
+            return []
+
+        def get_job_event_usage(self, execution_id: Any, execution_type: Any) -> dict[str, Any]:
+            if str(execution_id) == child_sess:
+                child_cost = 0.40 if self.turn == 2 else 0.70
+                return {
+                    "execution_id": child_sess,
+                    "execution_type": "session",
+                    "cost_usd": child_cost,
+                    "subagent_cost_usd": 0.0,
+                    "input_token_count": 300 * self.turn,
+                    "completion_token_count": 60 * self.turn,
+                    "executions": [
+                        {
+                            "execution_id": child_sess,
+                            "execution_type": "session",
+                            "agent": "aries",
+                            "cost_usd": child_cost,
+                        }
+                    ],
+                }
+            parent_cost = {1: 0.50, 2: 0.90, 3: 1.20}[self.turn]
+            return {
+                "execution_id": self.session_id,
+                "execution_type": "session",
+                "cost_usd": parent_cost,
+                "subagent_cost_usd": 0.25,
+                "input_token_count": 1000 * self.turn,
+                "completion_token_count": 200 * self.turn,
+                "executions": [
+                    {
+                        "execution_id": self.session_id,
+                        "execution_type": "session",
+                        "agent": "aries",
+                        "cost_usd": parent_cost,
+                    },
+                    {
+                        "execution_id": traj_id,
+                        "execution_type": "trajectory",
+                        "agent": "data_analysis",
+                        "cost_usd": 0.25,
+                    },
+                ],
+            }
+
+    def on_send(c: _ScriptedKosmosClient, send_n: int, _kw: dict[str, Any]) -> None:
+        assert isinstance(c, _IncrementalSpendClient)
+        if send_n == 2:
+            c.turn = 2
+            c.messages.append(
+                {
+                    "role": "assistant",
+                    "content": f"spawned chat:{child_sess}",
+                    "message_id": "m-2",
+                }
+            )
+        elif send_n == 3:
+            c.turn = 3
+            c.messages.append(
+                {"role": "assistant", "content": "uploaded final", "message_id": "m-3"}
+            )
+            c.entries = _valid_entries()
+
+    client = _IncrementalSpendClient(
+        entries=_invalid_entries(),
+        tasks=[{"id": traj_id, "project_id": "proj-001", "status": "success"}],
+        on_send=on_send,
+    )
+    policy = HandoffContinuationPolicy(message="Finish handoff.", max_nudges=2, settle_seconds=2.0)
+    executor = _make_aut(client, clock, timeout_s=60.0, policy=policy)
+
+    receipt = run_pipeline_stage(
+        pkg,
+        "extract",
+        output_dir=tmp_path / "run-multi-nudge",
+        params={"CASE_ID": "multi-nudge"},
+        executor=executor,
+        handoff_source_name="stage_handoff.json",
+        handoff_continuation=policy,
+    )
+
+    assert receipt.status == "completed"
+    assert len(client.sent) == 3
+    log_dir = tmp_path / "run-multi-nudge" / "extract" / "log"
+    monitor = json.loads((log_dir / "monitor.json").read_text(encoding="utf-8"))
+    manifest = json.loads((log_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    dispatches = monitor["handoff_continuation"]["dispatches"]
+    assert len(dispatches) == 2
+    for idx, expected_total in enumerate((0.75, 1.55), start=1):
+        snap = dispatches[idx - 1]["pre_nudge_spend"]
+        assert snap["usage_posted"] is True
+        assert snap["posted_total_usd"] == pytest.approx(expected_total)
+        assert snap["child_usage_status"] == "known"
+        assert snap["unposted_child_ids"] == []
+        assert snap["captured_at"]
+        assert snap["tokens"]["input_token_count"] == 1000 * idx
+
+    for doc in (monitor, manifest):
+        ts = doc["turn_spend"]
+        assert ts["n_turns"] == 3
+        assert ts["n_confirmed_nudges"] == 2
+        assert ts["eventual_consistency_approximate"] is True
+        assert ts["posted_usd_is_lower_bound"] is True
+        assert [s["boundary"] for s in ts["turn_spend_snapshots"]] == [
+            "pre_nudge_1",
+            "pre_nudge_2",
+            "final",
+        ]
+        t1, t2, t3 = ts["turn_spend_deltas"]
+        assert t1["delta_status"] == "known"
+        assert t1["posted_session_usd"] == pytest.approx(0.50)
+        assert t1["posted_project_trajectories_usd"] == pytest.approx(0.25)
+        assert t1["posted_child_sessions_usd"] == pytest.approx(0.0)
+        assert t1["posted_total_usd"] == pytest.approx(0.75)
+
+        assert t2["delta_status"] == "known"
+        assert t2["start_boundary"] == "pre_nudge_1"
+        assert t2["end_boundary"] == "pre_nudge_2"
+        assert t2["posted_session_usd"] == pytest.approx(0.40)
+        assert t2["posted_project_trajectories_usd"] == pytest.approx(0.0)
+        assert t2["posted_child_sessions_usd"] == pytest.approx(0.40)
+        assert t2["posted_total_usd"] == pytest.approx(0.80)
+
+        assert t3["delta_status"] == "known"
+        assert t3["start_boundary"] == "pre_nudge_2"
+        assert t3["end_boundary"] == "final"
+        assert t3["posted_session_usd"] == pytest.approx(0.30)
+        assert t3["posted_child_sessions_usd"] == pytest.approx(0.30)
+        assert t3["posted_total_usd"] == pytest.approx(0.60)
+
+
+def test_per_turn_spend_unposted_boundary_never_coerced_to_zero(tmp_path: Path) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock(step_s=1.0)
+
+    class _LatePostingClient(_ScriptedKosmosClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.usage_ready = False
+
+        def get_job_event_usage(self, execution_id: Any, execution_type: Any) -> dict[str, Any]:
+            if not self.usage_ready:
+                return {
+                    "execution_id": self.session_id,
+                    "execution_type": "session",
+                    "cost_usd": None,
+                    "subagent_cost_usd": None,
+                    "executions": [],
+                }
+            return super().get_job_event_usage(execution_id, execution_type)
+
+    def on_send(c: _ScriptedKosmosClient, send_n: int, _kw: dict[str, Any]) -> None:
+        assert isinstance(c, _LatePostingClient)
+        if send_n == 2:
+            c.usage_ready = True
+            c.messages.append({"role": "assistant", "content": "done", "message_id": "m-2"})
+            c.entries = _valid_entries()
+
+    client = _LatePostingClient(
+        entries=_invalid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+        on_send=on_send,
+    )
+    policy = HandoffContinuationPolicy(message="Finish.", max_nudges=1, settle_seconds=2.0)
+    executor = _make_aut(client, clock, timeout_s=60.0, policy=policy)
+
+    receipt = run_pipeline_stage(
+        pkg,
+        "extract",
+        output_dir=tmp_path / "run-late-usage",
+        params={"CASE_ID": "late-usage"},
+        executor=executor,
+        handoff_source_name="stage_handoff.json",
+        handoff_continuation=policy,
+    )
+
+    assert receipt.status == "completed"
+    log_dir = tmp_path / "run-late-usage" / "extract" / "log"
+    monitor = json.loads((log_dir / "monitor.json").read_text(encoding="utf-8"))
+    pre = monitor["handoff_continuation"]["dispatches"][0]["pre_nudge_spend"]
+    assert pre["usage_posted"] is False
+    assert pre["posted_total_usd"] is None
+    assert pre["posted_session_usd"] is None
+
+    t1, t2 = monitor["turn_spend"]["turn_spend_deltas"]
+    assert t1["delta_status"] == "unknown"
+    assert t1["delta_reason"] == "unposted_end_spend"
+    assert t1["posted_total_usd"] is None
+    assert t2["delta_status"] == "unknown"
+    assert t2["delta_reason"] == "unposted_start_spend"
+    assert t2["posted_total_usd"] is None
+
+
+def test_summarize_turn_spend_handles_non_monotonic_and_legacy_dispatches() -> None:
+    from kestrel.integrations.kosmos_logs import build_spend_snapshot, summarize_turn_spend
+
+    snap_high = build_spend_snapshot(
+        {
+            "usage_posted": True,
+            "posted_session_usd": 1.0,
+            "posted_project_trajectories_usd": 0.4,
+            "posted_sub_project_children_usd": 0.0,
+            "posted_child_sessions_usd": 0.0,
+            "posted_project_children_usd": 0.4,
+            "posted_total_usd": 1.4,
+            "child_usage_status": "known",
+            "unposted_child_ids": [],
+        },
+        captured_at="2026-12-08T10:00:00+00:00",
+    )
+    final_lower = {
+        "usage_posted": True,
+        "posted_session_usd": 0.8,
+        "posted_project_trajectories_usd": 0.4,
+        "posted_sub_project_children_usd": 0.0,
+        "posted_child_sessions_usd": 0.0,
+        "posted_project_children_usd": 0.4,
+        "posted_total_usd": 1.2,
+        "child_usage_status": "known",
+        "unposted_child_ids": [],
+    }
+    dispatches = [
+        {
+            "ordinal": 1,
+            "outcome": "confirmed",
+            "trigger_turn_key": "t1",
+            "pre_nudge_spend": snap_high,
+        },
+        {
+            "ordinal": 2,
+            "outcome": "failed",
+            "trigger_turn_key": "t2",
+            "pre_nudge_spend": snap_high,
+        },
+    ]
+    summary = summarize_turn_spend(dispatches, final_lower)
+    assert summary["n_confirmed_nudges"] == 1
+    assert summary["n_turns"] == 2
+    t1, t2 = summary["turn_spend_deltas"]
+    assert t1["delta_status"] == "known"
+    assert t1["posted_total_usd"] == pytest.approx(1.4)
+    assert t2["delta_status"] == "unknown"
+    assert t2["delta_reason"] == "non_monotonic_spend"
+    assert t2["posted_total_usd"] is None
+    assert t2["posted_session_usd"] is None
+    assert set(t2["non_monotonic_fields"]) == {"posted_session_usd", "posted_total_usd"}
+
+    # Legacy dispatch without pre_nudge_spend stays backward-compatible.
+    legacy = summarize_turn_spend(
+        [{"ordinal": 1, "outcome": "confirmed", "trigger_turn_key": "t1"}],
+        final_lower,
+    )
+    lt1, lt2 = legacy["turn_spend_deltas"]
+    assert lt1["delta_status"] == "unknown"
+    assert lt1["delta_reason"] == "missing_end_snapshot"
+    assert lt1["posted_total_usd"] is None
+    assert lt2["delta_status"] == "unknown"
+    assert lt2["delta_reason"] == "missing_start_snapshot"
+    assert lt2["posted_total_usd"] is None

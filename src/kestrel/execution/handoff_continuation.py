@@ -633,6 +633,7 @@ def dispatch_handoff_nudge(
     audit_meta: Mapping[str, Any] | None = None,
     reviews: list[dict[str, Any]] | None = None,
     pending_review_id: str | None = None,
+    capture_pre_nudge_spend: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> NudgeDispatchAction:
     """Lock, persist intent, and send at most one bounded nudge for a finished/idle turn.
 
@@ -689,6 +690,7 @@ def dispatch_handoff_nudge(
             save_snapshot(_snap(limit_reached=True, blocked_reason="max_nudges_reached"))
             return "limit_reached"
 
+        pre_nudge_spend = capture_pre_nudge_spend() if callable(capture_pre_nudge_spend) else None
         entry: dict[str, Any] = {
             "ordinal": confirmed + 1,
             "trigger_turn_key": assessment.turn_key,
@@ -701,6 +703,8 @@ def dispatch_handoff_nudge(
             "dispatch_status": None,
             "error": None,
         }
+        if isinstance(pre_nudge_spend, Mapping):
+            entry["pre_nudge_spend"] = _json_safe(dict(pre_nudge_spend))
         if audit_meta:
             for key, value in audit_meta.items():
                 if key not in entry:
@@ -902,6 +906,7 @@ def apply_handoff_review_decision(
     *,
     recheck: Callable[[], tuple[TurnIdleAssessment, HandoffCheckResult, str]] | None = None,
     send_nudge: Callable[[str], tuple[NudgeSendOutcome, str | None, str | None]] | None = None,
+    capture_pre_nudge_spend: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Apply an explicit human operator decision with live rechecks and locked dispatch.
 
@@ -1103,6 +1108,7 @@ def apply_handoff_review_decision(
         },
         reviews=updated_reviews,
         pending_review_id=review_id,
+        capture_pre_nudge_spend=capture_pre_nudge_spend,
     )
     final_state = _load_state_json(path)
     _, final_review = _select_review(final_state["handoff_continuation"], review_id=review_id)

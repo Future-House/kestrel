@@ -16,6 +16,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -400,6 +401,234 @@ def posted_session_and_project_usd(
             "subagent_* is excluded; trajectories and linked child sessions are deduplicated "
             "by execution_id."
         ),
+    }
+
+
+_SPEND_USD_FIELDS: tuple[str, ...] = (
+    "posted_session_usd",
+    "posted_project_trajectories_usd",
+    "posted_sub_project_children_usd",
+    "posted_child_sessions_usd",
+    "posted_project_children_usd",
+    "posted_total_usd",
+)
+_TOKEN_FIELDS: tuple[str, ...] = (
+    "input_token_count",
+    "completion_token_count",
+    "subagent_input_token_count",
+    "subagent_completion_token_count",
+)
+TURN_SPEND_EVENTUAL_CONSISTENCY_NOTE = (
+    "Edison get_job_event_usage is eventually consistent: late-posting Turn-k events "
+    "can land after Turn k+1 starts, so per-turn deltas are approximate posted-spend "
+    "snapshots (lower bounds), not provider-invoiced turn ledgers."
+)
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if isfinite(f) else None
+
+
+def _session_tokens_from_usage(usage: Any) -> dict[str, Any]:
+    return {name: _field(usage, name) for name in _TOKEN_FIELDS}
+
+
+def build_spend_snapshot(
+    spend: Mapping[str, Any] | None,
+    *,
+    tokens: Mapping[str, Any] | None = None,
+    captured_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a canonical scoped posted-spend snapshot at a turn boundary or exit."""
+    posted = bool(spend.get("usage_posted")) if isinstance(spend, Mapping) else False
+    snap: dict[str, Any] = {
+        "captured_at": captured_at or datetime.now(UTC).isoformat(),
+        "usage_posted": posted,
+    }
+    for field in _SPEND_USD_FIELDS:
+        snap[field] = (
+            _finite_float(spend.get(field)) if (posted and isinstance(spend, Mapping)) else None
+        )
+    snap["tokens"] = (
+        {name: tokens.get(name) for name in _TOKEN_FIELDS}
+        if isinstance(tokens, Mapping)
+        else {name: None for name in _TOKEN_FIELDS}
+    )
+    snap["child_usage_status"] = (
+        str(spend.get("child_usage_status"))
+        if (isinstance(spend, Mapping) and spend.get("child_usage_status"))
+        else "unknown"
+    )
+    snap["unposted_child_ids"] = (
+        [str(x) for x in (spend.get("unposted_child_ids") or [])]
+        if isinstance(spend, Mapping)
+        else []
+    )
+    snap["posted_usd_is_lower_bound"] = True
+    return snap
+
+
+def _normalize_boundary_snapshot(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    tokens = raw.get("tokens")
+    captured_at = raw.get("captured_at")
+    return build_spend_snapshot(
+        raw,
+        tokens=tokens if isinstance(tokens, Mapping) else None,
+        captured_at=str(captured_at) if captured_at else None,
+    )
+
+
+def summarize_turn_spend(
+    dispatches: Sequence[Mapping[str, Any]] | None,
+    final_spend: Mapping[str, Any] | None,
+    *,
+    final_tokens: Mapping[str, Any] | None = None,
+    final_captured_at: str | None = None,
+) -> dict[str, Any]:
+    """Derive per-turn posted-spend snapshots and deltas from pre-nudge and final spend.
+
+    Only confirmed dispatches (``outcome == "confirmed"``) partition turns:
+    - 0 nudges: Turn 1 covers ``session_start`` -> ``final``.
+    - M nudges: Turn 1 covers ``session_start`` -> ``pre_nudge_1``, Turn k covers
+      ``pre_nudge_{k-1}`` -> ``pre_nudge_k``, and Turn M+1 covers ``pre_nudge_M`` -> ``final``.
+    Missing, unposted, or non-monotonic endpoints are marked null/unknown rather than
+    coerced or clamped to 0.0.
+    """
+    confirmed = [
+        d for d in (dispatches or ()) if isinstance(d, Mapping) and d.get("outcome") == "confirmed"
+    ]
+    snapshots: list[dict[str, Any]] = []
+    for idx, dispatch in enumerate(confirmed, start=1):
+        raw_ordinal = dispatch.get("ordinal")
+        ordinal = (
+            raw_ordinal
+            if isinstance(raw_ordinal, int) and not isinstance(raw_ordinal, bool)
+            else idx
+        )
+        snapshots.append(
+            {
+                "boundary": f"pre_nudge_{ordinal}",
+                "turn": idx,
+                "nudge_ordinal": ordinal,
+                "trigger_turn_key": dispatch.get("trigger_turn_key"),
+                "spend": _normalize_boundary_snapshot(dispatch.get("pre_nudge_spend")),
+            }
+        )
+    final_snap = build_spend_snapshot(
+        final_spend,
+        tokens=final_tokens,
+        captured_at=final_captured_at,
+    )
+    snapshots.append(
+        {
+            "boundary": "final",
+            "turn": len(confirmed) + 1,
+            "nudge_ordinal": None,
+            "trigger_turn_key": None,
+            "spend": final_snap,
+        }
+    )
+
+    deltas: list[dict[str, Any]] = []
+    for i, end_entry in enumerate(snapshots):
+        turn_num = i + 1
+        end_boundary = end_entry["boundary"]
+        end_snap = end_entry["spend"]
+        nudge_ordinal = end_entry["nudge_ordinal"]
+        usd_deltas: dict[str, float | None] = {field: None for field in _SPEND_USD_FIELDS}
+        non_monotonic: list[str] = []
+        child_status = "unknown"
+
+        if i == 0:
+            start_boundary = "session_start"
+            if end_snap is None:
+                delta_status, delta_reason = "unknown", "missing_end_snapshot"
+            elif not end_snap.get("usage_posted"):
+                delta_status, delta_reason = "unknown", "unposted_end_spend"
+            else:
+                for field in _SPEND_USD_FIELDS:
+                    ev = _finite_float(end_snap.get(field))
+                    if ev is None:
+                        usd_deltas[field] = None
+                    elif ev < 0.0:
+                        usd_deltas[field] = None
+                        non_monotonic.append(field)
+                    else:
+                        usd_deltas[field] = round(ev, 10)
+                child_status = (
+                    "known" if end_snap.get("child_usage_status") == "known" else "unknown"
+                )
+                if non_monotonic:
+                    delta_status, delta_reason = "unknown", "non_monotonic_spend"
+                elif usd_deltas["posted_total_usd"] is None:
+                    delta_status, delta_reason = "unknown", "missing_total_spend"
+                else:
+                    delta_status, delta_reason = "known", None
+        else:
+            start_entry = snapshots[i - 1]
+            start_boundary = start_entry["boundary"]
+            start_snap = start_entry["spend"]
+            if start_snap is None:
+                delta_status, delta_reason = "unknown", "missing_start_snapshot"
+            elif end_snap is None:
+                delta_status, delta_reason = "unknown", "missing_end_snapshot"
+            elif not start_snap.get("usage_posted"):
+                delta_status, delta_reason = "unknown", "unposted_start_spend"
+            elif not end_snap.get("usage_posted"):
+                delta_status, delta_reason = "unknown", "unposted_end_spend"
+            else:
+                for field in _SPEND_USD_FIELDS:
+                    sv = _finite_float(start_snap.get(field))
+                    ev = _finite_float(end_snap.get(field))
+                    if sv is None or ev is None:
+                        usd_deltas[field] = None
+                    elif ev < sv:
+                        usd_deltas[field] = None
+                        non_monotonic.append(field)
+                    else:
+                        usd_deltas[field] = round(ev - sv, 10)
+                child_status = (
+                    "known"
+                    if (
+                        start_snap.get("child_usage_status") == "known"
+                        and end_snap.get("child_usage_status") == "known"
+                    )
+                    else "unknown"
+                )
+                if non_monotonic:
+                    delta_status, delta_reason = "unknown", "non_monotonic_spend"
+                elif usd_deltas["posted_total_usd"] is None:
+                    delta_status, delta_reason = "unknown", "missing_total_spend"
+                else:
+                    delta_status, delta_reason = "known", None
+
+        deltas.append(
+            {
+                "turn": turn_num,
+                "start_boundary": start_boundary,
+                "end_boundary": end_boundary,
+                "nudge_ordinal": nudge_ordinal,
+                "delta_status": delta_status,
+                "delta_reason": delta_reason,
+                "child_usage_status": child_status,
+                "non_monotonic_fields": non_monotonic,
+                **usd_deltas,
+            }
+        )
+
+    return {
+        "n_turns": len(snapshots),
+        "n_confirmed_nudges": len(confirmed),
+        "eventual_consistency_approximate": True,
+        "posted_usd_is_lower_bound": True,
+        "note": TURN_SPEND_EVENTUAL_CONSISTENCY_NOTE,
+        "turn_spend_snapshots": snapshots,
+        "turn_spend_deltas": deltas,
     }
 
 
@@ -2437,6 +2666,18 @@ def harvest_kosmos_session(
         ),
     }
 
+    hc_extra = (extra_manifest or {}).get("handoff_continuation")
+    hc_dispatches = (
+        hc_extra.get("dispatches")
+        if isinstance(hc_extra, Mapping) and isinstance(hc_extra.get("dispatches"), list)
+        else None
+    )
+    turn_spend = summarize_turn_spend(
+        hc_dispatches,
+        spend,
+        final_tokens=_session_tokens_from_usage(usage),
+    )
+
     manifest = {
         "run_id": run_id,
         "session_id": session_id,
@@ -2498,6 +2739,7 @@ def harvest_kosmos_session(
                 for r in exec_rows
             ],
         },
+        "turn_spend": turn_spend,
         "tool_name_counts": tool_name_counts(conv),
         "file_name_prefixes": pref_out,
         "byte_sizes": byte_sizes,

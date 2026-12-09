@@ -40,6 +40,7 @@ from kestrel.integrations.kosmos_logs import (
     http_status,
     list_project_sessions,
     list_project_tasks,
+    summarize_turn_spend,
     unanswered_child_dispatch,
     uuid_or_str,
     verify_child_session_scope,
@@ -406,9 +407,13 @@ class KosmosMonitor:
 
     def harvest(self) -> dict[str, Any]:
         previous = self.last_manifest or {}
+        hc = (self.last_state or {}).get("handoff_continuation") or previous.get(
+            "handoff_continuation"
+        )
         extra = {
             **{k: previous[k] for k in ("send", "span_addendum_sent", "continue_sent")
                if k in previous},
+            **({"handoff_continuation": hc} if hc is not None else {}),
             "monitor": True,
             "stop_reason": (self.last_state or {}).get("stop_reason"),
             "stop_requested": self.stop_requested,
@@ -577,6 +582,18 @@ class KosmosMonitor:
                     state.get("segment_elapsed_s") or 0.0,
                     (self._now() - launched).total_seconds(),
                 )
+        hc = state.get("handoff_continuation")
+        dispatches = (
+            hc.get("dispatches")
+            if isinstance(hc, dict) and isinstance(hc.get("dispatches"), list)
+            else None
+        )
+        state["turn_spend"] = summarize_turn_spend(
+            dispatches,
+            spend,
+            final_tokens=state["tokens"],
+            final_captured_at=state["polled_at"],
+        )
         write_monitor_state(self.state_path, state)
         self.last_state = state
         return state

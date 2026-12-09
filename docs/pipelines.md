@@ -324,8 +324,24 @@ execution with missing or unposted usage is listed in `cost_usd.unposted_child_i
 
 If any worker/conversation/artifact read is active, unknown, or errored, Kestrel sends nothing.
 Before calling `send_chat_message`, Kestrel acquires a per-log `.nudge-dispatch` lock, re-reads
-`monitor.json`, and persists the dispatch intent (`outcome: "pending"`). Confirmed dispatches
-(`confirmed_dispatches`) are counted separately from unknown outcomes (`unknown_outcomes`). If a
+`monitor.json`, captures the current scoped spend snapshot onto the dispatch record
+(`handoff_continuation.dispatches[].pre_nudge_spend`, containing `posted_session_usd`,
+`posted_project_trajectories_usd`, `posted_sub_project_children_usd`,
+`posted_child_sessions_usd`, `posted_project_children_usd`, `posted_total_usd`, `usage_posted`,
+`tokens`, `child_usage_status`, `unposted_child_ids`, and `captured_at`), and persists the
+dispatch intent (`outcome: "pending"`). Both `monitor.json` and `manifest.json` derive a
+`turn_spend` summary (`n_turns`, `n_confirmed_nudges`, `eventual_consistency_approximate: true`,
+`posted_usd_is_lower_bound: true`, `note`, `turn_spend_snapshots`, and `turn_spend_deltas`)
+covering Turn 1 (`session_start` to `pre_nudge_1`, or to `final` when 0 nudges were confirmed),
+Turn `k` (`pre_nudge_{k-1}` to `pre_nudge_k`), and the final turn (last `pre_nudge_*` to `final`).
+Unposted, missing, or non-monotonic endpoints are recorded as `null` (`delta_status: "unknown"`,
+with `delta_reason` and `non_monotonic_fields`) rather than coerced or clamped to `0.0`. Because
+Edison `get_job_event_usage` is eventually consistent, late-posting Turn-`k` events can land after
+Turn `k+1` starts; per-turn deltas are approximate posted-spend snapshots (lower bounds), not
+provider-invoiced turn ledgers. Passive `kestrel kosmos monitor` reattachment preserves prior
+`pre_nudge_spend` records in `monitor.json` and updates `turn_spend` on each poll and harvest.
+Confirmed dispatches (`confirmed_dispatches`) are counted separately from unknown outcomes
+(`unknown_outcomes`). If a
 dispatch response is lost or a prior dispatch outcome is unknown, Kestrel refuses to resend
 automatically and exits `incomplete`. Reaching `max_nudges` without a valid handoff records a
 terminal `incomplete` receipt (`observation_exit_reason: "handoff_nudge_limit_reached"`).
