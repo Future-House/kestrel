@@ -320,6 +320,51 @@ def _usage_scalars(
     return cost_usd, inp, out, tot
 
 
+_MAX_UPSTREAM_JSON_INSPECT_BYTES = 262_144
+
+
+def _upstream_handoff_exclusion_ids(
+    handoff_dirs: Mapping[str, Path],
+) -> tuple[set[str], set[str]]:
+    """Collect upstream session and project IDs from frozen handoff manifests/JSON outputs."""
+    session_ids: set[str] = set()
+    project_ids: set[str] = set()
+
+    def _note_mapping(mapping: Mapping[str, Any]) -> None:
+        raw_sid = mapping.get("session_id")
+        if isinstance(raw_sid, str) and raw_sid.strip():
+            session_ids.add(raw_sid.strip().lower())
+        raw_pid = mapping.get("project_id")
+        if isinstance(raw_pid, str) and raw_pid.strip():
+            project_ids.add(raw_pid.strip().lower())
+
+    for hdir in handoff_dirs.values():
+        handoff_path = hdir / HANDOFF_FILENAME
+        if not handoff_path.is_file():
+            continue
+        try:
+            manifest = load_handoff(handoff_path)
+        except Exception:
+            continue
+        _note_mapping(manifest.extra)
+        for out in manifest.outputs:
+            rel = out.path or out.name
+            if not rel:
+                continue
+            out_path = hdir / rel
+            if out_path.suffix.lower() != ".json" or not out_path.is_file():
+                continue
+            try:
+                if out_path.stat().st_size > _MAX_UPSTREAM_JSON_INSPECT_BYTES:
+                    continue
+                payload = json.loads(out_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                _note_mapping(payload)
+    return session_ids, project_ids
+
+
 def _agent_provenance(
     agent: AgentUnderTest,
     response: AgentResponse | None,
@@ -533,6 +578,7 @@ def run_pipeline_stage(
         handoffs=handoff_dirs,
         extra_inputs=extra_inputs,
     )
+    upstream_session_ids, upstream_project_ids = _upstream_handoff_exclusion_ids(handoff_dirs)
     upstream_digests = stage_task.upstream_handoffs
 
     out_root = Path(output_dir).resolve()
@@ -774,8 +820,14 @@ def run_pipeline_stage(
                     raise PipelineError(f"Kosmos launch receipt already exists: {launch}") from exc
         try:
             if isinstance(resolved, KosmosAgentUnderTest):
-                response = resolved.run(stage_task.task, stage_binding=stage_binding,
-                                        resume_state=saved, continuation=continuation)
+                response = resolved.run(
+                    stage_task.task,
+                    stage_binding=stage_binding,
+                    resume_state=saved,
+                    continuation=continuation,
+                    exclude_child_session_ids=upstream_session_ids,
+                    exclude_project_ids=upstream_project_ids,
+                )
             else:
                 response = _call_agent(resolved, stage_task)
         except AgentIncomplete as exc:

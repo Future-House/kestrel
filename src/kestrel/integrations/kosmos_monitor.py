@@ -10,6 +10,7 @@ claim is ``unknown_still_claimed``, never complete.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import signal
 import time
@@ -19,23 +20,29 @@ from pathlib import Path
 from typing import Any
 
 from kestrel.api.files import atomic_write_text
+from kestrel.execution.splice_freeze import verify_stage_handoff
 from kestrel.integrations.edison import _status
 from kestrel.integrations.edison_usage import execution_type_arg
 from kestrel.integrations.kosmos_logs import (
+    _WORKER_TERMINAL,
     SESSION_USAGE_TYPE,
     _field,
     _messages,
+    _norm_session_id,
     _payload_project_id,
     _row_session_id,
     _row_task_id,
-    as_id,
+    _session_created_at,
     dump_jsonable,
+    extract_child_session_ids,
     extract_linked_child_session_ids,
     harvest_kosmos_session,
     http_status,
     list_project_sessions,
     list_project_tasks,
+    unanswered_child_dispatch,
     uuid_or_str,
+    verify_child_session_scope,
 )
 from kestrel.integrations.kosmos_logs import (
     posted_session_and_project_usd as posted_session_and_project_usd,
@@ -54,7 +61,7 @@ POLL_OPS = frozenset(
         "get_tasks",
     }
 )
-OPTIONAL_POLL_OPS = frozenset({"list_sessions"})
+OPTIONAL_POLL_OPS = frozenset({"list_sessions", "get_session"})
 
 
 def _utc_now() -> datetime:
@@ -191,6 +198,9 @@ class KosmosMonitor:
         execution_type: Any = SESSION_USAGE_TYPE,
         child_usage_poll_interval_s: float = 30.0,
         child_usage_max_per_poll: int = 8,
+        max_signed_url_bytes: int | None = None,
+        max_total_signed_url_bytes: int | None = None,
+        signed_url_opener: Any = None,
         sleep: Any = None,
         now: Any = None,
     ):
@@ -224,9 +234,22 @@ class KosmosMonitor:
         self.child_usage_poll_interval_s = max(0.0, float(child_usage_poll_interval_s))
         self.child_usage_max_per_poll = max(1, int(child_usage_max_per_poll))
         self._linked_child_session_ids: list[str] = []
+        self._child_session_statuses: dict[str, str] = {}
+        self._child_session_error: str | None = None
+        self._pending_loaded_child_session_ids: list[str] = []
+        self._sub_project_ids: set[str] = set()
+        self._excluded_child_session_reasons: dict[str, str] = {}
+        self._child_session_verification_cache: dict[str, dict[str, Any]] = {}
+        self._parent_created_at: datetime | None = None
+        self._parent_session_checked: bool = False
         self._child_session_usage: dict[str, Any] = {}
         self._child_session_usage_polled_at: dict[str, float] = {}
         self._child_session_usage_errors: dict[str, str] = {}
+        self._max_signed_url_bytes = max_signed_url_bytes
+        self._max_total_signed_url_bytes = max_total_signed_url_bytes
+        self._signed_url_opener = signed_url_opener
+        self._handoff_complete = False
+        self._verified_handoff: dict[str, Any] | None = None
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> KosmosMonitor:
@@ -262,6 +285,8 @@ class KosmosMonitor:
         self.wall_started_at = self._now()
         timeout = self.observation_timeout_s
         self._poll_snapshot = {}
+        self._handoff_complete = False
+        self._verified_handoff = None
         phase = "wait"
         harvest_partial = bool((self.last_state or {}).get("harvest_partial"))
 
@@ -304,6 +329,9 @@ class KosmosMonitor:
                     self.harvest()
                     harvest_partial = False
                     phase = "wait"
+                    if self._check_stage_handoff_complete(snapshot):
+                        exit_reason = "handoff_complete"
+                        break
                     self._sleep(min(self.poll_interval_s, remaining()))
             except _MonitorDeadline:
                 exit_reason = "observation_timeout"
@@ -364,6 +392,12 @@ class KosmosMonitor:
             "project_task_error": task_err,
             "project_child_ids": child_ids,
             "linked_child_session_ids": list(self._linked_child_session_ids),
+            "child_session_statuses": dict(self._child_session_statuses),
+            "child_session_error": self._child_session_error,
+            "excluded_child_session_ids": sorted(self._excluded_child_session_reasons),
+            "child_session_scope_rejections": dict(
+                sorted(self._excluded_child_session_reasons.items())
+            ),
             "project_task_statuses": statuses,
             "spend": spend,
             "poll_ops": list(self._poll_log),
@@ -381,6 +415,24 @@ class KosmosMonitor:
             "stop_confirmed": False,
             "kosmos_complete": False,
         }
+        harvest_kw: dict[str, Any] = {}
+        if self._max_signed_url_bytes is not None:
+            harvest_kw["max_signed_url_bytes"] = self._max_signed_url_bytes
+        if self._max_total_signed_url_bytes is not None:
+            harvest_kw["max_total_signed_url_bytes"] = self._max_total_signed_url_bytes
+        if self._signed_url_opener is not None:
+            harvest_kw["signed_url_opener"] = self._signed_url_opener
+        stage_binding = (self.last_state or {}).get("stage_binding")
+        if isinstance(stage_binding, dict):
+            source_name = stage_binding.get("handoff_source_name")
+            req_outputs = (
+                stage_binding.get("required_outputs") or stage_binding.get("handoff_files")
+            )
+            if isinstance(source_name, str) and source_name.strip() and req_outputs:
+                harvest_kw["signed_url_names"] = {
+                    source_name.strip(),
+                    *(str(n).strip() for n in req_outputs if isinstance(n, str) and n.strip()),
+                }
         self.last_manifest = harvest_kosmos_session(
             self.client,
             self.dest,
@@ -394,8 +446,50 @@ class KosmosMonitor:
             linked_child_session_ids=list(self._linked_child_session_ids),
             child_session_usages=dict(self._child_session_usage),
             extra_manifest=extra,
+            **harvest_kw,
         )
         return self.last_manifest
+
+    def _check_stage_handoff_complete(self, snapshot: dict[str, Any]) -> bool:
+        """Return True when stage_binding handoff + companions are verified and session is idle."""
+        stage_binding = (self.last_state or {}).get("stage_binding")
+        if not isinstance(stage_binding, dict):
+            return False
+        if not stage_binding.get("handoff_source_name"):
+            return False
+        if snapshot.get("project_task_error") is not None:
+            return False
+        statuses = snapshot.get("project_task_statuses") or {}
+        if any(s not in _WORKER_TERMINAL for s in statuses.values()):
+            return False
+        if snapshot.get("child_session_error") is not None:
+            return False
+        child_statuses = snapshot.get("child_session_statuses") or {}
+        if any(s and s not in _WORKER_TERMINAL for s in child_statuses.values()):
+            return False
+        if unanswered_child_dispatch(snapshot.get("conversation")):
+            return False
+        status, selected = verify_stage_handoff(
+            self.dest,
+            stage_binding=stage_binding,
+            expected_session_id=self.session_id,
+        )
+        if status != "available" or selected is None:
+            return False
+        body, manifest = selected
+        self._handoff_complete = True
+        self._verified_handoff = {
+            "source_name": stage_binding.get("handoff_source_name"),
+            "stage_id": manifest.stage_id,
+            "run_id": manifest.run_id,
+            "sha256": "sha256:" + hashlib.sha256(body).hexdigest(),
+            "n_completed": manifest.n_completed,
+            "n_pending": manifest.n_pending,
+            "outputs": [
+                {"name": item.name, "sha256": item.sha256} for item in manifest.outputs
+            ],
+        }
+        return True
 
     def _persist(
         self, snapshot: dict[str, Any], *, elapsed_s: float, final: bool = False,
@@ -406,7 +500,9 @@ class KosmosMonitor:
         spend = snapshot.get("spend") or posted_session_and_project_usd(
             None, session_id=self.session_id, project_child_ids=[]
         )
-        if final:
+        if final and observation_exit_reason == "handoff_complete":
+            monitor_status = "handoff_complete"
+        elif final:
             monitor_status = "incomplete"
         elif claimed is True:
             monitor_status = "unknown_still_claimed"
@@ -448,6 +544,9 @@ class KosmosMonitor:
             "stop_outcomes": summarize_stop_attempts(self._cancel_attempts),
             "session_turn_observation": interrupt_turn_observation(self._cancel_attempts),
             "kosmos_complete": False,
+            "provider_completion_verified": False,
+            "handoff_complete": self._handoff_complete,
+            "verified_handoff": self._verified_handoff,
             "monitor_status": monitor_status,
             "cancel_attempts": list(self._cancel_attempts),
             "cancelled_ids": sorted(self._cancelled_ids),
@@ -516,9 +615,13 @@ class KosmosMonitor:
         linked = raw.get("linked_child_session_ids") or []
         if isinstance(linked, list):
             for item in linked:
-                cid = as_id(item)
-                if cid and cid != self.session_id and cid not in self._linked_child_session_ids:
-                    self._linked_child_session_ids.append(cid)
+                cid = _norm_session_id(item)
+                if (
+                    cid
+                    and cid != _norm_session_id(self.session_id)
+                    and cid not in self._pending_loaded_child_session_ids
+                ):
+                    self._pending_loaded_child_session_ids.append(cid)
 
     def _usage(self) -> Any:
         getter = getattr(self.client, "get_job_event_usage", None)
@@ -573,22 +676,83 @@ class KosmosMonitor:
             err = f"get_tasks http {code}"
         return list(rows or []), err
 
+    def _resolve_parent_created_at(self) -> datetime | None:
+        if self._parent_session_checked:
+            return self._parent_created_at
+        self._parent_session_checked = True
+        getter = getattr(self.client, "get_session", None)
+        if not callable(getter):
+            return None
+        self._poll_log.append(("get_session", self.session_id))
+        with contextlib.suppress(Exception):
+            payload = getter(uuid_or_str(self.session_id))
+            self._parent_created_at = _session_created_at(payload)
+        return self._parent_created_at
+
     def _discover_child_sessions(self, conv: Any) -> None:
+        self._child_session_error = None
         if callable(getattr(self.client, "list_sessions", None)):
             self._poll_log.append(("list_sessions", self.project_id))
             _, rows, errors = list_project_sessions(self.client, self.project_id)
-            if not errors:
+            if errors:
+                self._child_session_error = str(errors[0].get("detail") or errors[0])
+            else:
                 for row in rows:
-                    cid = _row_session_id(row)
-                    if (
-                        cid
-                        and cid != self.session_id
-                        and cid not in self._linked_child_session_ids
-                    ):
+                    cid = _norm_session_id(_row_session_id(row))
+                    if not cid or cid == _norm_session_id(self.session_id):
+                        continue
+                    if cid not in self._linked_child_session_ids:
                         self._linked_child_session_ids.append(cid)
-        for cid in extract_linked_child_session_ids(conv, parent_session_id=self.session_id):
-            if cid not in self._linked_child_session_ids:
-                self._linked_child_session_ids.append(cid)
+                    self._child_session_statuses[cid] = _row_status(row)
+        explicit_handles = extract_child_session_ids(
+            conv, session_id=self.session_id, project_id=self.project_id
+        )
+        explicit_set = set(explicit_handles)
+        extracted = extract_linked_child_session_ids(
+            conv, parent_session_id=self.session_id, project_id=self.project_id
+        )
+        candidates: list[str] = []
+        seen_cands: set[str] = set()
+        for cid in (*explicit_handles, *extracted, *self._pending_loaded_child_session_ids):
+            norm = _norm_session_id(cid)
+            if (
+                norm
+                and norm != _norm_session_id(self.session_id)
+                and norm not in self._linked_child_session_ids
+                and norm not in seen_cands
+            ):
+                seen_cands.add(norm)
+                candidates.append(norm)
+        self._pending_loaded_child_session_ids.clear()
+        if not candidates:
+            return
+        parent_created = self._resolve_parent_created_at()
+        for cid in candidates:
+            cached = self._child_session_verification_cache.get(cid)
+            if cached is not None:
+                ver = cached
+            else:
+                if callable(getattr(self.client, "get_session", None)):
+                    self._poll_log.append(("get_session", cid))
+                ver = verify_child_session_scope(
+                    self.client,
+                    cid,
+                    project_id=self.project_id,
+                    parent_session_id=self.session_id,
+                    allowed_sub_project_ids=self._sub_project_ids,
+                    parent_created_at=parent_created,
+                    explicit_handle=cid in explicit_set,
+                )
+                if ver["cacheable"]:
+                    self._child_session_verification_cache[cid] = ver
+            if not ver["allowed"]:
+                self._excluded_child_session_reasons[cid] = ver["reason"]
+                continue
+            self._excluded_child_session_reasons.pop(cid, None)
+            sub_pid = ver.get("sub_project_id")
+            if sub_pid and sub_pid != str(self.project_id):
+                self._sub_project_ids.add(sub_pid)
+            self._linked_child_session_ids.append(cid)
 
     def _poll_child_session_usage(self) -> None:
         if not self._linked_child_session_ids:

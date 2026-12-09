@@ -14,7 +14,8 @@ import re
 import urllib.error
 import urllib.request
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -29,26 +30,41 @@ _UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0
 _UUID_EXACT_RE = re.compile(rf"^{_UUID_PATTERN}$", re.IGNORECASE)
 _CHAT_HANDLE_RE = re.compile(rf"\bchat:({_UUID_PATTERN})\b", re.IGNORECASE)
 _SUBAGENT_PATH_RE = re.compile(rf"/subagents/({_UUID_PATTERN})\b", re.IGNORECASE)
-_CHILD_SESSION_KEYS = frozenset(
+_PROJECT_SUBAGENT_PATH_RE = re.compile(
+    rf"(?:/projects/({_UUID_PATTERN}))?/subagents/({_UUID_PATTERN})\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_CHILD_SESSION_KEYS = frozenset(
     {
         "child_session_id",
         "worker_session_id",
         "subagent_session_id",
         "linked_session_id",
-        "session_id",
     }
 )
-_CHILD_SESSION_KEY_TEXT_RE = re.compile(
-    rf"""["'](?:child_session_id|worker_session_id|subagent_session_id|linked_session_id|session_id)["']\s*[:=]\s*["']({_UUID_PATTERN})["']""",
+_GENERIC_SESSION_KEYS = frozenset({"session_id"})
+_CHILD_SESSION_KEYS = _EXPLICIT_CHILD_SESSION_KEYS | _GENERIC_SESSION_KEYS
+_EXPLICIT_CHILD_SESSION_KEY_TEXT_RE = re.compile(
+    rf"""["'](?:child_session_id|worker_session_id|subagent_session_id|linked_session_id)["']\s*[:=]\s*["']({_UUID_PATTERN})["']""",
     re.IGNORECASE,
 )
+_GENERIC_SESSION_KEY_TEXT_RE = re.compile(
+    rf"""["']session_id["']\s*[:=]\s*["']({_UUID_PATTERN})["']""",
+    re.IGNORECASE,
+)
+_CHILD_SESSION_TOOL_NAME_RE = re.compile(
+    r"(?:^|[_.:/-])(?:subagent|delegate|spawn|worker|child_session|chat_session|send_chat|create_chat|start_chat|invoke_agent|run_agent|launch_agent)(?:$|[_.:/-])",
+    re.IGNORECASE,
+)
+_CHILD_SESSION_CLOCK_SKEW = timedelta(seconds=5)
 
 DEFAULT_KOSMOS_LOG_ROOT = Path("data/kosmos_logs")
 SESSION_USAGE_TYPE = "session"
 GET_TASKS_PAGE = 200
 SEARCH_PAGE = 100
 MAX_PAGES = 50
-DEFAULT_MAX_SIGNED_URL_BYTES = 128 * 1024 * 1024
+DEFAULT_MAX_SIGNED_URL_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_SIGNED_URL_TIMEOUT_S = 120.0
 _SIGNED_URL_CHUNK_BYTES = 64 * 1024
 
@@ -222,7 +238,7 @@ def posted_session_and_project_usd(
     child_session_usages: Mapping[str, Any] | None = None,
     child_session_errors: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Count only the requested session, unique project/sub-project trajectories, and child sessions.
+    """Count only the requested session, unique project/sub-project trajectories, and children.
 
     Deduplicates strictly by ``execution_id`` across parent usage, project and sub-project
     trajectories, and linked child chat sessions. Missing or unposted child usage is tracked
@@ -256,7 +272,7 @@ def posted_session_and_project_usd(
 
     usages_by_id: dict[str, Any] = dict(child_session_usages or {})
     all_child_usage_payloads: list[Any] = list(child_usages or ())
-    for cid, payload in usages_by_id.items():
+    for _cid, payload in usages_by_id.items():
         if payload is not None:
             all_child_usage_payloads.append(payload)
 
@@ -651,52 +667,151 @@ def _row_task_id(row: Any) -> str | None:
     )
 
 
-def _extract_session_ids_from_value(value: Any, out: list[str], seen: set[str]) -> None:
-    """Extract linked child session IDs from structured tool-call args or tool outputs."""
+def _row_task_status(row: Any) -> str | None:
+    if isinstance(row, Mapping):
+        return _norm_status(row.get("status"))
+    return _norm_status(getattr(row, "status", None))
+
+
+def _load_cached_json(path: Path) -> Any | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _load_cached_terminal_trajectory(
+    path: Path,
+    *,
+    known_status: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a cached terminal trajectory payload from disk, or ``None`` if re-fetch is needed."""
+    if known_status is not None and known_status not in _WORKER_TERMINAL:
+        return None
+    payload = _load_cached_json(path)
+    if not isinstance(payload, dict):
+        return None
+    if _norm_status(payload.get("status")) not in _WORKER_TERMINAL:
+        return None
+    return payload
+
+
+def _norm_session_id(raw: Any) -> str | None:
+    cid = as_id(raw)
+    if not cid:
+        return None
+    return cid.lower() if _UUID_EXACT_RE.match(cid) else cid
+
+
+def _is_child_session_tool_name(name: str | None) -> bool:
+    if not name:
+        return False
+    stripped = str(name).strip()
+    return stripped in _CHILD_DISPATCH_TOOLS or bool(_CHILD_SESSION_TOOL_NAME_RE.search(stripped))
+
+
+def _mapping_foreign_project(obj: Mapping[Any, Any], project_id: str | None) -> bool:
+    if not project_id:
+        return False
+    target = _norm_session_id(project_id)
+    pid = _norm_session_id(obj.get("project_id"))
+    if pid and pid != target:
+        return True
+    if obj.get("type") == "project":
+        tid = _norm_session_id(obj.get("type_id"))
+        if tid and tid != target:
+            return True
+    return False
+
+
+def _extract_session_ids_from_value(
+    value: Any,
+    out: list[str],
+    seen: set[str],
+    *,
+    project_id: str | None = None,
+    allow_generic_session_id: bool = False,
+) -> None:
+    """Extract linked child session IDs from structured tool-call args or tool outputs.
+
+    Generic ``session_id`` fields are only extracted when ``allow_generic_session_id`` is True
+    (for child/subagent/chat-spawn tool calls and their results), preventing arbitrary file
+    reads containing a ``session_id`` field from being misattributed as spawned child sessions.
+    """
+    norm_project = _norm_session_id(project_id) if project_id else None
+    allowed_keys = (
+        _CHILD_SESSION_KEYS if allow_generic_session_id else _EXPLICIT_CHILD_SESSION_KEYS
+    )
 
     def add(raw: Any) -> None:
-        cid = as_id(raw)
-        if not cid:
-            return
-        norm = cid.lower() if _UUID_EXACT_RE.match(cid) else cid
-        if norm not in seen:
+        norm = _norm_session_id(raw)
+        if norm and norm not in seen:
             seen.add(norm)
             out.append(norm)
 
-    def scan_text(text: str) -> None:
+    def scan_handles_and_paths(text: str) -> None:
         for match in _CHAT_HANDLE_RE.findall(text):
             add(match)
-        for match in _SUBAGENT_PATH_RE.findall(text):
+        for path_pid, cid in _PROJECT_SUBAGENT_PATH_RE.findall(text):
+            if path_pid and norm_project and path_pid.lower() != norm_project:
+                continue
+            add(cid)
+
+    def scan_text(text: str, *, include_key_regex: bool = True) -> None:
+        scan_handles_and_paths(text)
+        if not include_key_regex:
+            return
+        for match in _EXPLICIT_CHILD_SESSION_KEY_TEXT_RE.findall(text):
             add(match)
-        for match in _CHILD_SESSION_KEY_TEXT_RE.findall(text):
-            add(match)
+        if allow_generic_session_id:
+            for match in _GENERIC_SESSION_KEY_TEXT_RE.findall(text):
+                add(match)
 
     def walk(obj: Any) -> None:
         if obj is None:
             return
         if isinstance(obj, str):
-            scan_text(obj)
             stripped = obj.strip()
             if stripped.startswith(("{", "[")):
                 try:
                     parsed = json.loads(stripped)
                 except ValueError:
+                    scan_text(obj, include_key_regex=True)
                     return
+                scan_handles_and_paths(obj)
                 walk(parsed)
+                return
+            scan_text(obj, include_key_regex=True)
             return
         if isinstance(obj, Mapping):
+            foreign_mapping = _mapping_foreign_project(obj, norm_project)
             for key, val in obj.items():
                 key_s = str(key)
-                if key_s in _CHILD_SESSION_KEYS and isinstance(val, str):
+                if key_s in allowed_keys and isinstance(val, str):
+                    if foreign_mapping:
+                        continue
                     val_s = val.strip()
                     if val_s.lower().startswith("chat:"):
                         val_s = val_s[5:].strip()
                     if val_s:
                         add(val_s)
                 elif key_s in {"handle", "worker_handle", "chat_handle"} and isinstance(val, str):
-                    scan_text(val)
-                else:
+                    scan_handles_and_paths(val)
+                elif isinstance(val, (Mapping, list, tuple)):
                     walk(val)
+                elif isinstance(val, str):
+                    scan_handles_and_paths(val)
+                    if not foreign_mapping:
+                        stripped = val.strip()
+                        if stripped.startswith(("{", "[")):
+                            try:
+                                parsed = json.loads(stripped)
+                            except ValueError:
+                                pass
+                            else:
+                                walk(parsed)
             return
         if isinstance(obj, (list, tuple)):
             for item in obj:
@@ -709,39 +824,64 @@ def extract_linked_child_session_ids(
     conv: Any,
     *,
     parent_session_id: str | None = None,
+    project_id: str | None = None,
     exclude_ids: Iterable[str] | None = None,
 ) -> list[str]:
     """Discover linked child chat session IDs from conversation tool-call payloads and results.
 
     Scans ``tool_calls`` arguments and tool-result message bodies for explicit ``chat:<uuid>``
-    handles, ``/subagents/<uuid>`` workspace paths, and structured session-ID fields without
-    duplicating IDs or returning the parent session ID.
+    handles, project-compatible ``/subagents/<uuid>`` workspace paths, explicit child-session
+    keys, and (only for child/subagent/chat-spawn or child-dispatch tools) generic
+    ``session_id`` fields without duplicating IDs or returning excluded/parent session IDs.
     """
     excluded: set[str] = set()
     if parent_session_id:
-        pid = as_id(parent_session_id)
+        pid = _norm_session_id(parent_session_id)
         if pid:
-            excluded.add(pid.lower() if _UUID_EXACT_RE.match(pid) else pid)
+            excluded.add(pid)
     for raw in exclude_ids or ():
-        eid = as_id(raw)
+        eid = _norm_session_id(raw)
         if eid:
-            excluded.add(eid.lower() if _UUID_EXACT_RE.match(eid) else eid)
+            excluded.add(eid)
 
     found: list[str] = []
     seen: set[str] = set(excluded)
+    tool_name_by_call_id: dict[str, str] = {}
     for msg in _messages(conv):
         data = msg.model_dump() if hasattr(msg, "model_dump") else dict(msg)
         for item in data.get("tool_calls") or []:
             if not isinstance(item, Mapping):
                 continue
             fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+            tool_name = as_id(fn.get("name") if isinstance(fn, Mapping) else None) or as_id(
+                item.get("name")
+            )
+            call_id = as_id(item.get("id"))
+            if call_id and tool_name:
+                tool_name_by_call_id[call_id] = tool_name
             args = item.get("arguments")
             if args is None and isinstance(fn, Mapping):
                 args = fn.get("arguments")
             if args is not None:
-                _extract_session_ids_from_value(args, found, seen)
+                _extract_session_ids_from_value(
+                    args,
+                    found,
+                    seen,
+                    project_id=project_id,
+                    allow_generic_session_id=_is_child_session_tool_name(tool_name),
+                )
         if data.get("role") == "tool" or data.get("tool_call_id"):
-            _extract_session_ids_from_value(data.get("content"), found, seen)
+            call_id = as_id(data.get("tool_call_id"))
+            tool_name = as_id(data.get("name")) or (
+                tool_name_by_call_id.get(call_id) if call_id else None
+            )
+            _extract_session_ids_from_value(
+                data.get("content"),
+                found,
+                seen,
+                project_id=project_id,
+                allow_generic_session_id=_is_child_session_tool_name(tool_name),
+            )
     return found
 
 
@@ -932,10 +1072,99 @@ def _page_project_search(
     return last_code or 200, rows, errors
 
 
+def project_entry_snapshot(
+    client: Any, project_id: str
+) -> tuple[set[str], list[dict[str, Any]]] | None:
+    """Return ``(visible_names, raw_rows)`` for one project, or None if discovery failed."""
+    _, rows, errors = _page_project_search(client, project_id)
+    if errors:
+        return None
+    dumped = [r for r in (dump_jsonable(row) for row in rows) if isinstance(r, dict)]
+    return set(file_name_prefixes(dumped, n=256)), dumped
+
+
 def project_entry_names(client: Any, project_id: str) -> set[str] | None:
     """Return visible names for one project, or None if discovery failed."""
-    _, rows, errors = _page_project_search(client, project_id)
-    return None if errors else set(file_name_prefixes(rows, n=256))
+    snap = project_entry_snapshot(client, project_id)
+    return None if snap is None else snap[0]
+
+
+def project_entry_revision_key(
+    rows: Sequence[Mapping[str, Any]],
+    names: Collection[str],
+) -> tuple[tuple[tuple[Any, ...], ...], bool]:
+    """Return ``(sorted_revision_tuples, has_revision_metadata)`` for matching entries.
+
+    Inspects entry ids, revision generations, timestamps, sizes, dataset/label ids,
+    and checksums from ``search_data_storage`` rows so polling loops can skip full
+    ``complete_log`` downloads when required handoff and companion entries are unchanged.
+    """
+    wanted = {str(n) for n in names}
+    entries: list[tuple[Any, ...]] = []
+    has_revision_metadata = False
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        ds = row.get("data_storage") if isinstance(row.get("data_storage"), Mapping) else row
+        name = str(ds.get("name") or row.get("name") or "")
+        if name not in wanted:
+            continue
+        entry_id = _search_entry_id(row)
+        rev_gen = (
+            ds.get("revision_generation")
+            if ds.get("revision_generation") is not None
+            else row.get("revision_generation")
+        )
+        modified_at = (
+            ds.get("modified_at")
+            or ds.get("updated_at")
+            or row.get("modified_at")
+            or row.get("updated_at")
+        )
+        created_at = ds.get("created_at") or row.get("created_at")
+        dataset_id = ds.get("dataset_id") or row.get("dataset_id")
+        label = ds.get("label") or row.get("label")
+        status = ds.get("status") or row.get("status")
+        ds_meta = ds.get("metadata") if isinstance(ds.get("metadata"), Mapping) else {}
+        row_meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
+        size = (
+            ds_meta.get("size")
+            if ds_meta.get("size") is not None
+            else (
+                row_meta.get("size")
+                if row_meta.get("size") is not None
+                else (ds.get("size") if ds.get("size") is not None else row.get("size"))
+            )
+        )
+        checksum = (
+            ds.get("sha256")
+            or ds.get("checksum")
+            or ds.get("etag")
+            or row.get("sha256")
+            or row.get("checksum")
+            or row.get("etag")
+        )
+        if any(
+            val is not None
+            for val in (rev_gen, modified_at, created_at, dataset_id, label, size, checksum)
+        ):
+            has_revision_metadata = True
+        entries.append(
+            (
+                name,
+                entry_id or "",
+                "" if rev_gen is None else str(rev_gen),
+                "" if modified_at is None else str(modified_at),
+                "" if created_at is None else str(created_at),
+                "" if dataset_id is None else str(dataset_id),
+                "" if label is None else str(label),
+                "" if status is None else str(status),
+                "" if size is None else str(size),
+                "" if checksum is None else str(checksum),
+            )
+        )
+    entries.sort()
+    return tuple(entries), has_revision_metadata
 
 
 def _search_entry_id(row: Any) -> str | None:
@@ -1014,6 +1243,167 @@ def _entry_signed_url(entry: Any) -> str | None:
         if fallback is None:
             fallback = cleaned
     return fallback
+
+
+def _entry_storage_location(entry: Any) -> str | None:
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return None
+    locations = dumped.get("storage_locations")
+    if not isinstance(locations, list):
+        return None
+    fallback: str | None = None
+    for loc in locations:
+        if not isinstance(loc, dict):
+            continue
+        cfg = loc.get("storage_config")
+        if not isinstance(cfg, dict):
+            continue
+        raw = cfg.get("location")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cleaned = raw.strip()
+        if str(cfg.get("storage_type") or "").lower() == "gcs":
+            return cleaned
+        if fallback is None:
+            fallback = cleaned
+    return fallback
+
+
+def _entry_revision_fingerprint(entry: Any) -> tuple[str, ...] | None:
+    """Return a stable revision identity for ``entry`` (excluding ephemeral signed URLs)."""
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return None
+    ds = dumped.get("data_storage") if isinstance(dumped.get("data_storage"), dict) else dumped
+    rev_id = dumped.get("revision_id") or ds.get("revision_id")
+    cur_rev_id = dumped.get("current_revision_id") or ds.get("current_revision_id")
+    rev_gen = (
+        dumped.get("revision_generation")
+        if dumped.get("revision_generation") is not None
+        else ds.get("revision_generation")
+    )
+    version = dumped.get("version") if dumped.get("version") is not None else ds.get("version")
+    modified_at = (
+        ds.get("modified_at")
+        or ds.get("updated_at")
+        or dumped.get("modified_at")
+        or dumped.get("updated_at")
+    )
+    location = _entry_storage_location(dumped)
+    parts = (
+        "" if rev_id is None else str(rev_id),
+        "" if cur_rev_id is None else str(cur_rev_id),
+        "" if rev_gen is None else str(rev_gen),
+        "" if version is None else str(version),
+        "" if modified_at is None else str(modified_at),
+        "" if location is None else str(location),
+    )
+    if not any(parts):
+        return None
+    return parts
+
+
+def _entry_recency_key(entry: Any) -> tuple[int, int, str, str] | None:
+    """Return a sortable recency key when revision/timestamp metadata is present."""
+    dumped = dump_jsonable(entry)
+    if not isinstance(dumped, dict):
+        return None
+    ds = dumped.get("data_storage") if isinstance(dumped.get("data_storage"), dict) else dumped
+    rev_gen = (
+        dumped.get("revision_generation")
+        if dumped.get("revision_generation") is not None
+        else ds.get("revision_generation")
+    )
+    version = dumped.get("version") if dumped.get("version") is not None else ds.get("version")
+    modified_at = (
+        ds.get("modified_at")
+        or ds.get("updated_at")
+        or dumped.get("modified_at")
+        or dumped.get("updated_at")
+    )
+    created_at = ds.get("created_at") or dumped.get("created_at")
+    if all(v is None for v in (rev_gen, version, modified_at, created_at)):
+        return None
+    try:
+        rev_int = int(rev_gen) if rev_gen is not None else -1
+    except (TypeError, ValueError):
+        rev_int = -1
+    try:
+        ver_int = int(version) if version is not None else -1
+    except (TypeError, ValueError):
+        ver_int = -1
+    return (
+        rev_int,
+        ver_int,
+        "" if modified_at is None else str(modified_at),
+        "" if created_at is None else str(created_at),
+    )
+
+
+def _read_prior_entry_fingerprint(path: Path) -> tuple[str, ...] | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return _entry_revision_fingerprint(payload)
+
+
+_SignedUrlCandidate = tuple[
+    str, Any, str | None, str | None, tuple[str, ...] | None, tuple[str, ...] | None
+]
+
+
+def _select_signed_url_candidates(
+    candidates: Sequence[_SignedUrlCandidate],
+    *,
+    signed_url_names: Collection[str] | None,
+) -> list[_SignedUrlCandidate]:
+    """Filter non-inlined entries to requested names and latest revisions per filename."""
+    wanted = {str(n) for n in signed_url_names} if signed_url_names is not None else None
+    filtered = [
+        item
+        for item in candidates
+        if wanted is None or (item[2] is not None and item[2] in wanted)
+    ]
+    by_name: dict[str, list[_SignedUrlCandidate]] = {}
+    ordered_names: list[str] = []
+    unnamed: list[_SignedUrlCandidate] = []
+    for item in filtered:
+        name = item[2]
+        if not name:
+            unnamed.append(item)
+            continue
+        if name not in by_name:
+            ordered_names.append(name)
+            by_name[name] = []
+        by_name[name].append(item)
+
+    selected: list[_SignedUrlCandidate] = []
+    seen_locations: set[tuple[str, str]] = set()
+    for name in ordered_names:
+        group = by_name[name]
+        with_recency = [
+            (key, item) for item in group if (key := _entry_recency_key(item[1])) is not None
+        ]
+        if with_recency:
+            # Keep only the newest revision for this filename when revision metadata exists.
+            best = max(with_recency, key=lambda pair: (pair[0], pair[1][0]))[1]
+            chosen = [best]
+        else:
+            chosen = group
+        for item in chosen:
+            loc = _entry_storage_location(item[1])
+            if loc:
+                loc_key = (name, loc)
+                if loc_key in seen_locations:
+                    continue
+                seen_locations.add(loc_key)
+            selected.append(item)
+    selected.extend(unnamed)
+    return selected
 
 
 def _redact_url_error(detail: str, url: str) -> str:
@@ -1155,6 +1545,197 @@ def _session_project_id(session_payload: Any) -> str | None:
     return None
 
 
+def _parse_iso_datetime(raw: Any) -> datetime | None:
+    text = as_id(raw)
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _session_created_at(session_payload: Any) -> datetime | None:
+    dumped = dump_jsonable(session_payload)
+    items = dumped if isinstance(dumped, list) else [dumped]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        parsed = _parse_iso_datetime(item.get("created_at"))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def verify_child_session_scope(
+    client: Any,
+    candidate_id: str,
+    *,
+    project_id: str | None,
+    parent_session_id: str | None = None,
+    allowed_sub_project_ids: Collection[str] = (),
+    exclude_ids: Collection[str] = (),
+    exclude_project_ids: Collection[str] = (),
+    parent_created_at: datetime | None = None,
+    explicit_handle: bool = False,
+    session_payload: Any = None,
+    session_fetched: bool = False,
+    session_status_code: int | None = None,
+    session_error: str | None = None,
+) -> dict[str, Any]:
+    """Verify that a candidate linked child session belongs to this run's project scope.
+
+    Excludes IDs in ``exclude_ids``, sessions belonging to ``exclude_project_ids`` or foreign
+    projects, sessions created before the parent session, and unverified candidates when
+    ``get_session`` fails or is unavailable under a known ``project_id``. Explicit runtime
+    handles (``chat:<uuid>`` or ``/projects/{project_id}/subagents/<uuid>``) that spawn their
+    own sub-project are accepted as linked sub-projects unless excluded or predating the parent.
+    """
+    cid = _norm_session_id(candidate_id)
+    norm_parent = _norm_session_id(parent_session_id) if parent_session_id else None
+    norm_project = _norm_session_id(project_id) if project_id else None
+    norm_excludes = {nid for raw in exclude_ids if (nid := _norm_session_id(raw))}
+    norm_exclude_projects = {
+        nid for raw in exclude_project_ids if (nid := _norm_session_id(raw))
+    }
+    norm_allowed_sub = {
+        nid for raw in allowed_sub_project_ids if (nid := _norm_session_id(raw))
+    }
+
+    def result(
+        allowed: bool,
+        reason: str,
+        *,
+        cand_pid: str | None = None,
+        sub_pid: str | None = None,
+        payload: Any = None,
+        status_code: int | None = None,
+        error: str | None = None,
+        cacheable: bool = True,
+    ) -> dict[str, Any]:
+        return {
+            "allowed": allowed,
+            "reason": reason,
+            "project_id": cand_pid,
+            "sub_project_id": sub_pid,
+            "session": payload,
+            "status_code": status_code,
+            "error": error,
+            "cacheable": cacheable,
+        }
+
+    if not cid or (norm_parent and cid == norm_parent) or cid in norm_excludes:
+        return result(False, "excluded_session_id")
+
+    code = session_status_code
+    payload = session_payload
+    err = session_error
+    if not session_fetched:
+        getter = getattr(client, "get_session", None)
+        if callable(getter):
+            code, payload, err = _call("get_session", getter, uuid_or_str(cid))
+        else:
+            code, payload, err = 0, None, "get_session not implemented on client"
+
+    if err:
+        unavailable = "not implemented" in str(err).lower()
+        return result(
+            False,
+            "get_session_unavailable" if unavailable else "get_session_error",
+            status_code=code or None,
+            error=str(err),
+            cacheable=unavailable,
+        )
+
+    cand_pid = _session_project_id(payload)
+    norm_cand_pid = _norm_session_id(cand_pid) if cand_pid else None
+    cand_created = _session_created_at(payload)
+
+    if norm_cand_pid and norm_cand_pid in norm_exclude_projects:
+        return result(
+            False,
+            "excluded_project_id",
+            cand_pid=cand_pid,
+            payload=payload,
+            status_code=code or None,
+        )
+    if (
+        parent_created_at is not None
+        and cand_created is not None
+        and cand_created < parent_created_at - _CHILD_SESSION_CLOCK_SKEW
+    ):
+        return result(
+            False,
+            "predates_parent_session",
+            cand_pid=cand_pid,
+            payload=payload,
+            status_code=code or None,
+        )
+
+    if not norm_project:
+        return result(
+            True,
+            "no_project_scope",
+            cand_pid=cand_pid,
+            payload=payload,
+            status_code=code or None,
+        )
+
+    if not norm_cand_pid:
+        if explicit_handle:
+            return result(
+                True,
+                "explicit_handle_unscoped_metadata",
+                payload=payload,
+                status_code=code or None,
+            )
+        return result(
+            False,
+            "missing_project_id",
+            payload=payload,
+            status_code=code or None,
+        )
+
+    if norm_cand_pid == norm_project:
+        return result(
+            True,
+            "project_match",
+            cand_pid=cand_pid,
+            payload=payload,
+            status_code=code or None,
+        )
+    if norm_cand_pid in norm_allowed_sub:
+        return result(
+            True,
+            "sub_project_match",
+            cand_pid=cand_pid,
+            sub_pid=cand_pid,
+            payload=payload,
+            status_code=code or None,
+        )
+    if explicit_handle:
+        return result(
+            True,
+            "explicit_sub_project",
+            cand_pid=cand_pid,
+            sub_pid=cand_pid,
+            payload=payload,
+            status_code=code or None,
+        )
+    return result(
+        False,
+        "foreign_project",
+        cand_pid=cand_pid,
+        payload=payload,
+        status_code=code or None,
+    )
+
+
 def _task_references_project_subagents(task: Any, project_id: str) -> bool:
     if not project_id or task is None:
         return False
@@ -1237,8 +1818,14 @@ def harvest_kosmos_session(
     get_only: bool = False,
     linked_child_session_ids: Iterable[str] | None = None,
     child_session_usages: Mapping[str, Any] | None = None,
+    exclude_child_session_ids: Iterable[str] | None = None,
+    exclude_project_ids: Iterable[str] | None = None,
     max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
+    max_total_signed_url_bytes: int | None = DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
+    signed_url_names: Collection[str] | None = None,
     signed_url_opener: Any = None,
+    include_trajectories: bool = True,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
     """GET session/usage/conversation/tasks/files and write verbatim JSON under ``dest``.
 
@@ -1320,35 +1907,66 @@ def harvest_kosmos_session(
     project_task_ids: list[str] = []
     sub_project_ids: list[str] = []
     sub_project_task_ids: list[str] = []
-    child_session_ids = extract_child_session_ids(
+    parent_created_at = _session_created_at(session)
+    excluded_session_ids: set[str] = {
+        nid for raw in (exclude_child_session_ids or ()) if (nid := _norm_session_id(raw))
+    }
+    excluded_proj_ids: set[str] = {
+        nid for raw in (exclude_project_ids or ()) if (nid := _norm_session_id(raw))
+    }
+    excluded_child_session_reasons: dict[str, str] = {}
+    verified_child_cache: dict[str, dict[str, Any]] = {}
+    explicit_handle_ids = extract_child_session_ids(
         conv, session_id=session_id, project_id=project_id
     )
-    child_session_usages: dict[str, Any] = {}
-    if child_session_ids:
-        get_session_fn = getattr(client, "get_session", None)
-        for cid in child_session_ids:
+    explicit_handle_set = set(explicit_handle_ids)
+    child_session_ids: list[str] = []
+    harvested_child_usages: dict[str, Any] = {}
+    for cid in explicit_handle_ids:
+        ver = verify_child_session_scope(
+            client,
+            cid,
+            project_id=project_id,
+            parent_session_id=session_id,
+            allowed_sub_project_ids=sub_project_ids,
+            exclude_ids=excluded_session_ids,
+            exclude_project_ids=excluded_proj_ids,
+            parent_created_at=parent_created_at,
+            explicit_handle=True,
+        )
+        verified_child_cache[cid] = ver
+        if ver["status_code"] is not None or ver["error"]:
+            status_codes.setdefault("child_sessions", {})[cid] = ver["status_code"]
+        if ver["error"]:
+            note_err(
+                "get_session",
+                cid,
+                ver["status_code"] or 0,
+                ver["error"],
+                scope="child_session",
+            )
+        if not ver["allowed"]:
+            excluded_child_session_reasons[cid] = ver["reason"]
+            continue
+        child_session_ids.append(cid)
+        if ver["session"] is not None:
+            record(f"child_sessions/{cid}.json", ver["session"])
+        sub_pid = ver["sub_project_id"]
+        if sub_pid and sub_pid != str(project_id) and sub_pid not in sub_project_ids:
+            sub_project_ids.append(sub_pid)
+        if callable(usage_fn):
             csid = uuid_or_str(cid)
-            if callable(get_session_fn):
-                cscode, csess, cserr = _call("get_session", get_session_fn, csid)
-                status_codes.setdefault("child_sessions", {})[cid] = cscode or None
-                if cserr:
-                    note_err("get_session", cid, cscode, cserr, scope="child_session")
-                else:
-                    record(f"child_sessions/{cid}.json", csess)
-                    sub_pid = _session_project_id(csess)
-                    if sub_pid and sub_pid != str(project_id) and sub_pid not in sub_project_ids:
-                        sub_project_ids.append(sub_pid)
-            if callable(usage_fn):
-                cucode, cusage, cuerr = _call(
-                    "get_job_event_usage", usage_fn, csid, execution_type_arg(execution_type)
-                )
-                status_codes.setdefault("child_session_usage", {})[cid] = cucode or None
-                if cuerr:
-                    note_err("get_job_event_usage", cid, cucode, cuerr, scope="child_session")
-                else:
-                    record(f"child_sessions/{cid}.usage.json", cusage)
-                    child_session_usages[cid] = cusage
+            cucode, cusage, cuerr = _call(
+                "get_job_event_usage", usage_fn, csid, execution_type_arg(execution_type)
+            )
+            status_codes.setdefault("child_session_usage", {})[cid] = cucode or None
+            if cuerr:
+                note_err("get_job_event_usage", cid, cucode, cuerr, scope="child_session")
+            else:
+                record(f"child_sessions/{cid}.usage.json", cusage)
+                harvested_child_usages[cid] = cusage
 
+    known_task_statuses: dict[str, str] = {}
     if project_id:
         tcode, trows, terrs = _page_get_tasks(client, project_id)
         status_codes["get_tasks"] = tcode or None
@@ -1359,6 +1977,9 @@ def harvest_kosmos_session(
             tid = _row_task_id(trow)
             if tid and _payload_project_id(trow) in (None, project_id):
                 project_task_ids.append(tid)
+                tstatus = _row_task_status(trow)
+                if tstatus:
+                    known_task_statuses[tid] = tstatus
                 if not get_only or tid != session_id:
                     seen_ids.setdefault(tid, None)
         for sub_pid in list(sub_project_ids):
@@ -1372,6 +1993,9 @@ def harvest_kosmos_session(
                 if tid and tid != session_id and _payload_project_id(strow) in (None, sub_pid):
                     if tid not in sub_project_task_ids:
                         sub_project_task_ids.append(tid)
+                    tstatus = _row_task_status(strow)
+                    if tstatus:
+                        known_task_statuses[tid] = tstatus
                     seen_ids.setdefault(tid, None)
         disc_fn = getattr(client, "list_discoveries_for_project", None)
         dcode, discs, derr = _call("list_discoveries_for_project", disc_fn, uuid_or_str(project_id))
@@ -1394,53 +2018,108 @@ def harvest_kosmos_session(
 
     traj_status: dict[str, int | None] = {}
     n_traj_ok = 0
+    n_traj_cache_hits = 0
     n_files = 0
     n_history = 0
     prefixes: list[str] = []
     foreign_ids: list[str] = []
     get_task = getattr(client, "get_task", None)
-    for eid in seen_ids:
-        tcode, task, terr = _call("get_task", get_task, eid, history=False, verbose=True)
-        traj_status[eid] = tcode or None
-        if terr:
-            note_err("get_task", eid, tcode, terr, history=False)
-            continue
-        pid = _payload_project_id(task)
-        if project_id and pid and pid != str(project_id):
-            if pid in sub_project_ids or _task_references_project_subagents(task, project_id):
-                if eid != session_id and eid not in sub_project_task_ids:
-                    sub_project_task_ids.append(eid)
-                if pid not in sub_project_ids:
-                    sub_project_ids.append(pid)
+    if include_trajectories:
+        total_trajs = len(seen_ids)
+        for idx, eid in enumerate(seen_ids, 1):
+            rel = f"trajectories/{eid}.json"
+            traj_path = dest / rel
+            cached_task = _load_cached_terminal_trajectory(
+                traj_path, known_status=known_task_statuses.get(eid)
+            )
+            if cached_task is not None:
+                task = cached_task
+                from_cache = True
             else:
-                foreign_ids.append(eid)
-                continue
-        rel = f"trajectories/{eid}.json"
-        record(rel, task)
-        n_traj_ok += 1
-        slen = agent_state_len(task)
-        if slen is not None:
-            state_lens[eid] = slen
-        fcode, files, ferr, _bodies = _list_files(client, eid)
-        status_codes.setdefault("files", {})[eid] = fcode or None
-        if ferr:
-            note_err("list_files", eid, fcode, ferr)
-        else:
+                from_cache = False
+                tcode, task, terr = _call("get_task", get_task, eid, history=False, verbose=True)
+                traj_status[eid] = tcode or None
+                if terr:
+                    note_err("get_task", eid, tcode, terr, history=False)
+                    continue
+            pid = _payload_project_id(task)
+            if project_id and pid and pid != str(project_id):
+                if pid in sub_project_ids or _task_references_project_subagents(task, project_id):
+                    if eid != session_id and eid not in sub_project_task_ids:
+                        sub_project_task_ids.append(eid)
+                    if pid not in sub_project_ids:
+                        sub_project_ids.append(pid)
+                else:
+                    foreign_ids.append(eid)
+                    continue
+            if from_cache:
+                try:
+                    cached_size = traj_path.stat().st_size
+                except OSError:
+                    cached_size = 0
+                byte_sizes[rel] = cached_size
+                rel_paths.append(rel)
+                n_traj_cache_hits += 1
+            else:
+                record(rel, task)
+                cached_size = byte_sizes[rel]
+            n_traj_ok += 1
+            if callable(progress_cb):
+                src = "cached" if from_cache else "fetched"
+                progress_cb(
+                    f"kosmos harvest trajectory {idx}/{total_trajs} id={eid} "
+                    f"source={src} bytes={cached_size}"
+                )
+            slen = agent_state_len(task)
+            if slen is not None:
+                state_lens[eid] = slen
             frel = f"files/{eid}.json"
-            record(frel, files)
-            n_files += 1
-            prefixes.extend(file_name_prefixes(files))
-        if eid in history_ids:
-            hcode, htask, herr = _call("get_task", get_task, eid, history=True, verbose=True)
-            status_codes.setdefault("trajectories_history", {})[eid] = hcode or None
-            if herr:
-                note_err("get_task", eid, hcode, herr, history=True)
+            fpath = dest / frel
+            cached_files = _load_cached_json(fpath) if from_cache else None
+            if cached_files is not None:
+                try:
+                    byte_sizes[frel] = fpath.stat().st_size
+                except OSError:
+                    byte_sizes[frel] = 0
+                rel_paths.append(frel)
+                n_files += 1
+                prefixes.extend(file_name_prefixes(cached_files))
             else:
-                record(f"trajectories/{eid}.history.json", htask)
-                n_history += 1
-                hslen = agent_state_len(htask)
-                if hslen is not None:
-                    state_lens[f"{eid}#history"] = hslen
+                fcode, files, ferr, _bodies = _list_files(client, eid)
+                status_codes.setdefault("files", {})[eid] = fcode or None
+                if ferr:
+                    note_err("list_files", eid, fcode, ferr)
+                else:
+                    record(frel, files)
+                    n_files += 1
+                    prefixes.extend(file_name_prefixes(files))
+            if eid in history_ids:
+                hrel = f"trajectories/{eid}.history.json"
+                hpath = dest / hrel
+                cached_htask = _load_cached_json(hpath) if from_cache else None
+                if isinstance(cached_htask, dict):
+                    try:
+                        byte_sizes[hrel] = hpath.stat().st_size
+                    except OSError:
+                        byte_sizes[hrel] = 0
+                    rel_paths.append(hrel)
+                    n_history += 1
+                    hslen = agent_state_len(cached_htask)
+                    if hslen is not None:
+                        state_lens[f"{eid}#history"] = hslen
+                else:
+                    hcode, htask, herr = _call(
+                        "get_task", get_task, eid, history=True, verbose=True
+                    )
+                    status_codes.setdefault("trajectories_history", {})[eid] = hcode or None
+                    if herr:
+                        note_err("get_task", eid, hcode, herr, history=True)
+                    else:
+                        record(hrel, htask)
+                        n_history += 1
+                        hslen = agent_state_len(htask)
+                        if hslen is not None:
+                            state_lens[f"{eid}#history"] = hslen
 
     child_ids = [
         eid for eid in exec_child_ids
@@ -1452,6 +2131,7 @@ def harvest_kosmos_session(
     n_project_files = 0
     n_project_bodies = 0
     n_project_signed_url_downloads = 0
+    n_project_signed_url_cache_hits = 0
     undownloaded_entries: list[dict[str, Any]] = []
     if project_id and not get_only:
         scode, srows, serrs = _page_project_search(client, project_id)
@@ -1462,6 +2142,7 @@ def harvest_kosmos_session(
             n_project_files = len(srows)
             prefixes.extend(file_name_prefixes(srows))
             getter = getattr(client, "get_data_storage_entry", None)
+            non_inlined: list[_SignedUrlCandidate] = []
             for srow in srows:
                 eid = _search_entry_id(srow)
                 if not eid:
@@ -1471,51 +2152,139 @@ def harvest_kosmos_session(
                 if eerr:
                     note_err("get_data_storage_entry", eid, ecode, eerr)
                     continue
-                record(f"files/project_entries/{eid}.json", entry)
+                entry_rel = f"files/project_entries/{eid}.json"
+                content_rel = f"files/project_entries/{eid}.content"
+                prior_fp = _read_prior_entry_fingerprint(dest / entry_rel)
+                new_fp = _entry_revision_fingerprint(entry)
+                if prior_fp is None or new_fp is None or prior_fp != new_fp:
+                    (dest / content_rel).unlink(missing_ok=True)
+                record(entry_rel, entry)
                 n_project_bodies += 1
                 if not _entry_has_inline_content(entry) and not _entry_is_collection(entry):
                     entry_name = _entry_name(entry) or None
                     signed_url = _entry_signed_url(entry)
-                    if signed_url:
-                        content_rel = f"files/project_entries/{eid}.content"
-                        dl_code, dl_bytes, dl_err, dl_reason = _download_signed_url(
-                            signed_url,
-                            dest / content_rel,
-                            max_bytes=max_signed_url_bytes,
-                            opener=signed_url_opener,
+                    non_inlined.append((eid, entry, entry_name, signed_url, prior_fp, new_fp))
+
+            total_signed_bytes = 0
+            selected_signed = _select_signed_url_candidates(
+                non_inlined,
+                signed_url_names=signed_url_names,
+            )
+            for eid, entry, entry_name, signed_url, prior_fp, new_fp in selected_signed:
+                content_rel = f"files/project_entries/{eid}.content"
+                content_path = dest / content_rel
+                if signed_url:
+                    if (
+                        prior_fp is not None
+                        and prior_fp == new_fp
+                        and content_path.is_file()
+                    ):
+                        try:
+                            cached_size = content_path.stat().st_size
+                        except OSError:
+                            cached_size = 0
+                        fits_obj = (
+                            max_signed_url_bytes is None
+                            or (max_signed_url_bytes > 0 and cached_size <= max_signed_url_bytes)
                         )
-                        status_codes.setdefault("project_entry_downloads", {})[eid] = (
-                            dl_code or None
+                        fits_total = (
+                            max_total_signed_url_bytes is None
+                            or (
+                                max_total_signed_url_bytes > 0
+                                and total_signed_bytes + cached_size <= max_total_signed_url_bytes
+                            )
                         )
-                        if dl_err:
-                            (dest / content_rel).unlink(missing_ok=True)
+                        if cached_size > 0 and fits_obj and fits_total:
+                            byte_sizes[content_rel] = cached_size
+                            rel_paths.append(content_rel)
+                            total_signed_bytes += cached_size
+                            n_project_signed_url_cache_hits += 1
+                            continue
+
+                    if max_total_signed_url_bytes is not None:
+                        if max_total_signed_url_bytes <= 0:
+                            content_path.unlink(missing_ok=True)
                             note_err(
                                 "download_data_storage_signed_url",
                                 eid,
-                                dl_code,
-                                dl_err,
+                                0,
+                                "signed_url download skipped (max_total_signed_url_bytes <= 0)",
                                 name=entry_name,
-                                reason=dl_reason,
+                                reason="skipped",
                             )
                             undownloaded_entries.append(
-                                {"id": eid, "name": entry_name, "reason": dl_reason}
+                                {"id": eid, "name": entry_name, "reason": "skipped"}
                             )
+                            continue
+                        remaining_total = max_total_signed_url_bytes - total_signed_bytes
+                        if remaining_total <= 0:
+                            content_path.unlink(missing_ok=True)
+                            note_err(
+                                "download_data_storage_signed_url",
+                                eid,
+                                0,
+                                f"signed_url total download cap exceeded "
+                                f"({max_total_signed_url_bytes})",
+                                name=entry_name,
+                                reason="total_size_cap_exceeded",
+                            )
+                            undownloaded_entries.append(
+                                {"id": eid, "name": entry_name, "reason": "total_size_cap_exceeded"}
+                            )
+                            continue
+                        if max_signed_url_bytes is None:
+                            effective_max: int | None = remaining_total
+                            total_bound_tighter = True
                         else:
-                            byte_sizes[content_rel] = dl_bytes
-                            rel_paths.append(content_rel)
-                            n_project_signed_url_downloads += 1
-                    elif _entry_content_is_null(entry):
+                            effective_max = min(max_signed_url_bytes, remaining_total)
+                            total_bound_tighter = remaining_total < max_signed_url_bytes
+                    else:
+                        effective_max = max_signed_url_bytes
+                        total_bound_tighter = False
+
+                    dl_code, dl_bytes, dl_err, dl_reason = _download_signed_url(
+                        signed_url,
+                        content_path,
+                        max_bytes=effective_max,
+                        opener=signed_url_opener,
+                    )
+                    status_codes.setdefault("project_entry_downloads", {})[eid] = dl_code or None
+                    if dl_err:
+                        if dl_reason == "size_cap_exceeded" and total_bound_tighter:
+                            dl_reason = "total_size_cap_exceeded"
+                            dl_err = (
+                                f"signed_url body exceeds remaining max_total_signed_url_bytes "
+                                f"({max_total_signed_url_bytes})"
+                            )
+                        content_path.unlink(missing_ok=True)
                         note_err(
                             "download_data_storage_signed_url",
                             eid,
-                            0,
-                            "data storage entry has content: null and no signed_url",
+                            dl_code,
+                            dl_err,
                             name=entry_name,
-                            reason="missing_signed_url",
+                            reason=dl_reason,
                         )
                         undownloaded_entries.append(
-                            {"id": eid, "name": entry_name, "reason": "missing_signed_url"}
+                            {"id": eid, "name": entry_name, "reason": dl_reason}
                         )
+                    else:
+                        byte_sizes[content_rel] = dl_bytes
+                        rel_paths.append(content_rel)
+                        total_signed_bytes += dl_bytes
+                        n_project_signed_url_downloads += 1
+                elif _entry_content_is_null(entry):
+                    note_err(
+                        "download_data_storage_signed_url",
+                        eid,
+                        0,
+                        "data storage entry has content: null and no signed_url",
+                        name=entry_name,
+                        reason="missing_signed_url",
+                    )
+                    undownloaded_entries.append(
+                        {"id": eid, "name": entry_name, "reason": "missing_signed_url"}
+                    )
 
     usd_parent = _field(usage, "cost_usd")
     usd_child = _field(usage, "subagent_cost_usd")
@@ -1525,7 +2294,11 @@ def harvest_kosmos_session(
         if eid and eid != session_id and eid not in foreign_ids
     ]
     discovered_child_sessions: list[str] = list(child_session_ids)
-    seen_child_sessions: set[str] = {session_id, *foreign_ids, *discovered_child_sessions}
+    seen_child_sessions: set[str] = {
+        nid
+        for raw in (session_id, *foreign_ids, *discovered_child_sessions)
+        if (nid := _norm_session_id(raw))
+    }
     if project_id:
         scode_sess, srows_sess, serrs_sess = list_project_sessions(client, project_id)
         if scode_sess:
@@ -1534,23 +2307,76 @@ def harvest_kosmos_session(
         if scode_sess and not serrs_sess:
             record("project_sessions.json", srows_sess)
         for srow in srows_sess:
-            csid = _row_session_id(srow)
-            if csid and csid not in seen_child_sessions:
-                seen_child_sessions.add(csid)
-                discovered_child_sessions.append(csid)
-    for csid in extract_linked_child_session_ids(
-        conv, parent_session_id=session_id, exclude_ids=foreign_ids
-    ):
-        if csid not in seen_child_sessions:
-            seen_child_sessions.add(csid)
-            discovered_child_sessions.append(csid)
-    for raw_csid in linked_child_session_ids or ():
-        csid = as_id(raw_csid)
-        if csid and csid not in seen_child_sessions:
+            csid = _norm_session_id(_row_session_id(srow))
+            if not csid or csid in seen_child_sessions:
+                continue
+            if csid in excluded_session_ids:
+                excluded_child_session_reasons[csid] = "excluded_session_id"
+                continue
             seen_child_sessions.add(csid)
             discovered_child_sessions.append(csid)
 
-    fetched_child_usages: dict[str, Any] = dict(child_session_usages or {})
+    all_exclude_ids = excluded_session_ids | {
+        nid for raw in foreign_ids if (nid := _norm_session_id(raw))
+    }
+
+    def _consider_candidate_child_session(raw_csid: Any) -> None:
+        csid = _norm_session_id(raw_csid)
+        if not csid or csid in seen_child_sessions:
+            return
+        if csid in verified_child_cache:
+            ver = verified_child_cache[csid]
+        else:
+            ver = verify_child_session_scope(
+                client,
+                csid,
+                project_id=project_id,
+                parent_session_id=session_id,
+                allowed_sub_project_ids=sub_project_ids,
+                exclude_ids=all_exclude_ids,
+                exclude_project_ids=excluded_proj_ids,
+                parent_created_at=parent_created_at,
+                explicit_handle=csid in explicit_handle_set,
+            )
+            verified_child_cache[csid] = ver
+            if ver["status_code"] is not None or ver["error"]:
+                status_codes.setdefault("child_sessions", {})[csid] = ver["status_code"]
+            if ver["error"]:
+                note_err(
+                    "get_session",
+                    csid,
+                    ver["status_code"] or 0,
+                    ver["error"],
+                    scope="child_session",
+                )
+        if not ver["allowed"]:
+            excluded_child_session_reasons[csid] = ver["reason"]
+            return
+        if ver["session"] is not None and f"child_sessions/{csid}.json" not in byte_sizes:
+            record(f"child_sessions/{csid}.json", ver["session"])
+        sub_pid = ver["sub_project_id"]
+        if sub_pid and sub_pid != str(project_id) and sub_pid not in sub_project_ids:
+            sub_project_ids.append(sub_pid)
+        seen_child_sessions.add(csid)
+        discovered_child_sessions.append(csid)
+
+    for csid in extract_linked_child_session_ids(
+        conv,
+        parent_session_id=session_id,
+        project_id=project_id,
+        exclude_ids=all_exclude_ids,
+    ):
+        _consider_candidate_child_session(csid)
+    for raw_csid in linked_child_session_ids or ():
+        _consider_candidate_child_session(raw_csid)
+
+    verified_child_set = set(discovered_child_sessions)
+    fetched_child_usages: dict[str, Any] = {
+        k: v
+        for k, v in (child_session_usages or {}).items()
+        if (nk := _norm_session_id(k)) and nk in verified_child_set and v is not None
+    }
+    fetched_child_usages.update(harvested_child_usages)
     child_usage_errors: dict[str, str] = {}
     child_usage_status: dict[str, int | None] = {}
     for csid in discovered_child_sessions:
@@ -1622,11 +2448,13 @@ def harvest_kosmos_session(
         "n_messages": len(msgs),
         "n_executions": len(exec_rows),
         "n_trajectories_fetched": n_traj_ok,
+        "n_trajectories_cache_hits": n_traj_cache_hits,
         "n_trajectories_history": n_history,
         "n_files": n_files,
         "n_project_search_hits": n_project_files,
         "n_project_entry_bodies": n_project_bodies,
         "n_project_signed_url_downloads": n_project_signed_url_downloads,
+        "n_project_signed_url_cache_hits": n_project_signed_url_cache_hits,
         "undownloaded_project_entries": undownloaded_entries,
         "n_child_execution_ids": len(child_ids),
         "child_execution_ids": child_ids,
@@ -1638,6 +2466,8 @@ def harvest_kosmos_session(
         "project_task_ids": project_task_ids,
         "linked_child_session_ids": discovered_child_sessions,
         "n_linked_child_sessions": len(discovered_child_sessions),
+        "excluded_child_session_ids": sorted(excluded_child_session_reasons),
+        "child_session_scope_rejections": dict(sorted(excluded_child_session_reasons.items())),
         "history_sample_ids": sorted(history_ids),
         "agent_state_lens": state_lens,
         "cancel": cancel_block,

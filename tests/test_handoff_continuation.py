@@ -1732,3 +1732,666 @@ def test_unrelated_oversized_signed_url_does_not_block_valid_handoff(tmp_path: P
 
     assert receipt.status == "completed"
     assert len(client.sent) == 1
+
+
+def test_continuation_policy_skips_complete_log_on_unchanged_revisions_during_settle(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock()
+
+    class _VersionedKosmosClient(_ScriptedKosmosClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.revision = 1
+
+        def search_data_storage(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "results": [
+                    {
+                        "id": f"entry-{i}",
+                        "name": name,
+                        "revision_generation": self.revision,
+                        "modified_at": f"2026-12-08T09:0{self.revision}:00Z",
+                        "metadata": {"size": len(body)},
+                    }
+                    for i, (name, body) in enumerate(self.entries.items(), 1)
+                ]
+            }
+
+    def on_send(c: _ScriptedKosmosClient, send_n: int, _kw: dict[str, Any]) -> None:
+        if send_n == 2:
+            assert isinstance(c, _VersionedKosmosClient)
+            c.revision = 2
+            c.messages.append({"role": "assistant", "content": "uploaded", "message_id": "m-2"})
+            c.entries = _valid_entries()
+
+    client = _VersionedKosmosClient(
+        entries=_invalid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+        on_send=on_send,
+    )
+    policy = HandoffContinuationPolicy(message="Finish handoff.", max_nudges=1, settle_seconds=20.0)
+    executor = _make_aut(client, clock, timeout_s=None, policy=policy)
+    harvest_times: list[float] = []
+    orig_complete_log = executor.complete_log
+
+    def spy_complete_log(dest: Path) -> None:
+        if executor._final_harvest != (executor.last_session_id, dest.resolve()):
+            harvest_times.append(clock.t)
+        return orig_complete_log(dest)
+
+    executor.complete_log = spy_complete_log  # type: ignore[method-assign]
+
+    rec = run_pipeline_stage(
+        pkg,
+        "extract",
+        executor=executor,
+        output_dir=tmp_path / "run-rev-cache",
+        params={"CASE_ID": "c1"},
+        handoff_source_name="stage_handoff.json",
+        handoff_continuation=policy,
+    )
+
+    assert rec.status == "completed"
+    assert len(client.sent) == 2
+    # Poll at t=0 downloads rev 1, polls at t=5..20 skip complete_log during the 20s settle window,
+    # nudge dispatches at t=20, next poll at t=25 downloads rev 2, plus 1 final harvest at t=25.
+    assert harvest_times == [0.0, 25.0, 25.0]
+
+
+def test_signed_url_default_size_bounds_cover_large_stage_ledgers(tmp_path: Path) -> None:
+    from kestrel.integrations.kosmos_logs import (
+        DEFAULT_MAX_SIGNED_URL_BYTES,
+        DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
+        harvest_kosmos_session,
+    )
+
+    assert DEFAULT_MAX_SIGNED_URL_BYTES >= 256 * 1024 * 1024
+    assert DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES >= 1024 * 1024 * 1024
+
+    body_a = b'{"ledger": "a", "pad": "' + (b"a" * 300) + b'"}\n'
+    body_b = b'{"ledger": "b", "pad": "' + (b"b" * 300) + b'"}\n'
+    client = _SignedUrlClient(
+        entries={"a.json": body_a, "b.json": body_b},
+        signed_url_names={"a.json", "b.json"},
+    )
+
+    def opener(url: str, *, timeout: float | None = None) -> _FakeHttpBody:
+        body = body_a if "a.json" in url else body_b
+        return _FakeHttpBody(body, content_length=len(body))
+
+    dest = tmp_path / "total-cap"
+    man = harvest_kosmos_session(
+        client,
+        dest,
+        session_id="sess-001",
+        project_id="proj-001",
+        max_signed_url_bytes=512,
+        max_total_signed_url_bytes=400,
+        signed_url_opener=opener,
+    )
+    assert man["n_project_signed_url_downloads"] == 1
+    reasons = [e["reason"] for e in man["undownloaded_project_entries"]]
+    assert reasons == ["total_size_cap_exceeded"]
+
+
+def test_multi_revision_non_inlined_companions_stream_verify_cache_and_materialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kestrel.execution.splice_freeze import prepare_log_for_promote, select_splice_handoff
+    from kestrel.integrations.kosmos_logs import harvest_kosmos_session
+
+    old_out = b'{"stage": "extract", "version": 1}\n'
+    new_out = b'{"stage": "extract", "version": 2}\n'
+    old_inline = b'{"manifest": 1}\n'
+    new_inline = b'{"manifest": 2}\n'
+    notebook_blob = b'{"cells": ["large notebook"]}\n'
+
+    old_handoff = json.dumps(
+        {
+            "stage_id": "extract",
+            "run_id": "r1",
+            "session_id": "sess-001",
+            "pending": ["more-work"],
+            "completed": [],
+            "outputs": [
+                {"name": "stage1_out.json", "sha256": hashlib.sha256(old_out).hexdigest()},
+                {"name": "meta.json", "sha256": hashlib.sha256(old_inline).hexdigest()},
+            ],
+        }
+    ).encode()
+    new_handoff = json.dumps(
+        {
+            "stage_id": "extract",
+            "run_id": "r1",
+            "session_id": "sess-001",
+            "pending": [],
+            "completed": ["extract"],
+            "outputs": [
+                {"name": "stage1_out.json", "sha256": hashlib.sha256(new_out).hexdigest()},
+                {"name": "meta.json", "sha256": hashlib.sha256(new_inline).hexdigest()},
+            ],
+        }
+    ).encode()
+
+    # Older entry UUIDs sort BEFORE newer entry UUIDs, matching live Edison logs.
+    class _MultiRevClient(_ScriptedKosmosClient):
+        def __init__(self) -> None:
+            super().__init__(entries={})
+            self.rev = 12
+            self.out_body = new_out
+
+        def _records(self) -> dict[str, dict[str, Any]]:
+            return {
+                "00000001-0000-0000-0000-000000000001": {
+                    "data_storage": {
+                        "id": "00000001-0000-0000-0000-000000000001",
+                        "name": "stage_handoff.json",
+                        "modified_at": "2026-12-08T08:00:00Z",
+                    },
+                    "content": old_handoff.decode(),
+                    "revision_generation": 0,
+                },
+                "00000002-0000-0000-0000-000000000002": {
+                    "data_storage": {
+                        "id": "00000002-0000-0000-0000-000000000002",
+                        "name": "meta.json",
+                        "modified_at": "2026-12-08T08:00:00Z",
+                    },
+                    "content": old_inline.decode(),
+                    "revision_generation": 0,
+                },
+                "00000003-0000-0000-0000-000000000003": {
+                    "data_storage": {
+                        "id": "00000003-0000-0000-0000-000000000003",
+                        "name": "stage1_out.json",
+                        "content": None,
+                        "modified_at": "2026-12-08T08:00:00Z",
+                    },
+                    "content": None,
+                    "revision_generation": 0,
+                    "storage_locations": [
+                        {
+                            "storage_config": {
+                                "storage_type": "gcs",
+                                "location": "proj/stage1_out.json-old",
+                                "signed_url": "https://storage.googleapis.com/b/old?sig=1",
+                            }
+                        }
+                    ],
+                },
+                "00000004-0000-0000-0000-000000000004": {
+                    "data_storage": {
+                        "id": "00000004-0000-0000-0000-000000000004",
+                        "name": "worker.ipynb",
+                        "content": None,
+                        "modified_at": "2026-12-09T01:00:00Z",
+                    },
+                    "content": None,
+                    "revision_generation": 0,
+                    "storage_locations": [
+                        {
+                            "storage_config": {
+                                "storage_type": "gcs",
+                                "location": "proj/worker.ipynb",
+                                "signed_url": "https://storage.googleapis.com/b/worker.ipynb?sig=1",
+                            }
+                        }
+                    ],
+                },
+                "00000005-0000-0000-0000-000000000005": {
+                    "data_storage": {
+                        "id": "00000005-0000-0000-0000-000000000005",
+                        "name": "meta.json",
+                        "modified_at": "2026-12-09T01:47:00Z",
+                    },
+                    "content": new_inline.decode(),
+                    "revision_generation": 12,
+                },
+                "00000006-0000-0000-0000-000000000006": {
+                    "data_storage": {
+                        "id": "00000006-0000-0000-0000-000000000006",
+                        "name": "stage1_out.json",
+                        "content": None,
+                        "modified_at": f"2026-12-09T01:47:{self.rev:02d}Z",
+                    },
+                    "content": None,
+                    "revision_generation": self.rev,
+                    "revision_id": f"rev-{self.rev}",
+                    "storage_locations": [
+                        {
+                            "storage_config": {
+                                "storage_type": "gcs",
+                                "location": f"proj/stage1_out.json-rev{self.rev}",
+                                "signed_url": (
+                                    f"https://storage.googleapis.com/b/new-rev{self.rev}?sig={self.rev}"
+                                ),
+                            }
+                        }
+                    ],
+                },
+                "00000007-0000-0000-0000-000000000007": {
+                    "data_storage": {
+                        "id": "00000007-0000-0000-0000-000000000007",
+                        "name": "stage_handoff.json",
+                        "modified_at": "2026-12-09T01:47:23Z",
+                    },
+                    "content": new_handoff.decode(),
+                    "revision_generation": 12,
+                },
+            }
+
+        def search_data_storage(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "results": [
+                    {"id": eid, "name": rec["data_storage"]["name"]}
+                    for eid, rec in self._records().items()
+                ]
+            }
+
+        def get_data_storage_entry(self, data_storage_id: Any) -> dict[str, Any]:
+            return self._records()[str(data_storage_id)]
+
+    client = _MultiRevClient()
+    fetched: list[str] = []
+
+    def opener(url: str, *, timeout: float | None = None) -> _FakeHttpBody:
+        fetched.append(url)
+        if "worker.ipynb" in url:
+            return _FakeHttpBody(notebook_blob, content_length=len(notebook_blob))
+        if "/old?" in url:
+            return _FakeHttpBody(old_out, content_length=len(old_out))
+        return _FakeHttpBody(client.out_body, content_length=len(client.out_body))
+
+    dest = tmp_path / "log"
+    req_names = ("stage_handoff.json", "stage1_out.json", "meta.json")
+
+    # First harvest: downloads ONLY the latest non-inlined required companion (not old, not .ipynb).
+    man1 = harvest_kosmos_session(
+        client,
+        dest,
+        session_id="sess-001",
+        project_id="proj-001",
+        signed_url_names=req_names,
+        signed_url_opener=opener,
+    )
+    assert len(fetched) == 1
+    assert "new-rev12" in fetched[0]
+    assert man1["n_project_signed_url_downloads"] == 1
+
+    # Second harvest with identical revision: reuses cached .content with ZERO new downloads.
+    man2 = harvest_kosmos_session(
+        client,
+        dest,
+        session_id="sess-001",
+        project_id="proj-001",
+        signed_url_names=req_names,
+        signed_url_opener=opener,
+    )
+    assert len(fetched) == 1
+    assert man2["n_project_signed_url_downloads"] == 0
+
+    # Streaming check: Path.read_bytes must NEVER be called on .content sidecars.
+    orig_read_bytes = Path.read_bytes
+
+    def guarded_read_bytes(self: Path) -> bytes:
+        if self.suffix == ".content":
+            raise AssertionError(f"loaded non-inlined sidecar into memory: {self}")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+
+    status, missing, selected = select_splice_handoff(
+        dest,
+        names=req_names,
+        source_name="stage_handoff.json",
+        expected_stage_id="extract",
+        expected_session_id="sess-001",
+    )
+    assert status == "available"
+    assert missing == []
+    assert selected is not None
+
+    prep = prepare_log_for_promote(
+        dest,
+        names=req_names,
+        source_name="stage_handoff.json",
+        expected_stage_id="extract",
+        expected_session_id="sess-001",
+    )
+    assert prep["complete"] is True
+    assert (dest / "stage1_out.json").read_bytes() == new_out
+    assert (dest / "meta.json").read_bytes() == new_inline
+
+    # Revision change invalidates cache and re-downloads.
+    client.rev = 13
+    client.out_body = b'{"stage": "extract", "version": 3}\n'
+    man3 = harvest_kosmos_session(
+        client,
+        dest,
+        session_id="sess-001",
+        project_id="proj-001",
+        signed_url_names=req_names,
+        signed_url_opener=opener,
+    )
+    assert len(fetched) == 2
+    assert "new-rev13" in fetched[1]
+    assert man3["n_project_signed_url_downloads"] == 1
+
+
+def test_nocap_nudge_limit_exhausted_exits_cleanly(tmp_path: Path) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock()
+
+    def on_send(c: _ScriptedKosmosClient, send_n: int, _kw: dict[str, Any]) -> None:
+        if send_n >= 2:
+            c.messages.append(
+                {
+                    "role": "assistant",
+                    "content": f"still pending {send_n}",
+                    "message_id": f"m-{send_n}",
+                }
+            )
+
+    client = _ScriptedKosmosClient(entries=_invalid_entries(), on_send=on_send)
+    policy = HandoffContinuationPolicy(message="Finish handoff.", max_nudges=2, settle_seconds=10.0)
+
+    rec = run_pipeline_stage(
+        pkg,
+        "extract",
+        executor=_make_aut(client, clock, timeout_s=None, policy=policy),
+        output_dir=tmp_path / "run-nocap-exhausted",
+        params={"CASE_ID": "nocap-exhausted"},
+        handoff_source_name="stage_handoff.json",
+        handoff_continuation=policy,
+    )
+
+    assert rec.status == "incomplete"
+    assert len(client.sent) == 3  # 1 initial + 2 nudges
+    state = read_monitor_state(
+        tmp_path / "run-nocap-exhausted" / "extract" / "log" / MONITOR_STATE_NAME
+    )
+    assert state["final"] is True
+    assert state["observation_timeout_s"] is None
+    assert state["observation_exit_reason"] == "handoff_nudge_limit_reached"
+    assert state["stop_requested"] is False
+    assert state["stop_confirmed"] is False
+    assert state["handoff_continuation"]["limit_reached"] is True
+
+
+def test_handoff_validated_does_not_redownload_trajectories_and_sets_harvesting_status(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock()
+
+    class _CountingTrajectoryClient(_ScriptedKosmosClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.get_task_calls: list[tuple[str, bool]] = []
+
+        def get_task(
+            self, eid: Any, *, history: bool = False, verbose: bool = True
+        ) -> dict[str, Any]:
+            self.get_task_calls.append((str(eid), bool(history)))
+            return {
+                "id": str(eid),
+                "project_id": "proj-001",
+                "status": "success",
+                "agent_state": {"steps": []},
+            }
+
+    client = _CountingTrajectoryClient(
+        entries=_valid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+    )
+    executor = _make_aut(client, clock, timeout_s=None, policy=None)
+    observed_statuses: list[str] = []
+    orig_save = executor._save_watchdog_state
+
+    def spy_save(**updates: Any) -> None:
+        status = updates.get("monitor_status")
+        if status is not None:
+            observed_statuses.append(str(status))
+        return orig_save(**updates)
+
+    executor._save_watchdog_state = spy_save  # type: ignore[method-assign]
+
+    rec = run_pipeline_stage(
+        pkg,
+        "extract",
+        executor=executor,
+        output_dir=tmp_path / "run-no-double-traj",
+        params={"CASE_ID": "no-double-traj"},
+        handoff_source_name="stage_handoff.json",
+    )
+
+    assert rec.status == "completed"
+    # Trajectory w-1 must be downloaded once (during final harvest), never twice.
+    assert [eid for eid, _ in client.get_task_calls if eid == "w-1"] == ["w-1"]
+    assert "harvesting" in observed_statuses
+    assert observed_statuses[-1] == "handoff_validated"
+    assert observed_statuses.index("harvesting") < observed_statuses.index("handoff_validated")
+
+
+def test_awaiting_human_validates_uploaded_handoff_before_continuing_even_when_workers_nonterminal(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock()
+
+    class _AppGateValidClient(_ScriptedKosmosClient):
+        def get_conversation(self, session_id: Any, limit: int = 50) -> dict[str, Any]:
+            return {
+                "session_id": self.session_id,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "gate-1",
+                                "name": "send_message",
+                                "arguments": {
+                                    "channel": "app",
+                                    "wait": True,
+                                    "display_text": "Stage complete; all handoff files uploaded.",
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "gate-1", "content": "Message sent."},
+                ],
+            }
+
+    client = _AppGateValidClient(
+        entries=_valid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "running"}],
+    )
+    executor = _make_aut(client, clock, timeout_s=60, policy=None)
+    out_dir = tmp_path / "run-app-gate-valid"
+
+    rec = run_pipeline_stage(
+        pkg,
+        "extract",
+        executor=executor,
+        output_dir=out_dir,
+        params={"CASE_ID": "app-gate-valid"},
+        handoff_source_name="stage_handoff.json",
+    )
+
+    assert rec.status == "completed"
+    assert len(client.sent) == 1
+    assert rec.handoff_path is not None and Path(rec.handoff_path).is_file()
+    state = json.loads((out_dir / "extract" / "log" / "monitor.json").read_text(encoding="utf-8"))
+    assert state["monitor_status"] == "handoff_validated"
+
+
+def test_awaiting_human_second_gate_validates_uploaded_handoff_instead_of_handoff_blocked(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock()
+
+    class _SecondGateValidClient(_ScriptedKosmosClient):
+        def get_conversation(self, session_id: Any, limit: int = 50) -> dict[str, Any]:
+            gate = "gate-1" if len(self.sent) == 1 else "gate-2"
+            return {
+                "session_id": self.session_id,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": gate,
+                                "name": "send_message",
+                                "arguments": {"channel": "app", "wait": True},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": gate, "content": "Message sent."},
+                ],
+            }
+
+        def search_data_storage(self, **kwargs: Any) -> dict[str, Any]:
+            if len(self.sent) < 2:
+                return {"results": []}
+            return super().search_data_storage(**kwargs)
+
+    client = _SecondGateValidClient(
+        entries=_valid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "running"}],
+    )
+    executor = _make_aut(client, clock, timeout_s=60, policy=None)
+    out_dir = tmp_path / "run-second-gate-valid"
+
+    rec = run_pipeline_stage(
+        pkg,
+        "extract",
+        executor=executor,
+        output_dir=out_dir,
+        params={"CASE_ID": "second-gate-valid"},
+        handoff_source_name="stage_handoff.json",
+    )
+
+    assert rec.status == "completed"
+    assert len(client.sent) == 2
+    assert rec.handoff_path is not None and Path(rec.handoff_path).is_file()
+
+
+def test_awaiting_human_stage_binding_without_required_handoff_validates_before_continuing(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+
+    class _AppGateBindingClient(_ScriptedKosmosClient):
+        def get_conversation(self, session_id: Any, limit: int = 50) -> dict[str, Any]:
+            return {
+                "session_id": self.session_id,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "gate-binding-1",
+                                "name": "send_message",
+                                "arguments": {"channel": "app", "wait": True},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "gate-binding-1",
+                        "content": "Message sent.",
+                    },
+                ],
+            }
+
+    client = _AppGateBindingClient(
+        entries=_valid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "running"}],
+    )
+    log_dir = tmp_path / "binding-log"
+    executor = _make_aut(client, clock, timeout_s=60, policy=None)
+    executor.complete_log_dir = log_dir
+    stage_binding = {
+        "pipeline_id": "pipe",
+        "stage_id": "extract",
+        "run_id": "pipe-run:extract",
+        "handoff_source_name": "stage_handoff.json",
+        "required_outputs": ["stage1_out.json"],
+    }
+
+    resp = executor.run(TaskInput(task_id="t1", prompt="Run extract"), stage_binding=stage_binding)
+
+    assert len(client.sent) == 1
+    assert resp.metadata["handoff_validated"] is True
+    state = json.loads((log_dir / "monitor.json").read_text(encoding="utf-8"))
+    assert state["monitor_status"] == "handoff_validated"
+
+
+def test_awaiting_human_unreadable_handoff_does_not_send_spurious_continuation(
+    tmp_path: Path,
+) -> None:
+    pkg = _make_package(tmp_path)
+    clock = _FakeClock()
+
+    class _TransientReadErrorClient(_ScriptedKosmosClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.entry_reads = 0
+
+        def get_conversation(self, session_id: Any, limit: int = 50) -> dict[str, Any]:
+            return {
+                "session_id": self.session_id,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "gate-unreadable",
+                                "name": "send_message",
+                                "arguments": {"channel": "app", "wait": True},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "gate-unreadable",
+                        "content": "Message sent.",
+                    },
+                ],
+            }
+
+        def get_data_storage_entry(self, entry_id: Any) -> dict[str, Any]:
+            self.entry_reads += 1
+            if self.entry_reads <= 2:
+                raise RuntimeError("503 temporary storage outage")
+            return super().get_data_storage_entry(entry_id)
+
+    client = _TransientReadErrorClient(
+        entries=_valid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+    )
+    executor = _make_aut(client, clock, timeout_s=60, policy=None)
+    out_dir = tmp_path / "run-unreadable-app-gate"
+
+    rec = run_pipeline_stage(
+        pkg,
+        "extract",
+        executor=executor,
+        output_dir=out_dir,
+        params={"CASE_ID": "unreadable-app-gate"},
+        handoff_source_name="stage_handoff.json",
+    )
+
+    assert rec.status == "completed"
+    assert len(client.sent) == 1
+    assert rec.handoff_path is not None and Path(rec.handoff_path).is_file()
+
+
+

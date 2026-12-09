@@ -749,3 +749,483 @@ def test_monitor_module_does_not_import_edison_client():
 
     assert "edison_client" not in sys.modules
     assert mon.KosmosMonitor is KosmosMonitor
+
+
+class _FakeSignedUrlResponse:
+    def __init__(self, body: bytes, status: int = 200):
+        self._body = body
+        self._offset = 0
+        self.status = status
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            chunk = self._body[self._offset :]
+            self._offset = len(self._body)
+            return chunk
+        chunk = self._body[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _StorageFake(RecordingFake):
+    def __init__(
+        self,
+        *,
+        entries: dict[str, dict],
+        tasks: list[dict] | None = None,
+        sessions: list[dict] | None = None,
+    ):
+        super().__init__()
+        self._entries = dict(entries)
+        self._tasks = list(tasks or [])
+        self._sessions = list(sessions or [])
+
+    def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+        self.task_list_calls.append({"project_id": project_id, "offset": offset})
+        assert project_id is not None
+        return [] if offset else list(self._tasks)
+
+    def get_task(self, task_id=None, **kwargs):
+        tid = str(task_id)
+        for row in self._tasks:
+            if row.get("id") == tid:
+                return DumpNS(
+                    status=row.get("status", "success"),
+                    task_id=tid,
+                    project_id=PROJECT,
+                    agent_state=[],
+                )
+        raise Http404()
+
+    def list_sessions(self, project_id=None, limit=50, offset=0, **kwargs):
+        return [] if offset else list(self._sessions)
+
+    def search_data_storage(self, project_id=None, limit=100, offset=0, **kwargs):
+        if offset:
+            return []
+        return [
+            {"id": eid, "name": entry.get("name"), "project_id": PROJECT}
+            for eid, entry in self._entries.items()
+        ]
+
+    def get_data_storage_entry(self, entry_id):
+        eid = str(entry_id)
+        if eid not in self._entries:
+            raise Http404()
+        raw = dict(self._entries[eid])
+        signed_url = raw.pop("signed_url", None)
+        payload: dict = {"id": eid, "data_storage": raw}
+        if signed_url:
+            payload["storage_locations"] = [
+                {"storage_config": {"signed_url": signed_url}}
+            ]
+        return payload
+
+
+def _sha256_hex(body: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(body).hexdigest()
+
+
+def _write_stage_monitor_state(dest: Path, stage_binding: dict) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / MONITOR_STATE_NAME).write_text(
+        json.dumps(
+            {
+                "schema_version": "kestrel.kosmos_monitor/v1",
+                "session_id": SESSION,
+                "project_id": PROJECT,
+                "persona_id": "persona-1",
+                "complete_log_dir": str(dest),
+                "stage_binding": stage_binding,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_monitor_exits_early_on_verified_stage_handoff_with_signed_url(tmp_path):
+    upstream_companion = b'{"stage": "stage_a", "rows": 1}\n'
+    upstream_handoff = json.dumps(
+        {
+            "stage_id": "stage_a",
+            "session_id": "prev-session",
+            "pending": [],
+            "completed": ["stage_a"],
+            "outputs": [{"name": "results.json", "sha256": _sha256_hex(upstream_companion)}],
+        }
+    ).encode()
+
+    current_companion = b'{"stage": "stage_b", "rows": 42}\n'
+    current_handoff = json.dumps(
+        {
+            "stage_id": "stage_b",
+            "session_id": SESSION,
+            "pending": [],
+            "completed": ["stage_b"],
+            "outputs": [{"name": "results.json", "sha256": _sha256_hex(current_companion)}],
+        }
+    ).encode()
+
+    signed_url = "https://storage.googleapis.com/example-bucket/results-stage-b.json?sig=1"
+    # Sort upstream UUIDs ahead of current stage UUIDs to ensure matching scans all copies.
+    entries = {
+        "00000001-0000-0000-0000-000000000001": {
+            "name": "stage_handoff.json",
+            "content": upstream_handoff.decode(),
+        },
+        "00000002-0000-0000-0000-000000000002": {
+            "name": "results.json",
+            "content": upstream_companion.decode(),
+        },
+        "00000003-0000-0000-0000-000000000003": {
+            "name": "stage_handoff.json",
+            "content": current_handoff.decode(),
+        },
+        "00000004-0000-0000-0000-000000000004": {
+            "name": "results.json",
+            "content": None,
+            "signed_url": signed_url,
+        },
+    }
+    child_session_id = "c1111111-1111-1111-1111-111111111111"
+    fake = _StorageFake(
+        entries=entries,
+        tasks=[{"id": CHILD, "status": "success"}],
+        sessions=[{"id": child_session_id, "project_id": PROJECT, "status": "success"}],
+    )
+    dest = tmp_path / "stage_b_log"
+    _write_stage_monitor_state(
+        dest,
+        {
+            "pipeline_id": "fixture-pipeline",
+            "stage_id": "stage_b",
+            "handoff_source_name": "stage_handoff.json",
+            "input_checksums": {
+                "stage_handoff.json": f"sha256:{_sha256_hex(upstream_handoff)}",
+                "results.json": f"sha256:{_sha256_hex(upstream_companion)}",
+            },
+        },
+    )
+    downloaded_urls: list[str] = []
+
+    def fake_opener(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        downloaded_urls.append(url)
+        assert url == signed_url
+        return _FakeSignedUrlResponse(current_companion)
+
+    clock = Clock()
+    mon = _monitor(
+        fake,
+        dest,
+        clock,
+        observation_timeout_s=3600.0,
+        poll_interval_s=10.0,
+        signed_url_opener=fake_opener,
+    )
+    state = mon.run()
+    assert state["monitor_status"] == "handoff_complete"
+    assert state["observation_exit_reason"] == "handoff_complete"
+    assert state["handoff_complete"] is True
+    assert state["kosmos_complete"] is False
+    assert state["provider_completion_verified"] is False
+    assert state["harvest_partial"] is False
+    assert state["final"] is True
+    assert state["elapsed_s"] < 10.0
+    assert state["verified_handoff"]["stage_id"] == "stage_b"
+    assert state["verified_handoff"]["n_pending"] == 0
+    assert downloaded_urls == [signed_url]
+
+
+@pytest.mark.parametrize("same_stage_id", [False, True])
+def test_monitor_ignores_attached_upstream_input_handoff_with_same_filename(
+    tmp_path, same_stage_id
+):
+    upstream_companion = b'{"rows": 1}\n'
+    upstream_handoff = json.dumps(
+        {
+            "stage_id": "stage_b" if same_stage_id else "stage_a",
+            "session_id": SESSION if same_stage_id else "prev-session",
+            "pending": [],
+            "completed": ["stage_a"],
+            "outputs": [{"name": "results.json", "sha256": _sha256_hex(upstream_companion)}],
+        }
+    ).encode()
+    entries = {
+        "00000001-0000-0000-0000-000000000001": {
+            "name": "stage_handoff.json",
+            "content": upstream_handoff.decode(),
+        },
+        "00000002-0000-0000-0000-000000000002": {
+            "name": "results.json",
+            "content": upstream_companion.decode(),
+        },
+    }
+    fake = _StorageFake(entries=entries, tasks=[{"id": CHILD, "status": "success"}])
+    dest = tmp_path / f"upstream_only_{same_stage_id}"
+    _write_stage_monitor_state(
+        dest,
+        {
+            "pipeline_id": "fixture-pipeline",
+            "stage_id": "stage_b",
+            "handoff_source_name": "stage_handoff.json",
+            "input_checksums": {
+                "stage_handoff.json": f"sha256:{_sha256_hex(upstream_handoff)}",
+                "results.json": f"sha256:{_sha256_hex(upstream_companion)}",
+            },
+        },
+    )
+    clock = Clock()
+    state = _monitor(fake, dest, clock, observation_timeout_s=1.0, poll_interval_s=1.0).run()
+    assert state["monitor_status"] == "incomplete"
+    assert state["observation_exit_reason"] == "observation_timeout"
+    assert state["handoff_complete"] is False
+    assert state["kosmos_complete"] is False
+
+
+@pytest.mark.parametrize(
+    "case", ["pending_nonempty", "sha_mismatch", "active_task", "active_child_session"]
+)
+def test_monitor_waits_when_handoff_pending_mismatched_or_children_active(tmp_path, case):
+    companion = b'{"stage": "stage_b", "rows": 5}\n'
+    declared_sha = "0" * 64 if case == "sha_mismatch" else _sha256_hex(companion)
+    handoff = json.dumps(
+        {
+            "stage_id": "stage_b",
+            "session_id": SESSION,
+            "pending": ["remaining_work"] if case == "pending_nonempty" else [],
+            "completed": [] if case == "pending_nonempty" else ["stage_b"],
+            "outputs": [{"name": "results.json", "sha256": declared_sha}],
+        }
+    ).encode()
+    entries = {
+        "00000001-0000-0000-0000-000000000001": {
+            "name": "stage_handoff.json",
+            "content": handoff.decode(),
+        },
+        "00000002-0000-0000-0000-000000000002": {
+            "name": "results.json",
+            "content": companion.decode(),
+        },
+    }
+    tasks = [{"id": CHILD, "status": "in progress" if case == "active_task" else "success"}]
+    sessions = (
+        [{"id": "c2222222-2222-2222-2222-222222222222", "project_id": PROJECT, "status": "running"}]
+        if case == "active_child_session"
+        else []
+    )
+    fake = _StorageFake(entries=entries, tasks=tasks, sessions=sessions)
+    dest = tmp_path / f"wait_{case}"
+    _write_stage_monitor_state(
+        dest,
+        {
+            "pipeline_id": "fixture-pipeline",
+            "stage_id": "stage_b",
+            "handoff_source_name": "stage_handoff.json",
+            "input_checksums": {},
+        },
+    )
+    clock = Clock()
+    state = _monitor(fake, dest, clock, observation_timeout_s=1.0, poll_interval_s=1.0).run()
+    assert state["monitor_status"] == "incomplete"
+    assert state["observation_exit_reason"] == "observation_timeout"
+    assert state["handoff_complete"] is False
+    assert state["kosmos_complete"] is False
+
+
+def test_monitor_ignores_upstream_handoff_session_id_in_tool_output(tmp_path):
+    upstream_sid = "7e83521f-1c10-46b0-8887-9f1ab6c5cc97"
+    handoff_json = json.dumps(
+        {
+            "stage_id": "stage_c",
+            "session_id": upstream_sid,
+            "project_id": "75ee3fc9-36d9-42ca-a796-9df7256b61fc",
+            "pending": [],
+        }
+    )
+
+    class _UpstreamReadFake(RecordingFake):
+        def get_conversation(self, session_id, limit=50, **kwargs):
+            return {
+                "session_id": str(session_id),
+                "messages": [
+                    {
+                        "role": "tool",
+                        "name": "run_cell",
+                        "tool_call_id": "tc_read",
+                        "content": f"Read dto_splice_handoff.json:\n{handoff_json}",
+                    }
+                ],
+            }
+
+        def get_job_event_usage(self, eid, etype):
+            self.usage_calls.append((str(eid), str(etype)))
+            cost = 9.27 if str(eid) == upstream_sid else 5.20
+            return DumpNS(
+                cost_usd=cost,
+                subagent_cost_usd=0.0,
+                executions=[
+                    DumpNS(
+                        execution_id=str(eid),
+                        execution_type="session",
+                        agent="aries",
+                        cost_usd=cost,
+                        input_token_count=10,
+                        completion_token_count=2,
+                        by_model=[],
+                    )
+                ],
+            )
+
+    fake = _UpstreamReadFake()
+    clock = Clock()
+    snap = _monitor(fake, tmp_path / "upstream_handoff", clock).poll()
+
+    assert snap["linked_child_session_ids"] == []
+    assert all(eid != upstream_sid for eid, _ in fake.usage_calls)
+    assert snap["spend"]["posted_total_usd"] == pytest.approx(5.20)
+
+def test_monitor_rejects_foreign_and_unverified_child_sessions_from_spend(tmp_path):
+    upstream_sess = "1fecfac9-0c24-48d3-92f1-2b79706b36c9"
+    upstream_proj = "f4181e67-8783-40d4-831d-7e7144f811a5"
+    legit_child = "36e6b57d-bcd6-4f3d-a801-4db23b614c31"
+    unverified_child = "99999999-9999-4999-8999-999999999999"
+
+    class ScopedFake(RecordingFake):
+        def get_session(self, session_id):
+            sid = str(session_id)
+            if sid == SESSION:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": PROJECT,
+                        "created_at": "2026-12-08T21:09:36Z",
+                    }
+                ]
+            if sid == legit_child:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": PROJECT,
+                        "created_at": "2026-12-08T21:12:00Z",
+                    }
+                ]
+            if sid == upstream_sess:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": upstream_proj,
+                        "created_at": "2026-12-08T18:00:00Z",
+                    }
+                ]
+            raise RuntimeError("403 forbidden")
+
+        def get_conversation(self, session_id, **kwargs):
+            return {
+                "session_id": SESSION,
+                "messages": [
+                    {
+                        "role": "tool",
+                        "name": "run_cell",
+                        "content": (
+                            json.dumps({"session_id": upstream_sess, "project_id": upstream_proj})
+                            + f"\nReturned handle: chat:{legit_child}\n"
+                            + f"Returned handle: chat:{unverified_child}\n"
+                        ),
+                    }
+                ],
+            }
+
+        def get_tasks(self, project_id=None, **kwargs):
+            return []
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            eid = str(execution_id)
+            if eid == upstream_sess:
+                return {
+                    "execution_id": upstream_sess,
+                    "execution_type": "session",
+                    "cost_usd": 10.126708,
+                    "input_token_count": 5000,
+                    "completion_token_count": 500,
+                    "executions": [],
+                }
+            if eid == legit_child:
+                return {
+                    "execution_id": legit_child,
+                    "execution_type": "session",
+                    "cost_usd": 0.40,
+                    "input_token_count": 400,
+                    "completion_token_count": 40,
+                    "executions": [],
+                }
+            return {
+                "execution_id": SESSION,
+                "execution_type": "session",
+                "cost_usd": 1.20,
+                "input_token_count": 1000,
+                "completion_token_count": 100,
+                "executions": [],
+            }
+
+    dest = tmp_path / "mon"
+    dest.mkdir()
+    # Seed a polluted prior monitor.json containing the upstream session ID.
+    (dest / MONITOR_STATE_NAME).write_text(
+        json.dumps(
+            {
+                "schema_version": "kestrel.kosmos_monitor/v1",
+                "session_id": SESSION,
+                "project_id": PROJECT,
+                "linked_child_session_ids": [upstream_sess],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mon = _monitor(ScopedFake(), dest, Clock())
+    mon._load_state()
+    snap = mon.poll()
+    assert snap["linked_child_session_ids"] == [legit_child]
+    assert set(snap["excluded_child_session_ids"]) == {upstream_sess, unverified_child}
+    assert snap["spend"]["posted_child_sessions_usd"] == pytest.approx(0.40)
+    assert snap["spend"]["posted_total_usd"] == pytest.approx(1.60)
+    assert snap["spend"]["unposted_child_session_ids"] == []
+
+
+def test_stage_runner_extracts_upstream_handoff_exclusion_ids(tmp_path):
+    from kestrel.models.handoff import HandoffManifest, HandoffOutput
+    from kestrel.pipelines.stage_runner import _upstream_handoff_exclusion_ids
+
+    upstream_sess = "1fecfac9-0c24-48d3-92f1-2b79706b36c9"
+    upstream_proj = "f4181e67-8783-40d4-831d-7e7144f811a5"
+    hdir = tmp_path / "upstream_stage"
+    hdir.mkdir()
+    (hdir / "stage_handoff.json").write_text(
+        json.dumps({"session_id": upstream_sess, "project_id": upstream_proj}),
+        encoding="utf-8",
+    )
+    manifest = HandoffManifest(
+        producer="kestrel",
+        stage_id="upstream_stage",
+        run_id="run-1",
+        outputs=[HandoffOutput(name="stage_handoff.json", path="stage_handoff.json")],
+        n_completed=1,
+        n_pending=0,
+    )
+    (hdir / "handoff.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    sess_ids, proj_ids = _upstream_handoff_exclusion_ids({"upstream_stage": hdir})
+    assert sess_ids == {upstream_sess}
+    assert proj_ids == {upstream_proj}

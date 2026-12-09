@@ -1345,3 +1345,737 @@ def test_sub_project_and_child_session_usage_attribution_deduplicated(tmp_path):
     assert run.usage.extra["this_project_child_usd"] == pytest.approx(0.778925)
     assert run.usage.extra["child_usage_status"] == "unknown"
     assert run.usage.extra["unposted_child_ids"] == [child_sess_2]
+
+
+@pytest.mark.parametrize("handoff_kind", ["pending", "bad_completed"])
+def test_nocap_settled_idle_pending_handoff_exits_cleanly_without_redownloading(
+    tmp_path, handoff_kind
+):
+    now = [0.0]
+    sleeps = [0]
+
+    def monotonic():
+        return now[0]
+
+    def sleep(dt):
+        sleeps[0] += 1
+        if sleeps[0] > 30:
+            raise AssertionError("watchdog polled indefinitely on settled pending handoff")
+        now[0] += dt
+
+    class IdlePendingStage(FakeKosmos):
+        def __init__(self):
+            super().__init__()
+            self.poll_count = 0
+            self.entry_fetches = 0
+
+        def get_tasks(self, **kwargs):
+            self.poll_count += 1
+            return [
+                DumpNS(id=CHILD, project_id=PROJECT, status="success"),
+                DumpNS(id=MISSING, project_id=PROJECT, status="truncated"),
+            ]
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            return DumpNS(
+                messages=[
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "message_id": "msg-gate-1",
+                        "tool_calls": [
+                            {
+                                "id": "call-gate-1",
+                                "name": "send_message",
+                                "arguments": {"channel": "app", "wait": True, "display_text": ""},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "name": "send_message",
+                        "message_id": "msg-tool-1",
+                        "tool_call_id": "call-gate-1",
+                        "content": "Message sent.",
+                    },
+                ]
+            )
+
+        def search_data_storage(self, **kwargs):
+            return [
+                {
+                    "id": FILE_ID,
+                    "name": "stage.json",
+                    "revision_generation": 0,
+                    "created_at": "2026-12-08T09:00:38Z",
+                    "modified_at": "2026-12-08T09:00:38Z",
+                    "metadata": {"size": 256},
+                },
+                {
+                    "id": EXTRA,
+                    "name": "payload.json",
+                    "revision_generation": 0,
+                    "created_at": "2026-12-08T09:00:30Z",
+                    "modified_at": "2026-12-08T09:00:30Z",
+                    "metadata": {"size": 2},
+                },
+            ]
+
+        def get_data_storage_entry(self, data_storage_id):
+            self.entry_fetches += 1
+            if str(data_storage_id) == EXTRA:
+                return {"data_storage": {"name": "payload.json"}, "content": "{}"}
+            digest = sha256(b"{}").hexdigest()
+            payload = {
+                "stage_id": "stage",
+                "session_id": SESSION,
+                "pending": ["remaining-item"] if handoff_kind == "pending" else [],
+                "outputs": [
+                    {
+                        "name": "payload.json",
+                        "sha256": digest if handoff_kind == "pending" else "0" * 64,
+                    }
+                ],
+            }
+            return {"data_storage": {"name": "stage.json"}, "content": json.dumps(payload)}
+
+    fake = IdlePendingStage()
+    agent = KosmosAgentUnderTest(
+        fake,
+        timeout_s=None,
+        poll_interval_s=5.0,
+        usage_post_timeout_s=0.0,
+        required_handoff=HandoffSpec("stage.json", ("stage.json", "payload.json"), "stage"),
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+    harvest_steps = []
+    orig_complete_log = agent.complete_log
+
+    def spy_complete_log(dest):
+        if agent._final_harvest != (agent.last_session_id, dest.resolve()):
+            harvest_steps.append(sleeps[0])
+        return orig_complete_log(dest)
+
+    agent.complete_log = spy_complete_log  # type: ignore[method-assign]
+
+    result = run_artifact(
+        kosmos_test_artifact(),
+        agent,
+        complete_log_root=tmp_path,
+        run_id=f"nocap_{handoff_kind}",
+    )
+
+    assert result.status == AgentRunStatus.INCOMPLETE
+    assert fake.sends == 1
+    assert fake.interrupts == []
+    assert fake.cancels == []
+    # Only 1 download during polling (at t=0) + 1 final harvest (after 60s settle = 12 sleeps).
+    assert harvest_steps == [0, 12]
+    assert fake.entry_fetches == 4
+    state = json.loads((tmp_path / f"nocap_{handoff_kind}" / "monitor.json").read_text())
+    assert state["monitor_status"] == "incomplete"
+    assert state["observation_exit_reason"] == "pending_handoff"
+    assert state["stop_requested"] is False
+    assert state["stop_confirmed"] is False
+
+
+def test_pending_handoff_revision_change_triggers_redownload_and_completes(tmp_path):
+    now = [0.0]
+    sleeps = [0]
+
+    def monotonic():
+        return now[0]
+
+    def sleep(dt):
+        sleeps[0] += 1
+        now[0] += dt
+
+    rev2_id = "66666666-6666-4666-8666-666666666666"
+
+    class UpdatingHandoffStage(FakeKosmos):
+        def get_tasks(self, **kwargs):
+            return [DumpNS(id=CHILD, project_id=PROJECT, status="success")]
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            return _usage(children=False)
+
+        def get_conversation(self, session_id, limit=50):
+            return DumpNS(
+                messages=[
+                    {
+                        "role": "assistant",
+                        "content": "still finalizing" if sleeps[0] < 5 else "done",
+                        "message_id": f"msg-{sleeps[0]}",
+                        "tool_calls": None,
+                    }
+                ]
+            )
+
+        def search_data_storage(self, **kwargs):
+            rows = [
+                {
+                    "id": FILE_ID,
+                    "name": "stage.json",
+                    "revision_generation": 0,
+                    "modified_at": "2026-12-08T08:00:00Z",
+                    "metadata": {"size": 200},
+                },
+                {
+                    "id": EXTRA,
+                    "name": "payload.json",
+                    "revision_generation": 0,
+                    "modified_at": "2026-12-08T08:00:00Z",
+                    "metadata": {"size": 2},
+                },
+            ]
+            if sleeps[0] >= 5:
+                rows.append(
+                    {
+                        "id": rev2_id,
+                        "name": "stage.json",
+                        "revision_generation": 0,
+                        "modified_at": "2026-12-08T08:00:30Z",
+                        "metadata": {"size": 210},
+                    }
+                )
+            return rows
+
+        def get_data_storage_entry(self, data_storage_id):
+            if str(data_storage_id) == EXTRA:
+                return {"data_storage": {"name": "payload.json"}, "content": "{}"}
+            digest = sha256(b"{}").hexdigest()
+            is_rev2 = str(data_storage_id) == rev2_id
+            payload = {
+                "stage_id": "stage",
+                "session_id": SESSION,
+                "pending": [] if is_rev2 else ["still-working"],
+                "outputs": [{"name": "payload.json", "sha256": digest}],
+            }
+            return {"data_storage": {"name": "stage.json"}, "content": json.dumps(payload)}
+
+    fake = UpdatingHandoffStage()
+    agent = KosmosAgentUnderTest(
+        fake,
+        timeout_s=None,
+        poll_interval_s=5.0,
+        usage_post_timeout_s=0.0,
+        required_handoff=HandoffSpec("stage.json", ("stage.json", "payload.json"), "stage"),
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+    harvest_steps = []
+    orig_complete_log = agent.complete_log
+
+    def spy_complete_log(dest):
+        if agent._final_harvest != (agent.last_session_id, dest.resolve()):
+            harvest_steps.append(sleeps[0])
+        return orig_complete_log(dest)
+
+    agent.complete_log = spy_complete_log  # type: ignore[method-assign]
+
+    result = run_artifact(
+        kosmos_test_artifact(),
+        agent,
+        complete_log_root=tmp_path,
+        run_id="rev_update",
+    )
+
+    assert result.status == AgentRunStatus.COMPLETE
+    assert result.results[0].response.metadata["handoff_validated"] is True
+    # Downloaded on poll 1 (step 0, rev 1 pending), skipped polls 2-5 (steps 1-4) despite new
+    # messages, re-downloaded on poll 6 (step 5, rev 2 valid), plus 1 final harvest at step 5.
+    assert harvest_steps == [0, 5, 5]
+
+
+def test_harvest_caches_terminal_trajectories_on_disk_and_refetches_non_terminal(tmp_path):
+    from kestrel.integrations.kosmos_logs import extract_linked_child_session_ids
+
+    assert callable(extract_linked_child_session_ids)
+
+    class CachingTrajectoryFake(FakeKosmos):
+        def __init__(self):
+            super().__init__()
+            self.task_statuses = {CHILD: "success", EXTRA: "running"}
+            self.get_task_calls: list[tuple[str, bool]] = []
+            self.list_files_calls: list[str] = []
+
+        def get_job_event_usage(self, eid, etype):
+            return DumpNS(
+                cost_usd=1.0,
+                executions=[
+                    DumpNS(execution_id=CHILD, cost_usd=0.2),
+                    DumpNS(execution_id=EXTRA, cost_usd=0.3),
+                ],
+            )
+
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            if offset:
+                return []
+            return [
+                DumpNS(id=tid, project_id=PROJECT, status=st)
+                for tid, st in self.task_statuses.items()
+            ]
+
+        def get_task(self, eid, *, history=False, verbose=True):
+            self.get_task_calls.append((str(eid), bool(history)))
+            status = self.task_statuses.get(str(eid), "success")
+            return DumpNS(
+                id=str(eid),
+                project_id=PROJECT,
+                status=status,
+                agent_state={"steps": [{"k": status}]},
+            )
+
+        def list_files(self, eid):
+            self.list_files_calls.append(str(eid))
+            return [DumpNS(name="out.txt")]
+
+    fake = CachingTrajectoryFake()
+    dest = tmp_path / "traj_cache"
+
+    man1 = harvest_kosmos_session(
+        fake, dest, session_id=SESSION, project_id=PROJECT, history=True
+    )
+    assert man1["n_trajectories_fetched"] == 2
+    assert man1["n_trajectories_cache_hits"] == 0
+    assert (CHILD, False) in fake.get_task_calls
+    assert (EXTRA, False) in fake.get_task_calls
+
+    # Second harvest: CHILD is terminal on disk (cached), EXTRA is still running (re-fetched).
+    fake.get_task_calls.clear()
+    fake.list_files_calls.clear()
+    fake.task_statuses[EXTRA] = "success"
+    man2 = harvest_kosmos_session(
+        fake, dest, session_id=SESSION, project_id=PROJECT, history=True
+    )
+    assert man2["n_trajectories_fetched"] == 2
+    assert man2["n_trajectories_cache_hits"] == 1
+    assert [eid for eid, _ in fake.get_task_calls] == [EXTRA, EXTRA]
+    assert fake.list_files_calls == [EXTRA]
+
+    # Third harvest: both CHILD and EXTRA are terminal on disk -> zero get_task / list_files calls.
+    fake.get_task_calls.clear()
+    fake.list_files_calls.clear()
+    man3 = harvest_kosmos_session(
+        fake, dest, session_id=SESSION, project_id=PROJECT, history=True
+    )
+    assert man3["n_trajectories_fetched"] == 2
+    assert man3["n_trajectories_cache_hits"] == 2
+    assert fake.get_task_calls == []
+    assert fake.list_files_calls == []
+
+
+def test_extract_linked_child_session_ids_ignores_upstream_handoff_session_id():
+    from kestrel.integrations.kosmos_logs import extract_linked_child_session_ids
+
+    upstream_sid = "7e83521f-1c10-46b0-8887-9f1ab6c5cc97"
+    chat_child = "11111111-1111-1111-1111-111111111111"
+    subagent_child = "22222222-2222-2222-2222-222222222222"
+    dispatch_child = "33333333-3333-3333-3333-333333333333"
+    handoff_json = json.dumps(
+        {
+            "stage_id": "stage_c",
+            "session_id": upstream_sid,
+            "project_id": "75ee3fc9-36d9-42ca-a796-9df7256b61fc",
+            "pending": [],
+        },
+        indent=1,
+    )
+    conv = {
+        "session_id": SESSION,
+        "messages": [
+            {
+                "role": "tool",
+                "name": "run_cell",
+                "tool_call_id": "tc_read_handoff",
+                "content": handoff_json,
+            },
+            {
+                "role": "tool",
+                "name": "run_cell",
+                "tool_call_id": "tc_print_handoff",
+                "content": f"Loaded upstream handoff:\n{handoff_json}\nDone.",
+            },
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "tc_send",
+                        "function": {
+                            "name": "send_message",
+                            "arguments": json.dumps({"channel": "app", "display_text": "hi"}),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "send_message",
+                "tool_call_id": "tc_send",
+                "content": json.dumps({"session_id": dispatch_child}),
+            },
+            {
+                "role": "tool",
+                "name": "run_cell",
+                "tool_call_id": "tc_real_handles",
+                "content": (
+                    f"Returned handle: 'chat:{chat_child}'\n"
+                    f"PosixPath('/workspace/projects/{PROJECT}/subagents/{subagent_child}')\n"
+                ),
+            },
+        ],
+    }
+
+    found = extract_linked_child_session_ids(conv, parent_session_id=SESSION)
+    assert upstream_sid not in found
+    assert found == [dispatch_child, chat_child, subagent_child]
+
+
+def test_extract_linked_child_session_ids_ignores_generic_session_id_in_file_reads():
+    from kestrel.integrations.kosmos_logs import extract_linked_child_session_ids
+
+    upstream_sess = "1fecfac9-0c24-48d3-92f1-2b79706b36c9"
+    upstream_proj = "f4181e67-8783-40d4-831d-7e7144f811a5"
+    other_file_sess = "22222222-2222-4222-8222-222222222222"
+    foreign_subagent = "33333333-3333-4333-8333-333333333333"
+    legit_chat = "44444444-4444-4444-8444-444444444444"
+    legit_subagent = "55555555-5555-4555-8555-555555555555"
+    legit_spawned = "66666666-6666-4666-8666-666666666666"
+
+    conv = {
+        "session_id": SESSION,
+        "messages": [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_read",
+                        "function": {
+                            "name": "run_cell",
+                            "arguments": '{"code": "cat handoff.json"}',
+                        },
+                    },
+                    {
+                        "id": "call_spawn",
+                        "function": {
+                            "name": "spawn_subagent",
+                            "arguments": json.dumps({"task": "analyze"}),
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "tool",
+                "name": "run_cell",
+                "tool_call_id": "call_read",
+                "content": (
+                    json.dumps(
+                        {
+                            "session_id": upstream_sess,
+                            "project_id": upstream_proj,
+                            "inputs": [],
+                        },
+                        indent=2,
+                    )
+                    + f'\n{{"session_id": "{other_file_sess}"}}\n'
+                    + f"/workspace/projects/{upstream_proj}/subagents/{foreign_subagent}\n"
+                    + f"Submitted worker: chat:{legit_chat}\n"
+                    + f"/workspace/projects/{PROJECT}/subagents/{legit_subagent}\n"
+                ),
+            },
+            {
+                "role": "tool",
+                "name": "spawn_subagent",
+                "tool_call_id": "call_spawn",
+                "content": json.dumps({"session_id": legit_spawned, "project_id": PROJECT}),
+            },
+        ],
+    }
+
+    found = extract_linked_child_session_ids(
+        conv, parent_session_id=SESSION, project_id=PROJECT
+    )
+    assert found == [legit_chat, legit_subagent, legit_spawned]
+    assert upstream_sess not in found
+    assert other_file_sess not in found
+    assert foreign_subagent not in found
+
+
+def test_verify_child_session_scope_project_match_foreign_and_unavailable():
+    from datetime import UTC, datetime
+
+    from kestrel.integrations.kosmos_logs import verify_child_session_scope
+
+    parent_created = datetime(2026, 12, 8, 21, 9, 44, tzinfo=UTC)
+    same_proj_cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    foreign_cid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    sub_proj_cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    older_cid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    err_cid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+    upstream_proj = "f4181e67-8783-40d4-831d-7e7144f811a5"
+    sub_proj = "366c860b-60fe-4b80-a559-9bfd6b270ad3"
+
+    class ScopeClient:
+        def get_session(self, session_id):
+            sid = str(session_id)
+            if sid == same_proj_cid:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": PROJECT,
+                        "created_at": "2026-12-08T21:10:00Z",
+                    }
+                ]
+            if sid == foreign_cid:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": upstream_proj,
+                        "created_at": "2026-12-08T21:11:00Z",
+                    }
+                ]
+            if sid == sub_proj_cid:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": sub_proj,
+                        "created_at": "2026-12-08T21:15:00Z",
+                    }
+                ]
+            if sid == older_cid:
+                return [
+                    {
+                        "id": sid,
+                        "type": "project",
+                        "type_id": sub_proj,
+                        "created_at": "2026-12-08T19:00:00Z",
+                    }
+                ]
+            raise RuntimeError("503 service unavailable")
+
+    client = ScopeClient()
+
+    # Matching project is allowed.
+    res_same = verify_child_session_scope(
+        client,
+        same_proj_cid,
+        project_id=PROJECT,
+        parent_session_id=SESSION,
+        parent_created_at=parent_created,
+    )
+    assert res_same["allowed"] is True
+    assert res_same["reason"] == "project_match"
+
+    # Foreign project (non-explicit handle) is rejected.
+    res_foreign = verify_child_session_scope(
+        client,
+        foreign_cid,
+        project_id=PROJECT,
+        parent_session_id=SESSION,
+        parent_created_at=parent_created,
+    )
+    assert res_foreign["allowed"] is False
+    assert res_foreign["reason"] == "foreign_project"
+
+    # Explicit handle spawning a new sub-project after parent creation is allowed.
+    res_sub = verify_child_session_scope(
+        client,
+        sub_proj_cid,
+        project_id=PROJECT,
+        parent_session_id=SESSION,
+        parent_created_at=parent_created,
+        explicit_handle=True,
+    )
+    assert res_sub["allowed"] is True
+    assert res_sub["reason"] == "explicit_sub_project"
+    assert res_sub["sub_project_id"] == sub_proj
+
+    # Explicit handle predating parent session is rejected.
+    res_older = verify_child_session_scope(
+        client,
+        older_cid,
+        project_id=PROJECT,
+        parent_session_id=SESSION,
+        parent_created_at=parent_created,
+        explicit_handle=True,
+    )
+    assert res_older["allowed"] is False
+    assert res_older["reason"] == "predates_parent_session"
+
+    # Explicit handle belonging to an excluded upstream project is rejected.
+    res_excl_proj = verify_child_session_scope(
+        client,
+        foreign_cid,
+        project_id=PROJECT,
+        parent_session_id=SESSION,
+        exclude_project_ids={upstream_proj},
+        parent_created_at=parent_created,
+        explicit_handle=True,
+    )
+    assert res_excl_proj["allowed"] is False
+    assert res_excl_proj["reason"] == "excluded_project_id"
+
+    # get_session error rejects candidate as unverified (and non-cacheable for retry).
+    res_err = verify_child_session_scope(
+        client, err_cid, project_id=PROJECT, parent_session_id=SESSION, explicit_handle=True
+    )
+    assert res_err["allowed"] is False
+    assert res_err["reason"] == "get_session_error"
+    assert res_err["cacheable"] is False
+
+    # Missing get_session rejects candidate as unavailable; exclude_ids short-circuits.
+    class NoGetSession:
+        pass
+
+    res_unavail = verify_child_session_scope(
+        NoGetSession(), same_proj_cid, project_id=PROJECT, parent_session_id=SESSION
+    )
+    assert res_unavail["allowed"] is False
+    assert res_unavail["reason"] == "get_session_unavailable"
+
+    res_excl = verify_child_session_scope(
+        NoGetSession(), same_proj_cid, project_id=PROJECT, exclude_ids={same_proj_cid}
+    )
+    assert res_excl["allowed"] is False
+    assert res_excl["reason"] == "excluded_session_id"
+
+
+def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend(tmp_path):
+    upstream_sess = "16abd1b8-a8d4-463b-a2c6-02222de924ee"
+    upstream_proj = "86756165-5a74-476c-a1ae-5cf52737a1fc"
+    same_proj_child = "36e6b57d-bcd6-4f3d-a801-4db23b614c31"
+    unverified_sess = "77777777-7777-4777-8777-777777777777"
+
+    class ChainedClient(FakeKosmos):
+        def get_session(self, session_id):
+            sid = str(session_id)
+            if sid == SESSION:
+                return [
+                    {
+                        "id": sid,
+                        "type_id": PROJECT,
+                        "type": "project",
+                        "created_at": "2026-12-08T21:09:44Z",
+                    }
+                ]
+            if sid == same_proj_child:
+                return [
+                    {
+                        "id": sid,
+                        "type_id": PROJECT,
+                        "type": "project",
+                        "created_at": "2026-12-08T21:15:44Z",
+                    }
+                ]
+            if sid == upstream_sess:
+                return [
+                    {
+                        "id": sid,
+                        "type_id": upstream_proj,
+                        "type": "project",
+                        "created_at": "2026-12-08T18:00:00Z",
+                    }
+                ]
+            raise RuntimeError("503 unavailable")
+
+        def get_conversation(self, session_id, **kwargs):
+            return DumpNS(
+                session_id=SESSION,
+                has_more=False,
+                messages=[
+                    {"role": "user", "content": "run chained stage", "tool_calls": None},
+                    {
+                        "role": "tool",
+                        "name": "run_cell",
+                        "content": (
+                            json.dumps({"session_id": upstream_sess, "project_id": upstream_proj})
+                            + f"\nSubmitted worker: chat:{same_proj_child}\n"
+                        ),
+                        "tool_calls": None,
+                    },
+                ],
+            )
+
+        def get_tasks(self, project_id=None, **kwargs):
+            return []
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            eid = str(execution_id)
+            if eid == upstream_sess:
+                return DumpNS(
+                    execution_id=upstream_sess,
+                    execution_type="session",
+                    input_token_count=99999,
+                    completion_token_count=9999,
+                    cost_usd=34.816853,
+                    subagent_cost_usd=0.0,
+                    executions=[
+                        DumpNS(
+                            execution_id=upstream_sess,
+                            execution_type="session",
+                            agent="job-futurehouse-rlm-sn",
+                            cost_usd=34.816853,
+                            input_token_count=99999,
+                            completion_token_count=9999,
+                        )
+                    ],
+                )
+            if eid == same_proj_child:
+                return DumpNS(
+                    execution_id=same_proj_child,
+                    execution_type="session",
+                    input_token_count=500,
+                    completion_token_count=50,
+                    cost_usd=0.75,
+                    subagent_cost_usd=0.0,
+                    executions=[
+                        DumpNS(
+                            execution_id=same_proj_child,
+                            execution_type="session",
+                            agent="job-futurehouse-data-analysis-chat",
+                            cost_usd=0.75,
+                            input_token_count=500,
+                            completion_token_count=50,
+                        )
+                    ],
+                )
+            return DumpNS(
+                execution_id=SESSION,
+                execution_type="session",
+                input_token_count=1000,
+                completion_token_count=100,
+                cost_usd=3.15,
+                subagent_cost_usd=0.0,
+                executions=[
+                    DumpNS(
+                        execution_id=SESSION,
+                        execution_type="session",
+                        agent="job-futurehouse-rlm-sn",
+                        cost_usd=3.15,
+                        input_token_count=1000,
+                        completion_token_count=100,
+                    )
+                ],
+            )
+
+    man = harvest_kosmos_session(
+        ChainedClient(),
+        tmp_path / "chained",
+        session_id=SESSION,
+        project_id=PROJECT,
+        linked_child_session_ids=[upstream_sess, unverified_sess],
+    )
+    assert man["linked_child_session_ids"] == [same_proj_child]
+    assert set(man["excluded_child_session_ids"]) == {upstream_sess, unverified_sess}
+    assert man["child_session_scope_rejections"][upstream_sess] == "predates_parent_session"
+    assert man["child_session_scope_rejections"][unverified_sess] == "get_session_error"
+    assert man["cost_usd"]["this_project_child_sessions"] == pytest.approx(0.75)
+    assert man["cost_usd"]["session_and_this_project"] == pytest.approx(3.90)
+    assert man["cost_usd"]["unposted_child_session_ids"] == []

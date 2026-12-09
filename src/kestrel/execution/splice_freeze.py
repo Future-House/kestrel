@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from kestrel.models.handoff import HandoffManifest, HandoffOutput
@@ -86,11 +88,17 @@ def named_record_paths(log_dir: Path, names: Sequence[str]) -> list[Path]:
     return direct + sorted((log_dir / "files" / "project_entries").glob("*.json"))
 
 
-def named_bytes(log_dir: Path, name: str) -> Iterator[bytes]:
+def iter_named_sources(log_dir: Path, name: str) -> Iterator[Path | bytes]:
+    """Yield readable sources for ``name`` without loading non-inlined files into memory.
+
+    Direct files, ``files/<name>`` mirrors, and ``.content`` sidecars are yielded as
+    ``Path`` objects for streaming SHA-256 verification and copy-based materialization;
+    inline JSON ``content`` strings are yielded as UTF-8 ``bytes``.
+    """
     direct, mirror, *entries = named_record_paths(log_dir, [name])
     for path in (direct, mirror):
         if path.is_file():
-            yield path.read_bytes()
+            yield path
     for path in entries:
         try:
             payload = json.loads(path.read_bytes())
@@ -104,11 +112,53 @@ def named_bytes(log_dir: Path, name: str) -> Iterator[bytes]:
         sidecar = path.with_suffix(".content")
         if sidecar.is_file():
             try:
-                data = sidecar.read_bytes()
+                if sidecar.stat().st_size > 0:
+                    yield sidecar
+            except OSError:
+                continue
+
+
+def _source_sha256(src: Path | bytes) -> str:
+    if isinstance(src, Path):
+        return sha256_file(src)
+    return "sha256:" + hashlib.sha256(src).hexdigest()
+
+
+def _materialize_source(src: Path | bytes, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(src, Path):
+        if dest.is_file() and src.resolve() == dest.resolve():
+            return dest
+        with NamedTemporaryFile(mode="wb", dir=dest.parent, delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            shutil.copyfile(src, staged)
+            staged.replace(dest)
+        finally:
+            staged.unlink(missing_ok=True)
+        return dest
+    with NamedTemporaryFile(mode="wb", dir=dest.parent, delete=False) as temp:
+        staged = Path(temp.name)
+        try:
+            temp.write(src)
+            temp.close()
+            staged.replace(dest)
+        finally:
+            staged.unlink(missing_ok=True)
+    return dest
+
+
+def named_bytes(log_dir: Path, name: str) -> Iterator[bytes]:
+    for src in iter_named_sources(log_dir, name):
+        if isinstance(src, Path):
+            try:
+                data = src.read_bytes()
             except OSError:
                 continue
             if data:
                 yield data
+        elif src:
+            yield src
 
 
 def undownloaded_named_entries(log_dir: Path, names: Sequence[str] | set[str]) -> list[str]:
@@ -128,7 +178,7 @@ def undownloaded_named_entries(log_dir: Path, names: Sequence[str] | set[str]) -
             present_in_entries.add(entry_name)
     undownloaded: list[str] = []
     for name in sorted(set(names)):
-        if name in present_in_entries and next(named_bytes(log_dir, name), None) is None:
+        if name in present_in_entries and next(iter_named_sources(log_dir, name), None) is None:
             undownloaded.append(name)
     return undownloaded
 
@@ -137,9 +187,8 @@ def _write_named(log_dir: Path, name: str) -> Path | None:
     direct = log_dir / name
     if direct.is_file():
         return direct
-    for body in named_bytes(log_dir, name):
-        direct.write_bytes(body)
-        return direct
+    for src in iter_named_sources(log_dir, name):
+        return _materialize_source(src, direct)
     return None
 
 
@@ -171,6 +220,7 @@ def kestrel_handoff_from_manifest(
     source_name: str,
     source_bytes: bytes | None = None,
     companion_bytes: Mapping[str, bytes] | None = None,
+    companion_digests: Mapping[str, str] | None = None,
 ) -> HandoffManifest | None:
     """Build ``kestrel.handoff/v1`` from a JSON object and on-disk bytes.
 
@@ -187,6 +237,15 @@ def kestrel_handoff_from_manifest(
         path = log_dir / name
         if name == source_name and source_bytes is not None:
             digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
+        elif companion_digests is not None:
+            if name not in companion_digests:
+                return None
+            raw_digest = companion_digests[name]
+            digest = (
+                raw_digest
+                if raw_digest.startswith("sha256:")
+                else "sha256:" + _bare_sha(raw_digest)
+            )
         elif companion_bytes is not None:
             if name not in companion_bytes:
                 return None
@@ -253,11 +312,21 @@ def select_splice_handoff(
     expected_session_id: str | None = None,
 ) -> tuple[str, list[str], tuple[bytes, HandoffManifest] | None]:
     """Select a unique complete source without materializing or changing any files."""
-    companions = {
-        name: next(named_bytes(log_dir, name), None) for name in names if name != source_name
+    log_dir = Path(log_dir)
+    companion_sources: dict[str, list[Path | bytes]] = {
+        name: list(iter_named_sources(log_dir, name)) for name in names if name != source_name
     }
-    missing = [name for name, body in companions.items() if body is None]
-    companion_bytes = {name: body for name, body in companions.items() if body is not None}
+    missing = [name for name, srcs in companion_sources.items() if not srcs]
+    digest_cache: dict[tuple[str, int], str] = {}
+
+    def _cached_digest(name: str, idx: int, src: Path | bytes) -> str:
+        key = (name, idx)
+        cached = digest_cache.get(key)
+        if cached is None:
+            cached = _source_sha256(src)
+            digest_cache[key] = cached
+        return cached
+
     selected: tuple[bytes, HandoffManifest] | None = None
     seen = set()
     for body in named_bytes(log_dir, source_name):
@@ -278,13 +347,43 @@ def select_splice_handoff(
         session_id = source.get("session_id")
         if expected_session_id is not None and session_id not in (None, expected_session_id):
             continue
+        declared: dict[str, str] = {}
+        for item in _refs(source.get("outputs")):
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("sha256"), str)
+            ):
+                declared[item["name"]] = _bare_sha(item["sha256"])
+        matched_digests: dict[str, str] = {}
+        all_matched = True
+        for comp_name, srcs in companion_sources.items():
+            expected_sha = declared.get(comp_name)
+            if not expected_sha:
+                all_matched = False
+                break
+            found_digest: str | None = None
+            for idx, src in enumerate(srcs):
+                try:
+                    cand_digest = _cached_digest(comp_name, idx, src)
+                except OSError:
+                    continue
+                if _bare_sha(cand_digest) == expected_sha:
+                    found_digest = cand_digest
+                    break
+            if found_digest is None:
+                all_matched = False
+                break
+            matched_digests[comp_name] = found_digest
+        if not all_matched:
+            continue
         manifest = kestrel_handoff_from_manifest(
             log_dir,
             source,
             names,
             source_name=source_name,
             source_bytes=body,
-            companion_bytes=companion_bytes,
+            companion_digests=matched_digests,
         )
         if manifest is not None:
             if selected is not None:
@@ -294,6 +393,138 @@ def select_splice_handoff(
         missing.append(source_name)
     status = "available" if selected else "missing" if not seen else "incomplete"
     return status, missing, selected
+
+
+def verify_stage_handoff(
+    log_dir: Path,
+    *,
+    stage_binding: Mapping[str, Any],
+    expected_session_id: str | None = None,
+) -> tuple[str, tuple[bytes, HandoffManifest] | None]:
+    """Verify a stage's completed handoff manifest and companions against ``stage_binding``.
+
+    Excludes any candidate handoff whose SHA-256 matches ``stage_binding['input_checksums']``,
+    matches ``stage_binding['stage_id']`` against ``stage_id``/``splice_id``, requires
+    ``pending == []`` (``n_pending == 0``), and verifies every declared/required companion
+    file's SHA-256 across all harvested project entries.
+    """
+    source_name = stage_binding.get("handoff_source_name")
+    if (
+        not isinstance(source_name, str)
+        or not source_name.strip()
+        or source_name in {".", ".."}
+        or Path(source_name).name != source_name
+    ):
+        return "unconfigured", None
+
+    raw_stage_id = stage_binding.get("stage_id")
+    expected_stage_id = (
+        raw_stage_id.strip() if isinstance(raw_stage_id, str) and raw_stage_id.strip() else None
+    )
+
+    raw_inputs = stage_binding.get("input_checksums")
+    excluded_input_shas: dict[str, str] = {}
+    if isinstance(raw_inputs, Mapping):
+        for k, v in raw_inputs.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                excluded_input_shas[k] = _bare_sha(v)
+
+    raw_required = (
+        stage_binding.get("required_outputs")
+        or stage_binding.get("handoff_files")
+        or ()
+    )
+    required_outputs: tuple[str, ...] = tuple(
+        name
+        for name in raw_required
+        if isinstance(name, str)
+        and name
+        and name != source_name
+        and name not in {".", ".."}
+        and Path(name).name == name
+    )
+
+    log_dir = Path(log_dir)
+    selected: tuple[bytes, HandoffManifest] | None = None
+    seen: set[bytes] = set()
+    excluded_source_sha = excluded_input_shas.get(source_name)
+
+    for body in named_bytes(log_dir, source_name):
+        if body in seen:
+            continue
+        seen.add(body)
+        if excluded_source_sha and hashlib.sha256(body).hexdigest() == excluded_source_sha:
+            continue
+        try:
+            source = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(source, dict):
+            continue
+        if source.get("pending") != []:
+            continue
+        if "n_pending" in source and source.get("n_pending") != 0:
+            continue
+        cand_stage = source.get("stage_id") or source.get("splice_id")
+        if expected_stage_id is not None and cand_stage != expected_stage_id:
+            continue
+        cand_session = source.get("session_id")
+        if expected_session_id is not None and cand_session not in (None, expected_session_id):
+            continue
+        raw_outputs = source.get("outputs")
+        if not isinstance(raw_outputs, list):
+            continue
+        declared: dict[str, str] = {}
+        for item in raw_outputs:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("sha256"), str)
+                and item["name"].strip()
+                and item["sha256"].strip()
+            ):
+                declared[item["name"]] = _bare_sha(item["sha256"])
+        if required_outputs and not (set(required_outputs) <= set(declared)):
+            continue
+        companion_names = tuple(sorted((set(declared) | set(required_outputs)) - {source_name}))
+        matched_digests: dict[str, str] = {}
+        all_matched = True
+        for comp_name in companion_names:
+            expected_sha = declared.get(comp_name)
+            if not expected_sha:
+                all_matched = False
+                break
+            found_digest: str | None = None
+            for src in iter_named_sources(log_dir, comp_name):
+                try:
+                    cand_digest = _source_sha256(src)
+                except OSError:
+                    continue
+                if _bare_sha(cand_digest) == expected_sha:
+                    found_digest = cand_digest
+                    break
+            if found_digest is None:
+                all_matched = False
+                break
+            matched_digests[comp_name] = found_digest
+        if not all_matched:
+            continue
+        manifest = kestrel_handoff_from_manifest(
+            log_dir,
+            source,
+            (source_name, *companion_names),
+            source_name=source_name,
+            source_bytes=body,
+            companion_digests=matched_digests,
+        )
+        if manifest is not None and manifest.n_pending == 0:
+            if selected is not None:
+                return "ambiguous", None
+            selected = (body, manifest)
+
+    if selected is not None:
+        return "available", selected
+    return ("missing" if not seen else "incomplete"), None
 
 
 def prepare_log_for_promote(
@@ -318,7 +549,18 @@ def prepare_log_for_promote(
     if selected is None:
         return {"complete": False, "missing": missing, "handoff": None, "status": status}
     body, manifest = selected
-    materialize_named_files(log_dir, [name for name in names if name != source_name])
+    for item in manifest.outputs:
+        if item.name == source_name:
+            continue
+        expected_sha = _bare_sha(item.sha256 or "")
+        for src in iter_named_sources(log_dir, item.name):
+            try:
+                cand_digest = _source_sha256(src)
+            except OSError:
+                continue
+            if _bare_sha(cand_digest) == expected_sha:
+                _materialize_source(src, log_dir / item.name)
+                break
     (log_dir / source_name).write_bytes(body)
     dest.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return {"complete": True, "missing": [], "handoff": str(dest), "status": status}

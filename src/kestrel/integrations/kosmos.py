@@ -19,6 +19,7 @@ import re
 import signal
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -31,6 +32,7 @@ from kestrel.execution.attachments import (
     upload_attachments,
 )
 from kestrel.execution.handoff_continuation import (
+    DEFAULT_HANDOFF_NUDGE_SETTLE_S,
     AmbiguityReason,
     HandoffCheckResult,
     HandoffContinuationPolicy,
@@ -54,6 +56,7 @@ from kestrel.execution.splice_freeze import (
     named_bytes,
     select_splice_handoff,
     undownloaded_named_entries,
+    verify_stage_handoff,
 )
 from kestrel.integrations.edison import (
     _status,
@@ -66,23 +69,30 @@ from kestrel.integrations.kosmos_logs import (
     _WORKER_TERMINAL,
     DEFAULT_KOSMOS_LOG_ROOT,
     DEFAULT_MAX_SIGNED_URL_BYTES,
+    DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
     SESSION_USAGE_TYPE,
     _field,
     _messages,
+    _norm_session_id,
     _payload_project_id,
     _row_session_id,
     _row_task_id,
+    _session_created_at,
     as_id,
     assistant_turn_stopped,
     child_session_activity_state,
+    extract_child_session_ids,
     extract_linked_child_session_ids,
     harvest_kosmos_session,
     list_project_sessions,
     list_project_tasks,
     posted_session_and_project_usd,
     project_entry_names,
+    project_entry_revision_key,
+    project_entry_snapshot,
     unanswered_child_dispatch,
     uuid_or_str,
+    verify_child_session_scope,
     write_json,
 )
 from kestrel.integrations.kosmos_monitor import (
@@ -140,6 +150,13 @@ def _turn_key_from_conversation(conv: Any, *, gate_id: str | None = None) -> str
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return f"msg:{len(msgs)}:{digest}"
+
+
+def _conversation_tail_key(conv: Any) -> tuple[Any, ...]:
+    msgs = _messages(conv)
+    if not msgs:
+        return (0, None)
+    return (len(msgs), _turn_key_from_conversation(conv, gate_id=_acknowledged_app_gate(conv)))
 
 
 def _evaluate_heuristic_turn_idle(
@@ -539,6 +556,7 @@ class KosmosAgentUnderTest:
         span_addendum: bool = False,
         required_handoff: HandoffSpec | None = None,
         handoff_continuation: HandoffContinuationPolicy | None = None,
+        idle_handoff_settle_s: float = DEFAULT_HANDOFF_NUDGE_SETTLE_S,
         api_stage: str | None = None,
         service_uri: str | None = None,
         deployment_suffix: str | None = None,
@@ -550,6 +568,7 @@ class KosmosAgentUnderTest:
         child_usage_poll_interval_s: float = 30.0,
         child_usage_max_per_poll: int = 8,
         max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
+        max_total_signed_url_bytes: int | None = DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
         signed_url_opener: Any = None,
         sleep: Any = None,
         monotonic: Any = None,
@@ -564,6 +583,13 @@ class KosmosAgentUnderTest:
             raise ValueError("ttl_seconds must be an integer between 60 and 86400")
         if poll_interval_s < 0:
             raise ValueError("poll_interval_s must be >= 0")
+        if (
+            isinstance(idle_handoff_settle_s, bool)
+            or not isinstance(idle_handoff_settle_s, (int, float))
+            or not isfinite(idle_handoff_settle_s)
+            or idle_handoff_settle_s < 0
+        ):
+            raise ValueError("idle_handoff_settle_s must be a finite non-negative number")
         self.client = client
         self.job_name = job_name
         self.name = name or f"kosmos:{job_name}"
@@ -571,6 +597,7 @@ class KosmosAgentUnderTest:
         self.timeout_s = timeout_s
         self.ttl_seconds = ttl_seconds
         self.poll_interval_s = poll_interval_s
+        self.idle_handoff_settle_s = float(idle_handoff_settle_s)
         self.min_runtime_s = min_runtime_s
         # Retain min_stable_polls for callers; message stability is not a completion signal.
         self.deployment_suffix = _validate_deployment_suffix(deployment_suffix)
@@ -596,6 +623,7 @@ class KosmosAgentUnderTest:
         )
         self.upload_addendum = bool(upload_addendum)
         self.max_signed_url_bytes = max_signed_url_bytes
+        self.max_total_signed_url_bytes = max_total_signed_url_bytes
         self.signed_url_opener = signed_url_opener
         self.persona_id = persona_id
         self.project_id = str(project_id) if project_id else None
@@ -609,6 +637,7 @@ class KosmosAgentUnderTest:
             self.persona_name = "kestrel-kosmos-watchdog"
         self.execution_type = execution_type
         self.complete_log_dir = Path(complete_log_dir) if complete_log_dir else None
+        self._skip_trajectories_during_harvest = False
         if usd_cap is not None or budget is not None:
             raise ValueError(
                 "Kosmos per-session posted-spend stop caps (usd_cap/budget) were removed "
@@ -676,6 +705,13 @@ class KosmosAgentUnderTest:
         self._child_session_usage: dict[str, Any] = {}
         self._child_session_usage_polled_at: dict[str, float] = {}
         self._child_session_usage_errors: dict[str, str] = {}
+        self._sub_project_ids: set[str] = set()
+        self._exclude_child_session_ids: set[str] = set()
+        self._exclude_project_ids: set[str] = set()
+        self._excluded_child_session_reasons: dict[str, str] = {}
+        self._child_session_verification_cache: dict[str, dict[str, Any]] = {}
+        self._parent_created_at: datetime | None = None
+        self._parent_session_checked: bool = False
         self._last_project_tasks_error: str | None = None
         if self.complete_log_dir is not None:
             self._span_log = SpanLog.in_log_dir(self.complete_log_dir, vocab=self.span_vocab)
@@ -870,6 +906,66 @@ class KosmosAgentUnderTest:
                 self._child_session_statuses_map[cid] = status_val
         return added
 
+    def _resolve_parent_created_at(self) -> datetime | None:
+        if self._parent_session_checked:
+            return self._parent_created_at
+        if not self.last_session_id:
+            return None
+        self._parent_session_checked = True
+        getter = getattr(self.client, "get_session", None)
+        if not callable(getter):
+            return None
+        with contextlib.suppress(Exception):
+            payload = getter(uuid_or_str(self.last_session_id))
+            self._parent_created_at = _session_created_at(payload)
+        return self._parent_created_at
+
+    def _verify_child_session_candidates(
+        self,
+        ids: Iterable[str],
+        *,
+        explicit_handles: Iterable[str] = (),
+    ) -> list[str]:
+        explicit_set = {
+            nid for raw in explicit_handles if (nid := _norm_session_id(raw))
+        }
+        parent_created = self._resolve_parent_created_at()
+        verified: list[str] = []
+        existing = set(self._linked_child_session_ids)
+        for raw_cid in ids:
+            cid = _norm_session_id(raw_cid)
+            if not cid or cid == _norm_session_id(self.last_session_id):
+                continue
+            if cid in existing:
+                verified.append(cid)
+                continue
+            cached = self._child_session_verification_cache.get(cid)
+            if cached is not None:
+                ver = cached
+            else:
+                ver = verify_child_session_scope(
+                    self.client,
+                    cid,
+                    project_id=self.project_id,
+                    parent_session_id=self.last_session_id,
+                    allowed_sub_project_ids=self._sub_project_ids,
+                    exclude_ids=self._exclude_child_session_ids,
+                    exclude_project_ids=self._exclude_project_ids,
+                    parent_created_at=parent_created,
+                    explicit_handle=cid in explicit_set,
+                )
+                if ver["cacheable"]:
+                    self._child_session_verification_cache[cid] = ver
+            if not ver["allowed"]:
+                self._excluded_child_session_reasons[cid] = ver["reason"]
+                continue
+            self._excluded_child_session_reasons.pop(cid, None)
+            sub_pid = ver.get("sub_project_id")
+            if sub_pid and sub_pid != str(self.project_id):
+                self._sub_project_ids.add(sub_pid)
+            verified.append(cid)
+        return verified
+
     def _discover_project_child_sessions(self) -> dict[str, str]:
         """Prefer a project-scoped session listing API when the client supports it."""
         if not self.project_id:
@@ -878,8 +974,11 @@ class KosmosAgentUnderTest:
         if not errors and rows:
             discovered: dict[str, str] = {}
             for row in rows:
-                sid = _row_session_id(row)
-                if not sid or sid == self.last_session_id:
+                sid = _norm_session_id(_row_session_id(row))
+                if not sid or sid == _norm_session_id(self.last_session_id):
+                    continue
+                if sid in self._exclude_child_session_ids:
+                    self._excluded_child_session_reasons[sid] = "excluded_session_id"
                     continue
                 if _payload_project_id(row) not in (None, self.project_id):
                     continue
@@ -891,15 +990,32 @@ class KosmosAgentUnderTest:
         return dict(self._child_session_statuses_map)
 
     def _discover_transcript_child_sessions(self, conv: Any) -> list[str]:
-        """Discover child chat session IDs referenced in conversation tool-call payloads."""
+        """Discover verified child chat session IDs referenced in conversation tool payloads."""
         if conv is None:
             return []
-        found = extract_linked_child_session_ids(
-            conv, parent_session_id=self.last_session_id
+        explicit_handles = extract_child_session_ids(
+            conv, session_id=self.last_session_id, project_id=self.project_id
         )
-        if not found:
+        found = extract_linked_child_session_ids(
+            conv,
+            parent_session_id=self.last_session_id,
+            project_id=self.project_id,
+            exclude_ids=self._exclude_child_session_ids,
+        )
+        candidates: list[str] = []
+        seen_cands: set[str] = set()
+        for cid in (*explicit_handles, *found):
+            if cid not in seen_cands:
+                seen_cands.add(cid)
+                candidates.append(cid)
+        if not candidates:
             return []
-        return self._record_linked_child_sessions(found, source="conversation_tool_payload")
+        verified = self._verify_child_session_candidates(
+            candidates, explicit_handles=explicit_handles
+        )
+        if not verified:
+            return []
+        return self._record_linked_child_sessions(verified, source="conversation_tool_payload")
 
     def _poll_child_session_usage(self, *, force_all: bool = False) -> None:
         """Query per-child session usage with polling-interval and fan-out throttling."""
@@ -1251,6 +1367,7 @@ class KosmosAgentUnderTest:
             }
             self._write_span_log(dest)
             return
+        include_trajectories = not self._skip_trajectories_during_harvest
         self.last_manifest = harvest_kosmos_session(
             self.client,
             dest,
@@ -1265,8 +1382,16 @@ class KosmosAgentUnderTest:
             cancel_attempts=list(self._cancel_attempts),
             linked_child_session_ids=list(self._linked_child_session_ids),
             child_session_usages=dict(self._child_session_usage),
+            exclude_child_session_ids=set(self._exclude_child_session_ids),
+            exclude_project_ids=set(self._exclude_project_ids),
             max_signed_url_bytes=self.max_signed_url_bytes,
+            max_total_signed_url_bytes=self.max_total_signed_url_bytes,
+            signed_url_names=(
+                self.required_handoff.names if self.required_handoff is not None else None
+            ),
             signed_url_opener=self.signed_url_opener,
+            include_trajectories=include_trajectories,
+            progress_cb=(lambda msg: print(msg, flush=True)) if include_trajectories else None,
             extra_manifest=_drop_empty(
                 {
                     "stop_reason": self._stop_reason,
@@ -1479,6 +1604,8 @@ class KosmosAgentUnderTest:
             tokens=_session_tokens(response),
             project_child_ids=kids,
             linked_child_session_ids=list(self._linked_child_session_ids),
+            excluded_child_session_ids=sorted(self._excluded_child_session_reasons),
+            child_session_scope_rejections=dict(sorted(self._excluded_child_session_reasons.items())),
         )
         self._note_children_from_usage(response, kids)
         return response
@@ -1750,11 +1877,21 @@ class KosmosAgentUnderTest:
         stage_binding: dict[str, Any] | None = None,
         resume_state: dict[str, Any] | None = None,
         continuation: str | None = None,
+        exclude_child_session_ids: Iterable[str] | None = None,
+        exclude_project_ids: Iterable[str] | None = None,
     ) -> AgentResponse:
         self.last_session_elapsed_s = None
         self.setup_timed_out_before_dispatch = False
         self._launch_steps = []
         self._dispatch_attempted = False
+        for raw_cid in exclude_child_session_ids or ():
+            nid = _norm_session_id(raw_cid)
+            if nid:
+                self._exclude_child_session_ids.add(nid)
+        for raw_pid in exclude_project_ids or ():
+            nid = _norm_session_id(raw_pid)
+            if nid:
+                self._exclude_project_ids.add(nid)
         if self.complete_log_dir is None:
             self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
         dest = self.complete_log_dir
@@ -1790,9 +1927,8 @@ class KosmosAgentUnderTest:
             segments = list(prior["segments"])
             start_posted = prior["spend"].get("posted_total_usd")
             prior_linked = prior.get("linked_child_session_ids") or []
-            if isinstance(prior_linked, list) and prior_linked:
-                self._record_linked_child_sessions(prior_linked, source="resume_state")
         else:
+            prior_linked = []
             if continuation is not None:
                 raise ValueError("Kosmos continuation requires resume state")
             if self.project_id is None:
@@ -1807,6 +1943,10 @@ class KosmosAgentUnderTest:
 
         project_id = self.project_id
         self.last_session_id = session_id
+        if isinstance(prior_linked, list) and prior_linked:
+            verified_prior = self._verify_child_session_candidates(prior_linked)
+            if verified_prior:
+                self._record_linked_child_sessions(verified_prior, source="resume_state")
         launched = datetime.now(UTC).isoformat()
         self._watchdog_state = {
             "schema_version": MONITOR_SCHEMA,
@@ -1917,7 +2057,48 @@ class KosmosAgentUnderTest:
         handoff_validated = False
         timed_out = False
         continued_gate = None
-        settle_tracker = SettleTracker(policy.settle_seconds) if policy is not None else None
+        idle_handoff_reason: str | None = None
+        last_handoff_cache_key: tuple[Any, ...] | None = None
+        last_handoff_result: HandoffCheckResult | None = None
+        settle_seconds = (
+            policy.settle_seconds if policy is not None else self.idle_handoff_settle_s
+        )
+        settle_tracker = (
+            SettleTracker(settle_seconds) if self.required_handoff is not None else None
+        )
+
+        def _check_handoff_cached(
+            names: set[str] | None,
+            entry_rows: list[dict[str, Any]] | None,
+            current_conv: Any,
+        ) -> HandoffCheckResult:
+            nonlocal last_handoff_cache_key, last_handoff_result
+            assert self.required_handoff is not None
+            if names is None:
+                return HandoffCheckResult("unreadable", "project_search_failed")
+            required = set(self.required_handoff.names)
+            if not (required <= names):
+                return HandoffCheckResult(
+                    "invalid", "missing_handoff_files", missing=tuple(sorted(required - names))
+                )
+            rev_sig, has_rev_meta = project_entry_revision_key(entry_rows or (), required)
+            cache_key: tuple[Any, ...] = (
+                (rev_sig, None)
+                if has_rev_meta
+                else (rev_sig, _conversation_tail_key(current_conv))
+            )
+            if (
+                last_handoff_result is not None
+                and last_handoff_result.outcome != "unreadable"
+                and cache_key == last_handoff_cache_key
+            ):
+                return last_handoff_result
+            result = self._check_required_handoff(dest, session_id, names)
+            if result.outcome != "unreadable":
+                last_handoff_cache_key = cache_key
+                last_handoff_result = result
+            return result
+
         bound = self._bind_watchdog_signals()
         try:
             while deadline is None or self._monotonic() < deadline:
@@ -1945,7 +2126,26 @@ class KosmosAgentUnderTest:
                     self._save_watchdog_state(segment_elapsed_s=elapsed)
                 self._apply_structured_send_message_roles(conv)
                 if self.required_handoff is None and auto_continue:
-                    self._maybe_continue_after_app_gate(conv)
+                    if (
+                        app_channel_waiting(conv)
+                        and isinstance(stage_binding, Mapping)
+                        and stage_binding.get("handoff_source_name")
+                    ):
+                        observed_at = self._monotonic()
+                        if deadline is not None and observed_at >= deadline:
+                            timed_out = True
+                            break
+                        binding_result = self._check_stage_binding_handoff(
+                            dest, session_id, stage_binding
+                        )
+                        if binding_result.outcome == "valid" and binding_result.selected:
+                            self.last_session_elapsed_s = observed_at - started
+                            handoff_validated = True
+                            break
+                        if binding_result.outcome == "invalid":
+                            self._maybe_continue_after_app_gate(conv)
+                    else:
+                        self._maybe_continue_after_app_gate(conv)
                 self._resolve_pending_roles(kids)
                 for kid in kids:
                     self._emit_unknown_child(kid)
@@ -1965,70 +2165,76 @@ class KosmosAgentUnderTest:
                     self._cancel_inflight(usage, reason="max_children")
                     break
                 if self.required_handoff is not None:
-                    names = project_entry_names(self.client, project_id)
+                    assert settle_tracker is not None
+                    snapshot = project_entry_snapshot(self.client, project_id)
+                    names = None if snapshot is None else snapshot[0]
+                    entry_rows = None if snapshot is None else snapshot[1]
+                    assessment = _evaluate_heuristic_turn_idle(conv, statuses, worker_error)
+                    settled = settle_tracker.observe(assessment, self._monotonic())
+                    workers_terminal = (
+                        worker_error is None
+                        and all(s in _WORKER_TERMINAL for s in statuses.values())
+                    )
+                    handoff_result: HandoffCheckResult | None = None
+                    if (
+                        workers_terminal
+                        and names is not None
+                        and set(self.required_handoff.names) <= names
+                    ):
+                        observed_at = self._monotonic()
+                        if deadline is not None and observed_at >= deadline:
+                            timed_out = True
+                            break
+                        handoff_result = _check_handoff_cached(names, entry_rows, conv)
+                        if handoff_result.outcome == "valid" and handoff_result.selected:
+                            self.last_session_elapsed_s = observed_at - started
+                            handoff_validated = True
+                            break
+
                     if policy is None:
-                        if names is not None:
-                            selected = None
-                            if set(self.required_handoff.names) <= names:
+                        just_continued = False
+                        if auto_continue and (gate := _acknowledged_app_gate(conv)):
+                            if handoff_result is None:
                                 observed_at = self._monotonic()
                                 if deadline is not None and observed_at >= deadline:
                                     timed_out = True
                                     break
-                                self.complete_log(dest)
-                                _, _, selected = select_splice_handoff(
-                                    dest, **self.required_handoff.kwargs(session_id)
-                                )
-                            if selected is not None and all(
-                                s in _TERMINAL for s in statuses.values()
-                            ):
-                                self.last_session_elapsed_s = observed_at - started
-                                handoff_validated = True
-                                break
-                            if (
-                                auto_continue and selected is None
-                                and (gate := _acknowledged_app_gate(conv))
-                            ):
+                                handoff_result = _check_handoff_cached(names, entry_rows, conv)
+                                if handoff_result.outcome == "valid" and handoff_result.selected:
+                                    self.last_session_elapsed_s = observed_at - started
+                                    handoff_validated = True
+                                    break
+                            if handoff_result.outcome == "invalid":
                                 if self._maybe_continue_after_app_gate(conv):
                                     continued_gate = gate
+                                    settle_tracker.reset()
+                                    just_continued = True
                                 elif continued_gate is not None and continued_gate != gate:
                                     self._stop_reason = "handoff_blocked"
                                     break
+                        if not just_continued and assessment.state == "idle" and settled:
+                            if handoff_result is None:
+                                observed_at = self._monotonic()
+                                if deadline is not None and observed_at >= deadline:
+                                    timed_out = True
+                                    break
+                                handoff_result = _check_handoff_cached(names, entry_rows, conv)
+                                if handoff_result.outcome == "valid" and handoff_result.selected:
+                                    self.last_session_elapsed_s = observed_at - started
+                                    handoff_validated = True
+                                    break
+                            if handoff_result.outcome == "invalid":
+                                idle_handoff_reason = handoff_result.reason
+                                self._stop_reason = "pending_handoff"
+                                break
                     else:
-                        assert settle_tracker is not None
-                        assessment = _evaluate_heuristic_turn_idle(conv, statuses, worker_error)
-                        settled = settle_tracker.observe(assessment, self._monotonic())
-
-                        handoff_result: HandoffCheckResult | None = None
-                        workers_terminal = (
-                            worker_error is None
-                            and all(s in _WORKER_TERMINAL for s in statuses.values())
-                        )
-                        if (
-                            workers_terminal
-                            and names is not None
-                            and set(self.required_handoff.names) <= names
-                        ):
-                            observed_at = self._monotonic()
-                            if deadline is not None and observed_at >= deadline:
-                                timed_out = True
-                                break
-                            handoff_result = self._check_required_handoff(
-                                dest, session_id, names
-                            )
-                            if handoff_result.outcome == "valid" and handoff_result.selected:
-                                self.last_session_elapsed_s = observed_at - started
-                                handoff_validated = True
-                                break
-
                         if assessment.state == "idle" and settled:
                             if handoff_result is None:
                                 observed_at = self._monotonic()
                                 if deadline is not None and observed_at >= deadline:
                                     timed_out = True
                                     break
-                                handoff_result = self._check_required_handoff(
-                                    dest, session_id, names
-                                )
+                                handoff_result = _check_handoff_cached(names, entry_rows, conv)
                                 if handoff_result.outcome == "valid" and handoff_result.selected:
                                     self.last_session_elapsed_s = observed_at - started
                                     handoff_validated = True
@@ -2102,6 +2308,12 @@ class KosmosAgentUnderTest:
             if self.last_session_elapsed_s is None:
                 self.last_session_elapsed_s = self._monotonic() - started
             self._wait_for_posted_usage()
+            self._save_watchdog_state(monitor_status="harvesting")
+            print(
+                f"kosmos harvesting session_id={session_id} "
+                f"handoff_validated={handoff_validated} complete_log={dest.resolve()}",
+                flush=True,
+            )
             self._finish_harvest()
         except KeyboardInterrupt:
             exit_reason = (
@@ -2156,8 +2368,19 @@ class KosmosAgentUnderTest:
             mapped.metadata["stop_reason"] = self._stop_reason
             mapped.metadata["cancel_n_attempts"] = len(self._cancel_attempts)
         mapped.trace = self._thin_trace(self.complete_log_dir)
-        if handoff_validated and self.required_handoff is not None:
-            _, _, selected = select_splice_handoff(dest, **self.required_handoff.kwargs(session_id))
+        if handoff_validated and (
+            self.required_handoff is not None
+            or (isinstance(stage_binding, Mapping) and stage_binding.get("handoff_source_name"))
+        ):
+            if self.required_handoff is not None:
+                _, _, selected = select_splice_handoff(
+                    dest, **self.required_handoff.kwargs(session_id)
+                )
+            else:
+                assert isinstance(stage_binding, Mapping)
+                _, selected = verify_stage_handoff(
+                    dest, stage_binding=stage_binding, expected_session_id=session_id
+                )
             if selected is not None:
                 self._save_watchdog_state(monitor_status="handoff_validated", final=True)
                 mapped.metadata["handoff_validated"] = True
@@ -2168,6 +2391,20 @@ class KosmosAgentUnderTest:
             self._save_watchdog_state(monitor_status="incomplete", final=True)
             raise AgentIncomplete("handoff_blocked: another app gate after one continuation",
                                   response=mapped)
+        if self._stop_reason == "pending_handoff":
+            self._save_watchdog_state(
+                observation_exit_reason="pending_handoff",
+                monitor_status="incomplete",
+                final=True,
+                stop_requested=False,
+                stop_confirmed=False,
+            )
+            detail = idle_handoff_reason or "pending_handoff"
+            raise AgentIncomplete(
+                f"kosmos session {session_id}: turn settled idle without a valid handoff "
+                f"({detail}); continuation disabled",
+                response=mapped,
+            )
         if self._stop_reason == "handoff_nudge_limit_reached":
             self._save_watchdog_state(
                 observation_exit_reason="handoff_nudge_limit_reached",
@@ -2258,20 +2495,32 @@ class KosmosAgentUnderTest:
             return HandoffCheckResult(
                 "invalid", "missing_handoff_files", missing=tuple(sorted(required - names))
             )
-        self.complete_log(dest)
+        prev_skip = self._skip_trajectories_during_harvest
+        self._skip_trajectories_during_harvest = True
+        try:
+            self.complete_log(dest)
+        finally:
+            self._skip_trajectories_during_harvest = prev_skip
         man = self.last_manifest or {}
-        read_errors = [
+        metadata_errors = [
             err for err in (man.get("errors") or [])
             if isinstance(err, dict)
-            and (
-                err.get("op") in {"search_data_storage", "get_data_storage_entry"}
-                or (
-                    err.get("op") == "download_data_storage_signed_url"
-                    and (not err.get("name") or err.get("name") in required)
-                )
-            )
+            and err.get("op") in {"search_data_storage", "get_data_storage_entry"}
         ]
-        if read_errors:
+        if metadata_errors:
+            return HandoffCheckResult("unreadable", "artifact_read_failed")
+        status, missing, selected = select_splice_handoff(
+            dest, **self.required_handoff.kwargs(session_id)
+        )
+        if selected is not None:
+            return HandoffCheckResult("valid", "handoff_valid", selected=selected)
+        download_errors = [
+            err for err in (man.get("errors") or [])
+            if isinstance(err, dict)
+            and err.get("op") == "download_data_storage_signed_url"
+            and (not err.get("name") or err.get("name") in required)
+        ]
+        if download_errors:
             return HandoffCheckResult("unreadable", "artifact_read_failed")
         undownloaded = undownloaded_named_entries(dest, required)
         if undownloaded:
@@ -2280,12 +2529,49 @@ class KosmosAgentUnderTest:
                 "artifact_read_failed",
                 missing=tuple(undownloaded),
             )
-        status, missing, selected = select_splice_handoff(
-            dest, **self.required_handoff.kwargs(session_id)
-        )
-        if selected is not None:
-            return HandoffCheckResult("valid", "handoff_valid", selected=selected)
         return HandoffCheckResult("invalid", f"handoff_{status}", missing=tuple(missing))
+
+    def _check_stage_binding_handoff(
+        self,
+        dest: Path,
+        session_id: str,
+        stage_binding: Mapping[str, Any],
+    ) -> HandoffCheckResult:
+        """Validate a stage_binding handoff in project storage when required_handoff is unset."""
+        source_name = stage_binding.get("handoff_source_name")
+        if not isinstance(source_name, str) or not source_name.strip():
+            return HandoffCheckResult("invalid", "missing_handoff_binding")
+        prev_skip = self._skip_trajectories_during_harvest
+        self._skip_trajectories_during_harvest = True
+        try:
+            self.complete_log(dest)
+        finally:
+            self._skip_trajectories_during_harvest = prev_skip
+        man = self.last_manifest or {}
+        metadata_errors = [
+            err
+            for err in (man.get("errors") or [])
+            if isinstance(err, dict)
+            and err.get("op") in {"search_data_storage", "get_data_storage_entry"}
+        ]
+        if metadata_errors:
+            return HandoffCheckResult("unreadable", "artifact_read_failed")
+        status, selected = verify_stage_handoff(
+            dest,
+            stage_binding=stage_binding,
+            expected_session_id=session_id,
+        )
+        if status == "available" and selected is not None:
+            return HandoffCheckResult("valid", "handoff_valid", selected=selected)
+        download_errors = [
+            err
+            for err in (man.get("errors") or [])
+            if isinstance(err, dict)
+            and err.get("op") == "download_data_storage_signed_url"
+        ]
+        if download_errors:
+            return HandoffCheckResult("unreadable", "artifact_read_failed")
+        return HandoffCheckResult("invalid", f"handoff_{status}")
 
     def _load_handoff_continuation_parts(
         self,
