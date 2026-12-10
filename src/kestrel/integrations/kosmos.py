@@ -17,6 +17,7 @@ import json
 import os
 import re
 import signal
+import socket
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from math import isfinite
@@ -67,6 +68,7 @@ from kestrel.integrations.edison import (
 from kestrel.integrations.edison_usage import execution_type_arg, snapshot_from_job_event_usage
 from kestrel.integrations.kosmos_logs import (
     _WORKER_TERMINAL,
+    DEFAULT_HARVEST_MAX_WORKERS,
     DEFAULT_KOSMOS_LOG_ROOT,
     DEFAULT_MAX_SIGNED_URL_BYTES,
     DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
@@ -85,6 +87,7 @@ from kestrel.integrations.kosmos_logs import (
     extract_child_session_ids,
     extract_linked_child_session_ids,
     harvest_kosmos_session,
+    http_status,
     list_project_sessions,
     list_project_tasks,
     posted_session_and_project_usd,
@@ -94,6 +97,7 @@ from kestrel.integrations.kosmos_logs import (
     summarize_turn_spend,
     unanswered_child_dispatch,
     uuid_or_str,
+    validate_harvest_mode,
     verify_child_session_scope,
     write_json,
 )
@@ -104,13 +108,14 @@ from kestrel.integrations.kosmos_monitor import (
     interrupt_chat_session,
     interrupt_turn_observation,
     read_monitor_state,
+    stage_bindings_match,
     summarize_stop_attempts,
     write_monitor_state,
 )
 from kestrel.integrations.sql_usage import SqlUsageCollector, poll_sql_usage
 from kestrel.models import AgentResponse, TaskInput, UsageQuery, UsageSnapshot
 from kestrel.models.child_span import ChildSpan, SpanVocab, child_span_from_mapping
-from kestrel.models.usage import CostAmount, CostKind, TokenCounts
+from kestrel.models.usage import CostAmount, CostKind, ModelBreakdown, TokenCounts
 from kestrel.usage.collect import UsageCollector
 from kestrel.usage.span_log import SPANS_FILENAME, SpanLog
 from kestrel.usage.spans import (
@@ -152,6 +157,36 @@ def _turn_key_from_conversation(conv: Any, *, gate_id: str | None = None) -> str
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
     return f"msg:{len(msgs)}:{digest}"
+
+
+def _scoped_model_breakdowns(rows: Any) -> list[ModelBreakdown]:
+    if not isinstance(rows, list):
+        return []
+    out: list[ModelBreakdown] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        model = str(row.get("model") or "").strip()
+        if not model:
+            continue
+        cost_usd = row.get("cost_usd")
+        out.append(
+            ModelBreakdown(
+                model=model,
+                provider="edison",
+                tokens=TokenCounts(
+                    input=row.get("input_token_count"),
+                    output=row.get("completion_token_count"),
+                ),
+                cost=CostAmount(
+                    amount=cost_usd,
+                    currency="USD" if cost_usd is not None else None,
+                    kind=CostKind.PROVIDER_OBSERVED,
+                    attribution_scope="session_and_this_project",
+                ),
+            )
+        )
+    return out
 
 
 def _conversation_tail_key(conv: Any) -> tuple[Any, ...]:
@@ -602,6 +637,8 @@ class KosmosAgentUnderTest:
         max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
         max_total_signed_url_bytes: int | None = DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
         signed_url_opener: Any = None,
+        harvest_mode: str = "full",
+        harvest_max_workers: int = DEFAULT_HARVEST_MAX_WORKERS,
         sleep: Any = None,
         monotonic: Any = None,
     ):
@@ -657,6 +694,16 @@ class KosmosAgentUnderTest:
         self.max_signed_url_bytes = max_signed_url_bytes
         self.max_total_signed_url_bytes = max_total_signed_url_bytes
         self.signed_url_opener = signed_url_opener
+        self.harvest_mode = validate_harvest_mode(harvest_mode)
+        if (
+            isinstance(harvest_max_workers, bool)
+            or not isinstance(harvest_max_workers, int)
+            or harvest_max_workers < 1
+        ):
+            raise ValueError(
+                f"harvest_max_workers must be a positive integer, got {harvest_max_workers!r}"
+            )
+        self.harvest_max_workers = harvest_max_workers
         self.persona_id = persona_id
         self.project_id = str(project_id) if project_id else None
         if persona_name is not None and str(persona_name).strip():
@@ -835,6 +882,20 @@ class KosmosAgentUnderTest:
         env_persona = os.environ.get("KESTREL_KOSMOS_PERSONA_ID") or None
         if env_persona:
             kwargs.setdefault("persona_id", env_persona)
+
+        persona_name = (
+            kwargs.get("persona_name")
+            or os.environ.get("KESTREL_KOSMOS_PERSONA_NAME")
+        )
+        if persona_name and str(persona_name).strip():
+            kwargs["persona_name"] = str(persona_name).strip()
+
+        harvest_mode = (
+            kwargs.get("harvest_mode")
+            or os.environ.get("KESTREL_KOSMOS_HARVEST_MODE")
+        )
+        if harvest_mode and str(harvest_mode).strip():
+            kwargs["harvest_mode"] = validate_harvest_mode(str(harvest_mode))
 
         client_kw: dict[str, Any] = {}
         if kwargs.get("api_stage"):
@@ -1402,7 +1463,19 @@ class KosmosAgentUnderTest:
             }
             self._write_span_log(dest)
             return
-        include_trajectories = not self._skip_trajectories_during_harvest
+        include_trajectories = (
+            not self._skip_trajectories_during_harvest and self.harvest_mode != "slim"
+        )
+        signed_url_names: set[str] | None = None
+        if self.required_handoff is not None:
+            signed_url_names = set(self.required_handoff.names)
+        else:
+            sb = self._watchdog_state.get("stage_binding")
+            if isinstance(sb, Mapping) and sb.get("handoff_source_name"):
+                signed_url_names = {
+                    str(sb["handoff_source_name"]),
+                    *(str(n) for n in (sb.get("produces") or ())),
+                }
         self.last_manifest = harvest_kosmos_session(
             self.client,
             dest,
@@ -1421,11 +1494,11 @@ class KosmosAgentUnderTest:
             exclude_project_ids=set(self._exclude_project_ids),
             max_signed_url_bytes=self.max_signed_url_bytes,
             max_total_signed_url_bytes=self.max_total_signed_url_bytes,
-            signed_url_names=(
-                self.required_handoff.names if self.required_handoff is not None else None
-            ),
+            signed_url_names=signed_url_names,
             signed_url_opener=self.signed_url_opener,
             include_trajectories=include_trajectories,
+            harvest_mode=self.harvest_mode,
+            max_workers=self.harvest_max_workers,
             progress_cb=(lambda msg: print(msg, flush=True)) if include_trajectories else None,
             extra_manifest=_drop_empty(
                 {
@@ -1475,6 +1548,14 @@ class KosmosAgentUnderTest:
                         kind=CostKind.PROVIDER_OBSERVED,
                         attribution_scope="this_project_children",
                     )
+                scoped_toks = cost_block.get("tokens")
+                if isinstance(scoped_toks, Mapping):
+                    updates["child_tokens"] = TokenCounts(
+                        input=scoped_toks.get("subagent_input_token_count"),
+                        output=scoped_toks.get("subagent_completion_token_count"),
+                    )
+                if "by_model" in cost_block:
+                    updates["by_model"] = _scoped_model_breakdowns(cost_block.get("by_model"))
             self.last_usage = self.last_usage.model_copy(update=updates)
         self._write_span_log(dest)
 
@@ -1657,7 +1738,7 @@ class KosmosAgentUnderTest:
                     child_session_usages=child_usages,
                     child_session_errors=child_errors,
                 )
-                return build_spend_snapshot(spend, tokens=_session_tokens(response))
+                return build_spend_snapshot(spend, tokens=spend["tokens"])
         return build_spend_snapshot(fallback_spend, tokens=fallback_tokens)
 
     def _save_watchdog_state(self, **fields: Any) -> None:
@@ -1713,7 +1794,7 @@ class KosmosAgentUnderTest:
         self._save_watchdog_state(
             spend=spend,
             usage_posted=spend["usage_posted"],
-            tokens=_session_tokens(response),
+            tokens=spend["tokens"],
             project_child_ids=kids,
             linked_child_session_ids=list(self._linked_child_session_ids),
             excluded_child_session_ids=sorted(self._excluded_child_session_reasons),
@@ -1737,10 +1818,16 @@ class KosmosAgentUnderTest:
         extra["unposted_child_session_ids"] = list(spend["unposted_child_session_ids"])
         extra["child_sessions_usage_complete"] = spend["child_sessions_usage_complete"]
         extra["posted_usd_is_lower_bound"] = True
+        scoped_toks = spend.get("tokens") or {}
+        child_tokens = TokenCounts(
+            input=scoped_toks.get("subagent_input_token_count"),
+            output=scoped_toks.get("subagent_completion_token_count"),
+        )
         return snap.model_copy(
             update={
                 "extra": extra,
-                "child_tokens": TokenCounts(),
+                "child_tokens": child_tokens,
+                "by_model": _scoped_model_breakdowns(spend.get("by_model")),
                 "cost": CostAmount(
                     amount=posted,
                     currency="USD",
@@ -2022,7 +2109,7 @@ class KosmosAgentUnderTest:
             prior = resume_state
             if (
                 self.last_session_id is not None
-                or prior.get("stage_binding") != stage_binding
+                or not stage_bindings_match(prior.get("stage_binding"), stage_binding)
                 or prior.get("deployment_provenance") != self.deployment_provenance()
                 or prior.get("complete_log_dir") != str(dest.resolve())
                 or prior.get("final") is not True
@@ -2508,6 +2595,7 @@ class KosmosAgentUnderTest:
         mapped = self._map_response(conv)
         mapped.metadata.update(self._manifest_meta(self.complete_log_dir or Path(".")))
         mapped.metadata["edison_job_name"] = self.job_name
+        mapped.metadata["edison_dispatch_status"] = send_status or None
         mapped.metadata["edison_status"] = send_status or None
         if self._stop_reason:
             mapped.metadata["stop_reason"] = self._stop_reason
@@ -2529,6 +2617,8 @@ class KosmosAgentUnderTest:
             if selected is not None:
                 self._save_watchdog_state(monitor_status="handoff_validated", final=True)
                 mapped.metadata["handoff_validated"] = True
+                mapped.metadata["edison_status_at_exit"] = send_status or None
+                mapped.metadata["edison_status"] = "stopped_on_handoff"
                 return mapped
             self._save_watchdog_state(monitor_status="incomplete", final=True)
             raise AgentIncomplete("handoff changed during final harvest", response=mapped)
@@ -3305,7 +3395,14 @@ class KosmosAgentUnderTest:
         try:
             if read_monitor_state(state_path) != prior:
                 raise ValueError("Kosmos resume receipt changed before dispatch")
-            self._save_watchdog_state(continuation_dispatch="pending", monitor_status="dispatching")
+            prior_n = prior.get("n_messages")
+            pending_updates: dict[str, Any] = {
+                "continuation_dispatch": "pending",
+                "monitor_status": "dispatching",
+            }
+            if isinstance(prior_n, int) and not isinstance(prior_n, bool):
+                pending_updates["continuation_dispatch_prior_n_messages"] = prior_n
+            self._save_watchdog_state(**pending_updates)
             try:
                 sent = self.client.send_chat_message(
                     session_id=uuid_or_str(prior["session_id"]),
@@ -3315,12 +3412,20 @@ class KosmosAgentUnderTest:
                     **self._sandbox_options(),
                 )
             except Exception as exc:
+                if _is_confirmed_pre_dispatch_error(exc):
+                    self._watchdog_state = dict(prior)
+                    write_monitor_state(state_path, prior)
+                    raise RuntimeError(
+                        f"Continuation dispatch failed before send ({type(exc).__name__}: {exc}); "
+                        "monitor state restored"
+                    ) from None
                 raise RuntimeError(
                     f"Continuation dispatch outcome unknown ({type(exc).__name__}); "
                     "reattach the monitor without resending"
                 ) from None
             if self._sent_session_id(sent) != prior["session_id"]:
                 raise RuntimeError("Continuation returned a different or missing session ID")
+            self._watchdog_state.pop("continuation_dispatch_prior_n_messages", None)
             self._save_watchdog_state(continuation_dispatch="returned", monitor_status="launched")
             return sent
         finally:
@@ -3367,6 +3472,35 @@ class KosmosAgentUnderTest:
 
 
 KOSMOS_PROBE_ATTACHMENT_NAME = "kestrel_probe.json"
+
+_PRE_DISPATCH_ERROR_NAMES = frozenset({
+    "ConnectError",
+    "ConnectTimeout",
+    "ProxyError",
+    "UnsupportedProtocol",
+    "AuthenticationError",
+    "EdisonAuthenticationError",
+})
+
+
+def _is_confirmed_pre_dispatch_error(exc: BaseException) -> bool:
+    """Return True only when *exc* proves the request failed before Edison chat dispatch."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, (socket.gaierror, ConnectionRefusedError)):
+            return True
+        if type(cur).__name__ in _PRE_DISPATCH_ERROR_NAMES:
+            return True
+        if http_status(cur) in {401, 403}:
+            return True
+        if "failed to authenticate" in str(cur).lower():
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 KOSMOS_CONTINUE_ADDENDUM = (
     "Proceed. Do not wait for a human reply. Continue the assigned work until the "
     "required output files are written and uploaded."

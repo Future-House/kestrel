@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
@@ -134,6 +136,43 @@ def http_status(exc: BaseException) -> int | None:
     return int(match.group(1)) if match else None
 
 
+DEFAULT_HARVEST_MAX_WORKERS = 8
+HARVEST_MODES = frozenset({"full", "slim"})
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 503})
+DEFAULT_HARVEST_RETRY_ATTEMPTS = 3
+DEFAULT_HARVEST_RETRY_BACKOFF_S = 0.5
+
+
+def validate_harvest_mode(mode: str | None) -> str:
+    """Validate Kosmos harvest mode ('full' or 'slim')."""
+    if mode is None:
+        return "full"
+    normalized = str(mode).strip().lower()
+    if normalized not in HARVEST_MODES:
+        raise ValueError(
+            f"Unsupported harvest_mode {mode!r}; expected one of {sorted(HARVEST_MODES)}"
+        )
+    return normalized
+
+
+def _call_with_retry(
+    op: str,
+    fn: Any,
+    *args: Any,
+    max_retries: int = DEFAULT_HARVEST_RETRY_ATTEMPTS,
+    backoff_s: float = DEFAULT_HARVEST_RETRY_BACKOFF_S,
+    **kwargs: Any,
+) -> tuple[int, Any, str | None]:
+    attempt = 0
+    while True:
+        code, result, err = _call(op, fn, *args, **kwargs)
+        if not err or code not in _RETRYABLE_HTTP_STATUSES or attempt >= max_retries:
+            return code, result, err
+        if backoff_s > 0:
+            time.sleep(backoff_s * (2**attempt))
+        attempt += 1
+
+
 def _call(op: str, fn: Any, *args: Any, **kwargs: Any) -> tuple[int, Any, str | None]:
     if fn is None:
         return 0, None, f"{op} not implemented on client"
@@ -145,6 +184,47 @@ def _call(op: str, fn: Any, *args: Any, **kwargs: Any) -> tuple[int, Any, str | 
 
 def _field(obj: Any, name: str) -> Any:
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _execution_by_model(ex: Any) -> list[dict[str, Any]]:
+    raw = ex.get("by_model") if isinstance(ex, dict) else getattr(ex, "by_model", None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for mu in raw:
+        if isinstance(mu, dict):
+            model = str(mu.get("model") or "").strip()
+            if not model:
+                continue
+            out.append(
+                {
+                    "model": model,
+                    "input_token_count": _int_or_none(mu.get("input_token_count")),
+                    "completion_token_count": _int_or_none(mu.get("completion_token_count")),
+                    "cost_usd": _finite_float(mu.get("cost_usd")),
+                }
+            )
+        else:
+            model = str(getattr(mu, "model", "") or "").strip()
+            if not model:
+                continue
+            out.append(
+                {
+                    "model": model,
+                    "input_token_count": _int_or_none(getattr(mu, "input_token_count", None)),
+                    "completion_token_count": _int_or_none(
+                        getattr(mu, "completion_token_count", None)
+                    ),
+                    "cost_usd": _finite_float(getattr(mu, "cost_usd", None)),
+                }
+            )
+    return out
 
 
 def _executions(usage: Any) -> list[dict[str, Any]]:
@@ -160,6 +240,7 @@ def _executions(usage: Any) -> list[dict[str, Any]]:
                     "cost_usd": ex.get("cost_usd"),
                     "input_token_count": ex.get("input_token_count"),
                     "completion_token_count": ex.get("completion_token_count"),
+                    "by_model": _execution_by_model(ex),
                 }
             )
             continue
@@ -171,6 +252,7 @@ def _executions(usage: Any) -> list[dict[str, Any]]:
                 "cost_usd": getattr(ex, "cost_usd", None),
                 "input_token_count": getattr(ex, "input_token_count", None),
                 "completion_token_count": getattr(ex, "completion_token_count", None),
+                "by_model": _execution_by_model(ex),
             }
         )
     return rows
@@ -262,14 +344,19 @@ def posted_session_and_project_usd(
     traj_kids = direct_kids | sub_proj_kids
     all_kids = traj_kids | child_sess_kids
 
-    tokens_by_id: dict[str, tuple[int, int]] = {}
+    tokens_by_id: dict[str, tuple[int | None, int | None]] = {}
+    by_model_by_id: dict[str, list[dict[str, Any]]] = {}
     for raw_row in _executions(usage):
         eid = raw_row.get("execution_id")
-        if eid and eid not in tokens_by_id:
+        if not eid:
+            continue
+        if eid not in tokens_by_id:
             tokens_by_id[eid] = (
-                int(raw_row.get("input_token_count") or 0),
-                int(raw_row.get("completion_token_count") or 0),
+                _int_or_none(raw_row.get("input_token_count")),
+                _int_or_none(raw_row.get("completion_token_count")),
             )
+        if raw_row.get("by_model") and eid not in by_model_by_id:
+            by_model_by_id[eid] = list(raw_row["by_model"])
 
     usages_by_id: dict[str, Any] = dict(child_session_usages or {})
     all_child_usage_payloads: list[Any] = list(child_usages or ())
@@ -282,11 +369,14 @@ def posted_session_and_project_usd(
             continue
         for raw_row in _executions(c_usage):
             eid = raw_row.get("execution_id")
-            if eid and eid in all_kids and eid not in tokens_by_id:
-                tokens_by_id[eid] = (
-                    int(raw_row.get("input_token_count") or 0),
-                    int(raw_row.get("completion_token_count") or 0),
-                )
+            if eid and eid in all_kids:
+                if eid not in tokens_by_id or tokens_by_id[eid] == (None, None):
+                    tokens_by_id[eid] = (
+                        _int_or_none(raw_row.get("input_token_count")),
+                        _int_or_none(raw_row.get("completion_token_count")),
+                    )
+                if raw_row.get("by_model") and eid not in by_model_by_id:
+                    by_model_by_id[eid] = list(raw_row["by_model"])
         for eid, row in unique_executions(c_usage).items():
             if eid not in all_kids:
                 continue
@@ -298,9 +388,9 @@ def posted_session_and_project_usd(
         if c_req and c_req in child_sess_kids:
             usages_by_id.setdefault(c_req, c_usage)
             c_cost = _field(c_usage, "cost_usd")
-            c_in = int(_field(c_usage, "input_token_count") or 0)
-            c_out = int(_field(c_usage, "completion_token_count") or 0)
-            if c_req not in tokens_by_id or tokens_by_id[c_req] == (0, 0):
+            c_in = _int_or_none(_field(c_usage, "input_token_count"))
+            c_out = _int_or_none(_field(c_usage, "completion_token_count"))
+            if c_req not in tokens_by_id or tokens_by_id[c_req] in ((None, None), (0, 0)):
                 tokens_by_id[c_req] = (c_in, c_out)
             if c_req not in rows and (c_cost is not None or c_in or c_out):
                 rows[c_req] = {
@@ -380,6 +470,84 @@ def posted_session_and_project_usd(
 
     total = (session_usd or 0.0) + traj_usd + sub_proj_usd + child_sessions_usd if posted else None
     child_usage_status = "unknown" if (not posted or unposted_child_ids) else "known"
+
+    requested = as_id(_field(usage, "execution_id"))
+    own_in = (
+        _int_or_none(_field(usage, "input_token_count"))
+        if usage is not None and requested in (None, session_id)
+        else None
+    )
+    own_out = (
+        _int_or_none(_field(usage, "completion_token_count"))
+        if usage is not None and requested in (None, session_id)
+        else None
+    )
+    if session_id and session_id in tokens_by_id:
+        if own_in is None:
+            own_in = tokens_by_id[session_id][0]
+        if own_out is None:
+            own_out = tokens_by_id[session_id][1]
+
+    if not posted:
+        scoped_child_in: int | None = None
+        scoped_child_out: int | None = None
+    elif not scoped_by_id:
+        scoped_child_in = 0
+        scoped_child_out = 0
+    else:
+        sum_in = 0
+        sum_out = 0
+        saw_in = False
+        saw_out = False
+        for eid in scoped_by_id:
+            tok_pair = tokens_by_id.get(eid)
+            if tok_pair is None:
+                continue
+            if tok_pair[0] is not None:
+                sum_in += tok_pair[0]
+                saw_in = True
+            if tok_pair[1] is not None:
+                sum_out += tok_pair[1]
+                saw_out = True
+        scoped_child_in = sum_in if saw_in else None
+        scoped_child_out = sum_out if saw_out else None
+
+    scoped_tokens: dict[str, int | None] = {
+        "input_token_count": own_in,
+        "completion_token_count": own_out,
+        "subagent_input_token_count": scoped_child_in,
+        "subagent_completion_token_count": scoped_child_out,
+    }
+
+    model_agg: dict[str, dict[str, Any]] = {}
+    attributed_exec_ids: list[str] = []
+    if session_id:
+        attributed_exec_ids.append(session_id)
+    attributed_exec_ids.extend(sorted(scoped_by_id))
+    for eid in attributed_exec_ids:
+        for mu in by_model_by_id.get(eid) or ():
+            model = mu["model"]
+            bucket = model_agg.setdefault(
+                model,
+                {
+                    "model": model,
+                    "input_token_count": None,
+                    "completion_token_count": None,
+                    "cost_usd": None,
+                },
+            )
+            if mu["input_token_count"] is not None:
+                bucket["input_token_count"] = (
+                    (bucket["input_token_count"] or 0) + mu["input_token_count"]
+                )
+            if mu["completion_token_count"] is not None:
+                bucket["completion_token_count"] = (
+                    (bucket["completion_token_count"] or 0) + mu["completion_token_count"]
+                )
+            if mu["cost_usd"] is not None:
+                bucket["cost_usd"] = (bucket["cost_usd"] or 0.0) + mu["cost_usd"]
+    scoped_by_model = [model_agg[m] for m in sorted(model_agg)]
+
     return {
         "usage_posted": posted,
         "posted_session_usd": session_usd if posted else None,
@@ -390,6 +558,8 @@ def posted_session_and_project_usd(
         "posted_total_usd": total,
         "posted_usd_is_lower_bound": True,
         "current_spend": total,
+        "tokens": scoped_tokens,
+        "by_model": scoped_by_model,
         "attributed_child_ids": sorted(scoped_by_id),
         "unposted_child_ids": unposted_child_ids,
         "unposted_child_session_ids": unposted_child_session_ids,
@@ -1415,6 +1585,20 @@ def _entry_name(entry: Any) -> str:
     return str(raw or "")
 
 
+def _search_entry_name(row: Any) -> str:
+    name = _entry_name(row)
+    if name:
+        return name
+    dumped = dump_jsonable(row)
+    if not isinstance(dumped, dict):
+        return ""
+    ds = dumped.get("data_storage") if isinstance(dumped.get("data_storage"), dict) else dumped
+    file_path = ds.get("file_path") if isinstance(ds, dict) else None
+    if isinstance(file_path, str) and file_path.strip():
+        return Path(file_path.strip()).name
+    return ""
+
+
 def _entry_is_collection(entry: Any) -> bool:
     dumped = dump_jsonable(entry)
     if not isinstance(dumped, dict):
@@ -2054,6 +2238,9 @@ def harvest_kosmos_session(
     signed_url_names: Collection[str] | None = None,
     signed_url_opener: Any = None,
     include_trajectories: bool = True,
+    harvest_mode: str = "full",
+    max_workers: int = DEFAULT_HARVEST_MAX_WORKERS,
+    retry_backoff_s: float = DEFAULT_HARVEST_RETRY_BACKOFF_S,
     progress_cb: Any = None,
 ) -> dict[str, Any]:
     """GET session/usage/conversation/tasks/files and write verbatim JSON under ``dest``.
@@ -2062,7 +2249,12 @@ def harvest_kosmos_session(
     ``history=True`` for every child is opt-in and must not be used on 346-heron trees.
     ``get_only`` requires a project and omits the POST-backed project storage search
     and trajectory lookups for IDs not returned by the project task list.
+    ``harvest_mode="slim"`` skips trajectory bodies and limits project entry downloads
+    to ``signed_url_names`` when provided, preserving usage and handoff freeze data.
     """
+    harvest_mode = validate_harvest_mode(harvest_mode)
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError(f"max_workers must be a positive integer, got {max_workers!r}")
     if get_only and not project_id:
         raise ValueError("GET-only Kosmos harvest requires a project_id")
     dest = Path(dest)
@@ -2280,9 +2472,13 @@ def harvest_kosmos_session(
     n_history = 0
     prefixes: list[str] = []
     get_task = getattr(client, "get_task", None)
-    if include_trajectories:
-        total_trajs = len(seen_ids)
-        for idx, eid in enumerate(seen_ids, 1):
+    fetch_trajectories = include_trajectories and harvest_mode != "slim"
+    if fetch_trajectories and seen_ids:
+        ordered_eids = list(seen_ids)
+        total_trajs = len(ordered_eids)
+        known_sub_pids = frozenset(sub_project_ids)
+
+        def _fetch_one_trajectory(eid: str) -> dict[str, Any]:
             rel = f"trajectories/{eid}.json"
             traj_path = dest / rel
             cached_task = _load_cached_terminal_trajectory(
@@ -2291,91 +2487,193 @@ def harvest_kosmos_session(
             if cached_task is not None:
                 task = cached_task
                 from_cache = True
+                tcode: int | None = None
             else:
                 from_cache = False
-                tcode, task, terr = _call("get_task", get_task, eid, history=False, verbose=True)
-                traj_status[eid] = tcode or None
+                tcode_raw, task, terr = _call_with_retry(
+                    "get_task",
+                    get_task,
+                    eid,
+                    history=False,
+                    verbose=True,
+                    backoff_s=retry_backoff_s,
+                )
+                tcode = tcode_raw or None
                 if terr:
-                    note_err("get_task", eid, tcode, terr, history=False)
-                    continue
+                    return {
+                        "eid": eid,
+                        "tcode": tcode,
+                        "task_err": (tcode_raw, terr),
+                    }
             pid = _payload_project_id(task)
+            sub_pid_hit: str | None = None
             if project_id and pid and pid != str(project_id):
-                if pid in sub_project_ids or _task_references_project_subagents(task, project_id):
-                    if eid != session_id and eid not in sub_project_task_ids:
-                        sub_project_task_ids.append(eid)
-                    if pid not in sub_project_ids:
-                        sub_project_ids.append(pid)
+                if pid in known_sub_pids or _task_references_project_subagents(task, project_id):
+                    sub_pid_hit = pid
                 else:
-                    foreign_ids.append(eid)
-                    continue
+                    return {
+                        "eid": eid,
+                        "tcode": tcode,
+                        "foreign": True,
+                    }
             if from_cache:
                 try:
                     cached_size = traj_path.stat().st_size
                 except OSError:
                     cached_size = 0
-                byte_sizes[rel] = cached_size
-                rel_paths.append(rel)
-                n_traj_cache_hits += 1
             else:
-                record(rel, task)
-                cached_size = byte_sizes[rel]
-            n_traj_ok += 1
-            if callable(progress_cb):
-                src = "cached" if from_cache else "fetched"
-                progress_cb(
-                    f"kosmos harvest trajectory {idx}/{total_trajs} id={eid} "
-                    f"source={src} bytes={cached_size}"
-                )
-            slen = agent_state_len(task)
-            if slen is not None:
-                state_lens[eid] = slen
+                cached_size = write_json(traj_path, task)
+
             frel = f"files/{eid}.json"
             fpath = dest / frel
             cached_files = _load_cached_json(fpath) if from_cache else None
             if cached_files is not None:
                 try:
-                    byte_sizes[frel] = fpath.stat().st_size
+                    fsize = fpath.stat().st_size
                 except OSError:
-                    byte_sizes[frel] = 0
-                rel_paths.append(frel)
-                n_files += 1
-                prefixes.extend(file_name_prefixes(cached_files))
+                    fsize = 0
+                files_res: dict[str, Any] = {
+                    "ok": True,
+                    "size": fsize,
+                    "prefixes": file_name_prefixes(cached_files),
+                    "code": None,
+                }
             else:
-                fcode, files, ferr, _bodies = _list_files(client, eid)
-                status_codes.setdefault("files", {})[eid] = fcode or None
+                attempt = 0
+                while True:
+                    fcode, files, ferr, _bodies = _list_files(client, eid)
+                    if (
+                        not ferr
+                        or fcode not in _RETRYABLE_HTTP_STATUSES
+                        or attempt >= DEFAULT_HARVEST_RETRY_ATTEMPTS
+                    ):
+                        break
+                    if retry_backoff_s > 0:
+                        time.sleep(retry_backoff_s * (2**attempt))
+                    attempt += 1
                 if ferr:
-                    note_err("list_files", eid, fcode, ferr)
+                    files_res = {"ok": False, "code": fcode, "err": ferr}
                 else:
-                    record(frel, files)
-                    n_files += 1
-                    prefixes.extend(file_name_prefixes(files))
+                    fsize = write_json(fpath, files)
+                    files_res = {
+                        "ok": True,
+                        "size": fsize,
+                        "prefixes": file_name_prefixes(files),
+                        "code": fcode or None,
+                    }
+
+            hist_res: dict[str, Any] | None = None
             if eid in history_ids:
                 hrel = f"trajectories/{eid}.history.json"
                 hpath = dest / hrel
                 cached_htask = _load_cached_json(hpath) if from_cache else None
                 if isinstance(cached_htask, dict):
                     try:
-                        byte_sizes[hrel] = hpath.stat().st_size
+                        hsize = hpath.stat().st_size
                     except OSError:
-                        byte_sizes[hrel] = 0
+                        hsize = 0
+                    hist_res = {
+                        "ok": True,
+                        "size": hsize,
+                        "slen": agent_state_len(cached_htask),
+                        "code": None,
+                        "cached": True,
+                    }
+                else:
+                    hcode, htask, herr = _call_with_retry(
+                        "get_task",
+                        get_task,
+                        eid,
+                        history=True,
+                        verbose=True,
+                        backoff_s=retry_backoff_s,
+                    )
+                    if herr:
+                        hist_res = {"ok": False, "code": hcode, "err": herr}
+                    else:
+                        hsize = write_json(hpath, htask)
+                        hist_res = {
+                            "ok": True,
+                            "size": hsize,
+                            "slen": agent_state_len(htask),
+                            "code": hcode or None,
+                            "cached": False,
+                        }
+
+            return {
+                "eid": eid,
+                "tcode": tcode,
+                "from_cache": from_cache,
+                "size": cached_size,
+                "slen": agent_state_len(task),
+                "sub_pid_hit": sub_pid_hit,
+                "files": files_res,
+                "history": hist_res,
+            }
+
+        eff_workers = min(max_workers, total_trajs)
+        if eff_workers <= 1:
+            traj_results = [_fetch_one_trajectory(eid) for eid in ordered_eids]
+        else:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                traj_results = list(pool.map(_fetch_one_trajectory, ordered_eids))
+
+        for idx, res in enumerate(traj_results, 1):
+            eid = res["eid"]
+            if res.get("tcode") is not None or res.get("task_err") is not None:
+                traj_status[eid] = res["tcode"]
+            if res.get("task_err") is not None:
+                tcode_raw, terr = res["task_err"]
+                note_err("get_task", eid, tcode_raw, terr, history=False)
+                continue
+            if res.get("foreign"):
+                foreign_ids.append(eid)
+                continue
+            sub_pid_hit = res.get("sub_pid_hit")
+            if sub_pid_hit is not None:
+                if eid != session_id and eid not in sub_project_task_ids:
+                    sub_project_task_ids.append(eid)
+                if sub_pid_hit not in sub_project_ids:
+                    sub_project_ids.append(sub_pid_hit)
+            rel = f"trajectories/{eid}.json"
+            cached_size = res["size"]
+            byte_sizes[rel] = cached_size
+            rel_paths.append(rel)
+            if res["from_cache"]:
+                n_traj_cache_hits += 1
+            n_traj_ok += 1
+            if callable(progress_cb):
+                src = "cached" if res["from_cache"] else "fetched"
+                progress_cb(
+                    f"kosmos harvest trajectory {idx}/{total_trajs} id={eid} "
+                    f"source={src} bytes={cached_size}"
+                )
+            if res["slen"] is not None:
+                state_lens[eid] = res["slen"]
+            frel = f"files/{eid}.json"
+            fres = res["files"]
+            if fres["code"] is not None or not fres["ok"]:
+                status_codes.setdefault("files", {})[eid] = fres["code"] or None
+            if not fres["ok"]:
+                note_err("list_files", eid, fres["code"], fres["err"])
+            else:
+                byte_sizes[frel] = fres["size"]
+                rel_paths.append(frel)
+                n_files += 1
+                prefixes.extend(fres["prefixes"])
+            hres = res["history"]
+            if hres is not None:
+                hrel = f"trajectories/{eid}.history.json"
+                if not hres.get("cached"):
+                    status_codes.setdefault("trajectories_history", {})[eid] = hres["code"] or None
+                if not hres["ok"]:
+                    note_err("get_task", eid, hres["code"], hres["err"], history=True)
+                else:
+                    byte_sizes[hrel] = hres["size"]
                     rel_paths.append(hrel)
                     n_history += 1
-                    hslen = agent_state_len(cached_htask)
-                    if hslen is not None:
-                        state_lens[f"{eid}#history"] = hslen
-                else:
-                    hcode, htask, herr = _call(
-                        "get_task", get_task, eid, history=True, verbose=True
-                    )
-                    status_codes.setdefault("trajectories_history", {})[eid] = hcode or None
-                    if herr:
-                        note_err("get_task", eid, hcode, herr, history=True)
-                    else:
-                        record(hrel, htask)
-                        n_history += 1
-                        hslen = agent_state_len(htask)
-                        if hslen is not None:
-                            state_lens[f"{eid}#history"] = hslen
+                    if hres["slen"] is not None:
+                        state_lens[f"{eid}#history"] = hres["slen"]
 
     child_ids = [
         eid for eid in exec_child_ids
@@ -2399,11 +2697,42 @@ def harvest_kosmos_session(
             prefixes.extend(file_name_prefixes(srows))
             getter = getattr(client, "get_data_storage_entry", None)
             non_inlined: list[_SignedUrlCandidate] = []
+            wanted_entry_names = (
+                {str(n) for n in signed_url_names}
+                if (harvest_mode == "slim" and signed_url_names is not None)
+                else None
+            )
+            entry_ids_to_fetch: list[str] = []
             for srow in srows:
                 eid = _search_entry_id(srow)
                 if not eid:
                     continue
-                ecode, entry, eerr = _call("get_data_storage_entry", getter, uuid_or_str(eid))
+                if wanted_entry_names is not None:
+                    sname = _search_entry_name(srow)
+                    if sname not in wanted_entry_names:
+                        continue
+                entry_ids_to_fetch.append(eid)
+
+            def _fetch_one_entry(eid: str) -> tuple[str, int, Any, str | None]:
+                ecode, entry, eerr = _call_with_retry(
+                    "get_data_storage_entry",
+                    getter,
+                    uuid_or_str(eid),
+                    backoff_s=retry_backoff_s,
+                )
+                return eid, ecode, entry, eerr
+
+            if entry_ids_to_fetch:
+                eff_entry_workers = min(max_workers, len(entry_ids_to_fetch))
+                if eff_entry_workers <= 1:
+                    entry_results = [_fetch_one_entry(eid) for eid in entry_ids_to_fetch]
+                else:
+                    with ThreadPoolExecutor(max_workers=eff_entry_workers) as pool:
+                        entry_results = list(pool.map(_fetch_one_entry, entry_ids_to_fetch))
+            else:
+                entry_results = []
+
+            for eid, ecode, entry, eerr in entry_results:
                 status_codes.setdefault("project_entries", {})[eid] = ecode or None
                 if eerr:
                     note_err("get_data_storage_entry", eid, ecode, eerr)
@@ -2426,6 +2755,61 @@ def harvest_kosmos_session(
                 non_inlined,
                 signed_url_names=signed_url_names,
             )
+
+            # Pre-download uncached signed_url targets concurrently (bounded) when safe,
+            # then enforce cumulative max_total_signed_url_bytes in deterministic order.
+            prefetched_downloads: dict[str, tuple[int, int, str | None, str | None]] = {}
+            if (
+                max_workers > 1
+                and len(selected_signed) > 1
+                and (max_total_signed_url_bytes is None or max_total_signed_url_bytes > 0)
+            ):
+                to_download: list[tuple[str, str, Path]] = []
+                for eid, _entry, _ename, signed_url, prior_fp, new_fp in selected_signed:
+                    if not signed_url:
+                        continue
+                    cpath = dest / f"files/project_entries/{eid}.content"
+                    if prior_fp is not None and prior_fp == new_fp and cpath.is_file():
+                        continue
+                    to_download.append((eid, signed_url, cpath))
+                if len(to_download) > 1:
+                    if max_signed_url_bytes is not None and max_total_signed_url_bytes is not None:
+                        per_dl_cap: int | None = min(
+                            max_signed_url_bytes, max_total_signed_url_bytes
+                        )
+                    elif max_signed_url_bytes is not None:
+                        per_dl_cap = max_signed_url_bytes
+                    else:
+                        per_dl_cap = max_total_signed_url_bytes
+
+                    def _dl_one(
+                        item: tuple[str, str, Path],
+                    ) -> tuple[str, tuple[int, int, str | None, str | None]]:
+                        dl_eid, dl_url, dl_path = item
+                        attempt = 0
+                        while True:
+                            res = _download_signed_url(
+                                dl_url,
+                                dl_path,
+                                max_bytes=per_dl_cap,
+                                opener=signed_url_opener,
+                            )
+                            if (
+                                res[2] is None
+                                or res[0] not in _RETRYABLE_HTTP_STATUSES
+                                or attempt >= DEFAULT_HARVEST_RETRY_ATTEMPTS
+                            ):
+                                return dl_eid, res
+                            if retry_backoff_s > 0:
+                                time.sleep(retry_backoff_s * (2**attempt))
+                            attempt += 1
+
+                    with ThreadPoolExecutor(
+                        max_workers=min(max_workers, len(to_download))
+                    ) as pool:
+                        for dl_eid, dl_res in pool.map(_dl_one, to_download):
+                            prefetched_downloads[dl_eid] = dl_res
+
             for eid, entry, entry_name, signed_url, prior_fp, new_fp in selected_signed:
                 content_rel = f"files/project_entries/{eid}.content"
                 content_path = dest / content_rel
@@ -2498,12 +2882,34 @@ def harvest_kosmos_session(
                         effective_max = max_signed_url_bytes
                         total_bound_tighter = False
 
-                    dl_code, dl_bytes, dl_err, dl_reason = _download_signed_url(
-                        signed_url,
-                        content_path,
-                        max_bytes=effective_max,
-                        opener=signed_url_opener,
-                    )
+                    if eid in prefetched_downloads:
+                        dl_code, dl_bytes, dl_err, dl_reason = prefetched_downloads[eid]
+                        if (
+                            dl_err is None
+                            and effective_max is not None
+                            and dl_bytes > effective_max
+                        ):
+                            dl_err = (
+                                f"signed_url body exceeds remaining max_total_signed_url_bytes "
+                                f"({max_total_signed_url_bytes})"
+                                if total_bound_tighter
+                                else (
+                                    f"signed_url body exceeds max_signed_url_bytes "
+                                    f"({effective_max})"
+                                )
+                            )
+                            dl_reason = (
+                                "total_size_cap_exceeded"
+                                if total_bound_tighter
+                                else "size_cap_exceeded"
+                            )
+                    else:
+                        dl_code, dl_bytes, dl_err, dl_reason = _download_signed_url(
+                            signed_url,
+                            content_path,
+                            max_bytes=effective_max,
+                            opener=signed_url_opener,
+                        )
                     status_codes.setdefault("project_entry_downloads", {})[eid] = dl_code or None
                     if dl_err:
                         if dl_reason == "size_cap_exceeded" and total_bound_tighter:
@@ -2702,7 +3108,7 @@ def harvest_kosmos_session(
     turn_spend = summarize_turn_spend(
         hc_dispatches,
         spend,
-        final_tokens=_session_tokens_from_usage(usage),
+        final_tokens=spend["tokens"],
     )
 
     manifest = {
@@ -2713,6 +3119,7 @@ def harvest_kosmos_session(
         "job_name": job_name,
         "status_codes": status_codes,
         "get_only": get_only,
+        "harvest_mode": harvest_mode,
         "n_messages": len(msgs),
         "n_executions": len(exec_rows),
         "n_trajectories_fetched": n_traj_ok,
@@ -2754,6 +3161,8 @@ def harvest_kosmos_session(
             "attributed_child_ids": spend["attributed_child_ids"],
             "unposted_child_ids": spend["unposted_child_ids"],
             "child_usage_status": spend["child_usage_status"],
+            "tokens": spend["tokens"],
+            "by_model": spend["by_model"],
             "posted_usd_is_lower_bound": True,
             "kind": "provider_observed",
             "executions_scope": "raw_provider_usage_tree",

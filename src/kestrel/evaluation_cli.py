@@ -2542,6 +2542,8 @@ def _build_cli_stage_executor(
     deployment_revision: str | None,
     branch: str | None,
     upload_addendum: bool,
+    persona_name: str | None = None,
+    harvest_mode: str | None = None,
     ttl_seconds: int | None = None,
     resume_state: Path | None = None,
 ):
@@ -2586,6 +2588,10 @@ def _build_cli_stage_executor(
                 kw["deployment_revision"] = deployment_revision
             if branch:
                 kw["branch"] = branch
+            if persona_name and persona_name.strip():
+                kw["persona_name"] = persona_name.strip()
+            if harvest_mode and harvest_mode.strip():
+                kw["harvest_mode"] = harvest_mode.strip()
             return KosmosAgentUnderTest.from_env(**kw)
 
         return _factory
@@ -2949,6 +2955,20 @@ def pipeline_run_stage(
     branch: Annotated[
         str | None, typer.Option("--branch", help="Deployed Kosmos git branch name.")
     ] = None,
+    persona_name: Annotated[
+        str | None,
+        typer.Option("--persona-name", help="Custom Kosmos persona name for study isolation."),
+    ] = None,
+    harvest_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--harvest-mode",
+            help=(
+                "Kosmos harvest mode: 'full' (default) or 'slim' "
+                "(skip trajectory bodies and non-required project entries)."
+            ),
+        ),
+    ] = None,
     upload_addendum: Annotated[
         bool,
         typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
@@ -3000,7 +3020,8 @@ def pipeline_run_stage(
             if allow_paid_api or any(v is not None for v in (
                 executor, resume_state, continuation, observation_timeout_s, ttl_seconds,
                 job_name, deployment_suffix, api_stage, service_uri, deployment_revision, branch,
-                handoff_nudge, max_handoff_nudges, handoff_nudge_settle_s, handoff_review_mode,
+                persona_name, harvest_mode, handoff_nudge, max_handoff_nudges,
+                handoff_nudge_settle_s, handoff_review_mode,
             )):
                 raise ValueError("--finalize is offline and does not accept executor options")
         elif executor is None:
@@ -3020,6 +3041,8 @@ def pipeline_run_stage(
             service_uri=service_uri,
             deployment_revision=deployment_revision,
             branch=branch,
+            persona_name=persona_name,
+            harvest_mode=harvest_mode,
             upload_addendum=upload_addendum,
             ttl_seconds=ttl_seconds,
             resume_state=resume_state,
@@ -3127,6 +3150,20 @@ def pipeline_run(
     branch: Annotated[
         str | None, typer.Option("--branch", help="Deployed Kosmos git branch name.")
     ] = None,
+    persona_name: Annotated[
+        str | None,
+        typer.Option("--persona-name", help="Custom Kosmos persona name for study isolation."),
+    ] = None,
+    harvest_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--harvest-mode",
+            help=(
+                "Kosmos harvest mode: 'full' (default) or 'slim' "
+                "(skip trajectory bodies and non-required project entries)."
+            ),
+        ),
+    ] = None,
     upload_addendum: Annotated[
         bool,
         typer.Option("--upload-addendum/--no-upload-addendum", help="Append Kosmos upload footer."),
@@ -3182,6 +3219,8 @@ def pipeline_run(
             service_uri=service_uri,
             deployment_revision=deployment_revision,
             branch=branch,
+            persona_name=persona_name,
+            harvest_mode=harvest_mode,
             upload_addendum=upload_addendum,
         )
         built_default = (

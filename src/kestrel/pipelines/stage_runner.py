@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from pydantic import Field, JsonValue
 
-from kestrel.api.files import atomic_write_text
+from kestrel.api.files import atomic_write_text, sha256_bytes
 from kestrel.execution.handoff_continuation import (
     HandoffContinuationPolicy,
     SupportsHandoffContinuation,
@@ -38,7 +38,11 @@ from kestrel.execution.splice_freeze import (
     select_splice_handoff,
 )
 from kestrel.integrations.kosmos import KosmosAgentUnderTest
-from kestrel.integrations.kosmos_monitor import MONITOR_STATE_NAME, read_monitor_state
+from kestrel.integrations.kosmos_monitor import (
+    MONITOR_STATE_NAME,
+    read_monitor_state,
+    stage_bindings_match,
+)
 from kestrel.models import (
     AgentResponse,
     UsageQuery,
@@ -50,6 +54,7 @@ from kestrel.models.usage import (
     Completeness,
     CostAmount,
     CostKind,
+    ModelBreakdown,
     TokenCounts,
     UsageScope,
     UsageSource,
@@ -389,7 +394,14 @@ def _agent_provenance(
     if stop_reason:
         prov["stop_reason"] = str(stop_reason)
     if response is not None and response.metadata:
-        for key in ("handoff_validated", "edison_status", "stop_reason", "usd_cap_reached"):
+        for key in (
+            "handoff_validated",
+            "edison_status",
+            "edison_status_at_exit",
+            "edison_dispatch_status",
+            "stop_reason",
+            "usd_cap_reached",
+        ):
             if key in response.metadata and response.metadata[key] is not None:
                 prov[key] = response.metadata[key]
     return prov
@@ -599,6 +611,7 @@ def run_pipeline_stage(
         "stage_id": stage_id,
         "run_id": rid,
         "package_manifest_sha256": manifest_sha,
+        "stage_prompt_sha256": sha256_bytes(stage_task.task.prompt.encode("utf-8")),
         "parameters": params_dict,
         "input_checksums": dict(stage_task.input_checksums),
         "upstream_handoffs": upstream_digests,
@@ -607,7 +620,8 @@ def run_pipeline_stage(
     if saved is not None:
         assert recovery_path is not None
         if Path(recovery_path).resolve() != log_dir / MONITOR_STATE_NAME or (
-            saved.get("complete_log_dir") != str(log_dir) or binding != stage_binding
+            saved.get("complete_log_dir") != str(log_dir)
+            or not stage_bindings_match(binding, stage_binding)
         ):
             raise PipelineError("Kosmos receipt differs from the stage, inputs, or log directory")
         if handoff_spec is None or saved.get("final") is not True:
@@ -724,6 +738,33 @@ def run_pipeline_stage(
             if child_posted is not None else None,
             tokens=TokenCounts(input=tokens.get("input_token_count"),
                                output=tokens.get("completion_token_count")),
+            child_tokens=TokenCounts(
+                input=tokens.get("subagent_input_token_count"),
+                output=tokens.get("subagent_completion_token_count"),
+            )
+            if any(
+                tokens.get(k) is not None
+                for k in ("subagent_input_token_count", "subagent_completion_token_count")
+            )
+            else None,
+            by_model=[
+                ModelBreakdown(
+                    model=str(row["model"]),
+                    provider="edison",
+                    tokens=TokenCounts(
+                        input=row.get("input_token_count"),
+                        output=row.get("completion_token_count"),
+                    ),
+                    cost=CostAmount(
+                        amount=row.get("cost_usd"),
+                        currency="USD" if row.get("cost_usd") is not None else None,
+                        kind=CostKind.PROVIDER_OBSERVED,
+                        attribution_scope="session_and_this_project",
+                    ),
+                )
+                for row in (spend.get("by_model") or [])
+                if isinstance(row, Mapping) and row.get("model")
+            ],
             extra=usage_extra,
         )
     elif isinstance(resolved, PythonStageExecutor):

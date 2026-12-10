@@ -261,8 +261,17 @@ def _agent(fake, tmp_path: Path, **kw):
 
 
 def test_harvest_writes_files_and_records_404(tmp_path):
+    class WithMissingProjectTask(FakeKosmos):
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            rows = list(
+                super().get_tasks(project_id=project_id, limit=limit, offset=offset, **kwargs)
+            )
+            if not offset:
+                rows.append({"id": MISSING, "status": "success"})
+            return rows[:limit]
+
     dest = tmp_path / "h"
-    fake = FakeKosmos()
+    fake = WithMissingProjectTask()
     man = harvest_kosmos_session(
         fake,
         dest,
@@ -294,11 +303,6 @@ def test_harvest_writes_files_and_records_404(tmp_path):
     assert EXTRA in man["project_task_ids"]
     assert EXTRA in man["union_task_ids"]
     assert EXTRA not in man["child_execution_ids"]
-    # MISSING is in persona-wide usage.executions but not in get_tasks(PROJECT),
-    # so this_project-scoped harvest skips get_task(MISSING) and marks it foreign.
-    assert man.get("foreign_execution_ids") == [MISSING]
-    assert MISSING not in fake.task_calls
-    assert SESSION not in fake.task_calls
     assert man["n_project_search_hits"] == 1
     assert man["n_project_entry_bodies"] == 1
     assert man["n_trajectories_history"] == 1
@@ -309,6 +313,8 @@ def test_harvest_writes_files_and_records_404(tmp_path):
     assert man["cost_usd"]["subagent_scope"] == "persona_tree_remainder_not_this_session"
     assert man["cost_usd"]["session_and_this_project"] == pytest.approx(0.3)
     assert man["cost_usd"]["this_project_children"] == pytest.approx(0.2)
+    assert any(e["id"] == MISSING and e["status"] == 404 for e in man["errors"])
+    assert SESSION not in fake.task_calls
     last_state = [kw for kw in fake.task_kwargs if kw.get("verbose") and not kw.get("history")]
     assert last_state
     raw = (dest / "conversation.json").read_text()
@@ -486,7 +492,8 @@ def test_runner_calls_complete_log_and_does_not_sum_children(tmp_path):
     assert (log_dir / "conversation.json").is_file()
     assert run.usage is not None
     assert run.usage.tokens.input == 10
-    assert run.usage.child_tokens.input is None
+    assert run.usage.child_tokens.input == 4
+    assert run.usage.child_tokens.output == 1
     assert run.usage.cost.amount == pytest.approx(0.3)
     assert run.usage.cost.attribution_scope == "session_and_this_project"
     assert run.usage.child_cost.amount == pytest.approx(0.2)
@@ -1192,7 +1199,7 @@ def test_sub_project_and_child_session_usage_attribution_deduplicated(tmp_path):
             )
 
         def get_tasks(self, project_id=None, **kwargs):
-            # Parent project has no direct trajectories; sub-projects list their own trajectories.
+            # Parent project has no direct trajectories; sub-projects list their own tasks.
             if str(project_id) == sub_proj_1:
                 return [DumpNS(id=sub_traj_1, project_id=sub_proj_1, status="success")]
             if str(project_id) == sub_proj_2:
@@ -2083,6 +2090,378 @@ def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend
     assert man["cost_usd"]["this_project_child_sessions"] == pytest.approx(0.75)
     assert man["cost_usd"]["session_and_this_project"] == pytest.approx(3.90)
     assert man["cost_usd"]["unposted_child_session_ids"] == []
+
+
+def test_harvest_does_not_fetch_foreign_usage_trajectories_when_get_tasks_succeeds(tmp_path):
+    foreign_a = "aaaaaaaa-1111-1111-1111-111111111111"
+    foreign_b = "bbbbbbbb-2222-2222-2222-222222222222"
+
+    class PersonaTreeClient(FakeKosmos):
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            return []
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            self.usage_calls.append((str(execution_id), str(execution_type)))
+            return DumpNS(
+                execution_id=SESSION,
+                execution_type="session",
+                input_token_count=500,
+                completion_token_count=50,
+                cost_usd=0.096,
+                subagent_cost_usd=1139.37,
+                executions=[
+                    DumpNS(
+                        execution_id=SESSION,
+                        execution_type="session",
+                        agent="job-futurehouse-data-analysis-aries",
+                        cost_usd=0.096,
+                        input_token_count=500,
+                        completion_token_count=50,
+                    ),
+                    DumpNS(
+                        execution_id=foreign_a,
+                        execution_type="trajectory",
+                        agent="job-futurehouse-data-analysis-heron",
+                        cost_usd=500.0,
+                        input_token_count=10000,
+                        completion_token_count=1000,
+                    ),
+                    DumpNS(
+                        execution_id=foreign_b,
+                        execution_type="trajectory",
+                        agent="job-futurehouse-data-analysis-heron",
+                        cost_usd=639.37,
+                        input_token_count=12000,
+                        completion_token_count=1200,
+                    ),
+                ],
+            )
+
+        def get_task(self, task_id=None, **kwargs):
+            raise AssertionError(f"get_task should not be called for foreign id {task_id}")
+
+    fake = PersonaTreeClient()
+    dest = tmp_path / "scoped_zero_tasks"
+    man = harvest_kosmos_session(fake, dest, session_id=SESSION, project_id=PROJECT)
+    assert fake.task_calls == []
+    assert man["n_trajectories_fetched"] == 0
+    assert man["foreign_execution_ids"] == [foreign_a, foreign_b]
+    assert man["child_execution_ids"] == []
+    assert man["union_task_ids"] == []
+    assert man["cost_usd"]["requested"] == pytest.approx(0.096)
+    assert man["cost_usd"]["subagent"] == pytest.approx(1139.37)
+    assert man["cost_usd"]["subagent_scope"] == "persona_tree_remainder_not_this_session"
+    assert man["cost_usd"]["session_and_this_project"] == pytest.approx(0.096)
+    assert man["cost_usd"]["this_project_children"] == pytest.approx(0.0)
+
+    class FailingGetTasksClient(PersonaTreeClient):
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            raise RuntimeError("get_tasks unavailable")
+
+        def get_task(self, task_id=None, **kwargs):
+            tid = str(task_id)
+            self.task_calls.append(tid)
+            if tid == SESSION:
+                raise Http404()
+            return DumpNS(
+                status="success",
+                task_id=tid,
+                job_name="job-futurehouse-data-analysis-heron",
+                project_id="other-project-id",
+                agent_state=[],
+            )
+
+    fallback_client = FailingGetTasksClient()
+    fallback_man = harvest_kosmos_session(
+        fallback_client, tmp_path / "fallback_on_err", session_id=SESSION, project_id=PROJECT
+    )
+    assert foreign_a in fallback_client.task_calls
+    assert foreign_b in fallback_client.task_calls
+    assert fallback_man["foreign_execution_ids"] == [foreign_a, foreign_b]
+    assert fallback_man["n_trajectories_fetched"] == 0
+
+
+def test_scoped_by_model_and_child_tokens_exclude_persona_tree_siblings(tmp_path):
+    """usage.by_model, child_tokens, and turn_spend subagent tokens exclude foreign siblings."""
+    foreign_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+    class SiblingTreeFake(FakeKosmos):
+        def get_job_event_usage(self, execution_id, execution_type):
+            self.usage_calls.append((str(execution_id), str(execution_type)))
+            return DumpNS(
+                execution_id=SESSION,
+                execution_type="session",
+                input_token_count=1000,
+                completion_token_count=100,
+                cost_usd=2.5,
+                subagent_input_token_count=23000,
+                subagent_completion_token_count=2300,
+                subagent_cost_usd=57.5,
+                executions=[
+                    DumpNS(
+                        execution_id=SESSION,
+                        execution_type="session",
+                        agent="aries",
+                        cost_usd=2.5,
+                        input_token_count=1000,
+                        completion_token_count=100,
+                        by_model=[
+                            DumpNS(
+                                model="gpt-6.2-sol",
+                                input_token_count=1000,
+                                completion_token_count=100,
+                                cost_usd=2.5,
+                            )
+                        ],
+                    ),
+                    DumpNS(
+                        execution_id=CHILD,
+                        execution_type="trajectory",
+                        agent="heron",
+                        cost_usd=7.5,
+                        input_token_count=3000,
+                        completion_token_count=300,
+                        by_model=[
+                            DumpNS(
+                                model="gpt-6.2-sol",
+                                input_token_count=3000,
+                                completion_token_count=300,
+                                cost_usd=7.5,
+                            )
+                        ],
+                    ),
+                    DumpNS(
+                        execution_id=foreign_id,
+                        execution_type="trajectory",
+                        agent="heron",
+                        cost_usd=50.0,
+                        input_token_count=20000,
+                        completion_token_count=2000,
+                        by_model=[
+                            DumpNS(
+                                model="gpt-6.2-sol",
+                                input_token_count=20000,
+                                completion_token_count=2000,
+                                cost_usd=50.0,
+                            )
+                        ],
+                    ),
+                ],
+            )
+
+    fake = SiblingTreeFake()
+    dest = tmp_path / "scoped_usage"
+    agent = _agent(fake, tmp_path, complete_log_dir=dest)
+    run = run_artifact(kosmos_test_artifact(), agent, run_id="scoped1")
+    assert run.usage is not None
+    assert run.usage.cost is not None
+    assert run.usage.cost.amount == pytest.approx(10.0)
+    assert run.usage.cost.attribution_scope == "session_and_this_project"
+    assert run.usage.child_cost is not None
+    assert run.usage.child_cost.amount == pytest.approx(7.5)
+    assert run.usage.extra["persona_tree_remainder_usd"] == pytest.approx(57.5)
+
+    # Scoped child_tokens must reflect only this-project children (3000/300), not persona tree.
+    assert run.usage.child_tokens is not None
+    assert run.usage.child_tokens.input == 3000
+    assert run.usage.child_tokens.output == 300
+
+    # Scoped by_model must reconcile with cost_usd (10.0), excluding foreign_id (50.0).
+    assert run.usage.by_model
+    model_cost = sum(
+        m.cost.amount for m in run.usage.by_model if m.cost and m.cost.amount is not None
+    )
+    assert model_cost == pytest.approx(10.0)
+    assert sum(m.tokens.input for m in run.usage.by_model if m.tokens.input is not None) == 4000
+    assert sum(m.tokens.output for m in run.usage.by_model if m.tokens.output is not None) == 400
+
+    # turn_spend snapshot tokens must also be project-scoped, not persona-tree rollup.
+    turn_spend = run.usage.extra.get("turn_spend")
+    assert isinstance(turn_spend, dict)
+    final_snap = turn_spend["turn_spend_snapshots"][-1]["spend"]["tokens"]
+    assert final_snap["input_token_count"] == 1000
+    assert final_snap["completion_token_count"] == 100
+    assert final_snap["subagent_input_token_count"] == 3000
+    assert final_snap["subagent_completion_token_count"] == 300
+
+
+def test_harvest_concurrent_downloads_rate_limit_retry_and_deterministic_order(tmp_path):
+    """Concurrent harvest overlaps I/O, retries 429 safely, and preserves deterministic order."""
+    import threading
+    import time
+
+    tids = [f"11111111-1111-4111-8111-11111111111{i}" for i in range(4)]
+    eids = [f"22222222-2222-4222-8222-22222222222{i}" for i in range(4)]
+    active_lock = threading.Lock()
+    active_tasks = 0
+    max_active_tasks = 0
+    retry_counts: dict[str, int] = {}
+
+    class ConcurrentFake(FakeKosmos):
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            if offset > 0:
+                return []
+            return [DumpNS(task_id=tid, project_id=PROJECT, status="success") for tid in tids]
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            return DumpNS(
+                execution_id=SESSION,
+                execution_type="session",
+                input_token_count=10,
+                completion_token_count=2,
+                cost_usd=0.1,
+                subagent_cost_usd=0.0,
+                executions=[
+                    DumpNS(
+                        execution_id=SESSION,
+                        execution_type="session",
+                        agent="aries",
+                        cost_usd=0.1,
+                        input_token_count=10,
+                        completion_token_count=2,
+                        by_model=[],
+                    )
+                ],
+            )
+
+        def get_task(self, task_id=None, **kwargs):
+            nonlocal active_tasks, max_active_tasks
+            tid = str(task_id)
+            with active_lock:
+                active_tasks += 1
+                max_active_tasks = max(max_active_tasks, active_tasks)
+            try:
+                time.sleep(0.03)
+                if tid == tids[1]:
+                    with active_lock:
+                        n = retry_counts.get(tid, 0)
+                        retry_counts[tid] = n + 1
+                    if n == 0:
+                        raise Http404(429, "rate limited")
+                if tid == tids[2]:
+                    raise Http404(404, "missing")
+                return DumpNS(
+                    status="success",
+                    task_id=tid,
+                    project_id=PROJECT,
+                    agent_state=[],
+                )
+            finally:
+                with active_lock:
+                    active_tasks -= 1
+
+        def list_files(self, trajectory_id):
+            return []
+
+        def search_data_storage(self, criteria=None, limit=100, offset=0, **kwargs):
+            if offset > 0:
+                return []
+            return [
+                {"id": eid, "name": f"file_{i}.json", "project_id": PROJECT}
+                for i, eid in enumerate(eids)
+            ]
+
+        def get_data_storage_entry(self, entry_id):
+            eid = str(entry_id)
+            time.sleep(0.02)
+            if eid == eids[2]:
+                raise Http404(404, "entry missing")
+            idx = eids.index(eid)
+            return {
+                "id": eid,
+                "name": f"file_{idx}.json",
+                "content": f'{{"idx": {idx}}}',
+                "is_collection": False,
+            }
+
+    fake = ConcurrentFake()
+    dest = tmp_path / "concurrent_harvest"
+    man = harvest_kosmos_session(
+        fake,
+        dest,
+        session_id=SESSION,
+        project_id=PROJECT,
+        max_workers=4,
+        retry_backoff_s=0.0,
+    )
+    assert max_active_tasks >= 2
+    assert retry_counts.get(tids[1]) == 2
+    assert man["harvest_mode"] == "full"
+    assert man["n_trajectories_fetched"] == 3
+    assert man["n_project_entry_bodies"] == 3
+    # Errors must be deterministically recorded for the two 404 targets, not the retried 429.
+    task_errs = [e for e in man["errors"] if e["op"] == "get_task"]
+    assert [e["id"] for e in task_errs] == [tids[2]]
+    entry_errs = [e for e in man["errors"] if e["op"] == "get_data_storage_entry"]
+    assert [e["id"] for e in entry_errs] == [eids[2]]
+    # Paths preserve deterministic order for trajectories and entries.
+    traj_paths = [p for p in man["paths"] if p.startswith("trajectories/")]
+    assert traj_paths == [
+        f"trajectories/{tids[0]}.json",
+        f"trajectories/{tids[1]}.json",
+        f"trajectories/{tids[3]}.json",
+    ]
+
+
+def test_harvest_slim_mode_skips_trajectories_and_non_required_entries(tmp_path):
+    """Slim harvest skips trajectory bodies and non-required entries, keeping handoff + usage."""
+    fetched_tasks: list[str] = []
+    fetched_entries: list[str] = []
+
+    class SlimFake(FakeKosmos):
+        def get_task(self, task_id=None, **kwargs):
+            fetched_tasks.append(str(task_id))
+            raise AssertionError("slim harvest must not fetch trajectory bodies")
+
+        def search_data_storage(self, criteria=None, limit=100, offset=0, **kwargs):
+            if offset > 0:
+                return []
+            return [
+                {"id": "entry-handoff", "name": "handoff.json", "project_id": PROJECT},
+                {"id": "entry-out", "name": "out.json", "project_id": PROJECT},
+                {"id": "entry-scratch", "name": "intermediate_dump.csv", "project_id": PROJECT},
+            ]
+
+        def get_data_storage_entry(self, entry_id):
+            eid = str(entry_id)
+            fetched_entries.append(eid)
+            names = {
+                "entry-handoff": "handoff.json",
+                "entry-out": "out.json",
+                "entry-scratch": "intermediate_dump.csv",
+            }
+            return {
+                "id": eid,
+                "name": names[eid],
+                "content": '{"ok": true}',
+                "is_collection": False,
+            }
+
+    fake = SlimFake()
+    dest = tmp_path / "slim_harvest"
+    man = harvest_kosmos_session(
+        fake,
+        dest,
+        session_id=SESSION,
+        project_id=PROJECT,
+        harvest_mode="slim",
+        signed_url_names={"handoff.json", "out.json"},
+    )
+    assert fetched_tasks == []
+    assert fetched_entries == ["entry-handoff", "entry-out"]
+    assert man["harvest_mode"] == "slim"
+    assert man["n_trajectories_fetched"] == 0
+    assert man["n_project_search_hits"] == 3
+    assert man["n_project_entry_bodies"] == 2
+    assert (dest / "usage_session.json").is_file()
+    assert (dest / "files/project_search.json").is_file()
+    assert (dest / "files/project_entries/entry-handoff.json").is_file()
+    assert not (dest / "files/project_entries/entry-scratch.json").exists()
+
+    with pytest.raises(ValueError, match="harvest_mode"):
+        harvest_kosmos_session(
+            fake, dest, session_id=SESSION, project_id=PROJECT, harvest_mode="bogus"
+        )
 
 
 def test_harvest_bounds_to_this_project_without_fetching_foreign_persona_executions(tmp_path):

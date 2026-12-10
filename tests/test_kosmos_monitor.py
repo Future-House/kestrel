@@ -1329,6 +1329,121 @@ def test_monitor_reattach_preserves_pre_nudge_spend_and_updates_turn_spend(tmp_p
         assert t2["posted_total_usd"] == pytest.approx(0.85)
 
 
+@pytest.mark.parametrize(
+    ("prior_n", "live_n", "claimed", "expected_dispatch"),
+    [
+        (2, 2, False, "cleared_not_dispatched"),
+        (2, 2, True, "pending"),
+        (2, 3, False, "pending"),
+        (None, 2, False, "pending"),
+    ],
+)
+def test_monitor_reattach_clears_pending_dispatch_only_when_n_messages_unchanged(
+    tmp_path: Path,
+    prior_n: int | None,
+    live_n: int,
+    claimed: bool,
+    expected_dispatch: str,
+) -> None:
+    dest = tmp_path / f"pending_{prior_n}_{live_n}_{claimed}"
+    dest.mkdir()
+    seed: dict = {
+        "schema_version": "kestrel.kosmos_monitor/v1",
+        "session_id": SESSION,
+        "project_id": PROJECT,
+        "complete_log_dir": str(dest.resolve()),
+        "monitor_status": "dispatching",
+        "continuation_dispatch": "pending",
+        "final": False,
+    }
+    if prior_n is not None:
+        seed["continuation_dispatch_prior_n_messages"] = prior_n
+    (dest / MONITOR_STATE_NAME).write_text(json.dumps(seed), encoding="utf-8")
+
+    class _PendingFake(RecordingFake):
+        def get_conversation(self, session_id):
+            return {
+                "id": str(session_id),
+                "messages": [{"role": "user", "content": f"m{i}"} for i in range(live_n)],
+            }
+
+        def get_chat_sandbox_claim(self, session_id):
+            self.claim_calls += 1
+            return {"id": "claim-1"} if claimed else None
+
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            self.task_list_calls.append(
+                {"project_id": project_id, "limit": limit, "offset": offset, **kwargs}
+            )
+            return [{"id": CHILD, "status": "success"}]
+
+    fake = _PendingFake()
+    clock = Clock()
+    state = _monitor(fake, dest, clock, observation_timeout_s=1.0, poll_interval_s=1.0).run()
+    assert state["final"] is True
+    assert state["continuation_dispatch"] == expected_dispatch
+    if expected_dispatch == "cleared_not_dispatched":
+        assert "continuation_dispatch_prior_n_messages" not in state
+
+
+def test_monitor_poll_scopes_subagent_tokens_to_this_project_children(tmp_path: Path) -> None:
+    """KosmosMonitor.poll() excludes persona-tree sibling tokens from snapshot['tokens']."""
+    foreign_id = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+
+    class _SiblingTreeFake(RecordingFake):
+        def get_job_event_usage(self, execution_id, execution_type):
+            return {
+                "execution_id": SESSION,
+                "execution_type": "session",
+                "cost_usd": 1.0,
+                "subagent_cost_usd": 55.0,
+                "input_token_count": 500,
+                "completion_token_count": 50,
+                "subagent_input_token_count": 999999,
+                "subagent_completion_token_count": 88888,
+                "executions": [
+                    {
+                        "execution_id": SESSION,
+                        "execution_type": "session",
+                        "agent": "aries",
+                        "cost_usd": 1.0,
+                        "input_token_count": 500,
+                        "completion_token_count": 50,
+                    },
+                    {
+                        "execution_id": CHILD,
+                        "execution_type": "trajectory",
+                        "agent": "heron",
+                        "cost_usd": 5.0,
+                        "input_token_count": 2000,
+                        "completion_token_count": 200,
+                    },
+                    {
+                        "execution_id": foreign_id,
+                        "execution_type": "trajectory",
+                        "agent": "heron",
+                        "cost_usd": 50.0,
+                        "input_token_count": 997999,
+                        "completion_token_count": 88688,
+                    },
+                ],
+            }
+
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            return [{"id": CHILD, "status": "success"}]
+
+    fake = _SiblingTreeFake()
+    dest = tmp_path / "scoped_monitor_tokens"
+    dest.mkdir()
+    mon = _monitor(fake, dest, Clock(), observation_timeout_s=10.0, poll_interval_s=1.0)
+    snap = mon.poll()
+    assert snap["tokens"]["input_token_count"] == 500
+    assert snap["tokens"]["completion_token_count"] == 50
+    assert snap["tokens"]["subagent_input_token_count"] == 2000
+    assert snap["tokens"]["subagent_completion_token_count"] == 200
+    assert snap["spend"]["posted_total_usd"] == pytest.approx(6.0)
+
+
 def test_monitor_auto_freezes_verified_handoff_from_stage_binding(tmp_path):
     from kestrel.api.files import sha256_file
     from kestrel.execution.splice_freeze import HANDOFF_FILENAME

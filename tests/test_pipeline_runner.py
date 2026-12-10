@@ -988,3 +988,373 @@ def test_cli_pipeline_run_python_and_paid_guard(
         blocked = runner.invoke(app, [*stage_args, *settings])
         assert blocked.exit_code == code, blocked.output
         assert expected in Text.from_ansi(blocked.output).plain
+
+
+@pytest.mark.parametrize("legacy_receipt", [False, True])
+def test_pipeline_resume_allows_unrelated_downstream_prompt_edit(
+    recoverable_stage, legacy_receipt: bool
+) -> None:
+    from kestrel.pipelines.package import FILES_DIR, MANIFEST_NAME, META_DIR, pin_package
+
+    pkg, common, _, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries={}, cost_usd=1.0)
+    ticks = iter(range(100))
+    first = run_pipeline_stage(
+        pkg,
+        "extract",
+        **common,
+        executor=KosmosAgentUnderTest(
+            client,
+            timeout_s=10,
+            monotonic=lambda: next(ticks),
+            usage_post_timeout_s=0,
+            poll_interval_s=0,
+        ),
+    )
+    assert first.status == "incomplete"
+    before_manifest_sha = sha256_file(pkg / META_DIR / MANIFEST_NAME)
+    saved = read_monitor_state(state_path)
+    assert "stage_prompt_sha256" in saved["stage_binding"]
+    if legacy_receipt:
+        saved["stage_binding"].pop("stage_prompt_sha256")
+        state_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    # Edit unrelated downstream stage (transform -> s2.md) and re-pin package.
+    (pkg / FILES_DIR / "s2.md").write_text(
+        "Transform [CASE_ID] with updated downstream guidance.\n", encoding="utf-8"
+    )
+    pin_package(pkg)
+    assert sha256_file(pkg / META_DIR / MANIFEST_NAME) != before_manifest_sha
+
+    client.entries = _stage1_entries()
+    resumed = run_pipeline_stage(
+        pkg,
+        "extract",
+        **common,
+        resume_state=state_path,
+        continuation="Continue extract.",
+        executor=KosmosAgentUnderTest(
+            client, timeout_s=60, usage_post_timeout_s=0, poll_interval_s=0
+        ),
+    )
+    assert resumed.status == "completed"
+    assert len(client.messages) == 2
+
+
+def test_pipeline_resume_rejects_target_stage_prompt_edit(recoverable_stage) -> None:
+    from kestrel.pipelines.package import FILES_DIR, pin_package
+
+    pkg, common, _, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries={}, cost_usd=1.0)
+    ticks = iter(range(100))
+    first = run_pipeline_stage(
+        pkg,
+        "extract",
+        **common,
+        executor=KosmosAgentUnderTest(
+            client,
+            timeout_s=10,
+            monotonic=lambda: next(ticks),
+            usage_post_timeout_s=0,
+            poll_interval_s=0,
+        ),
+    )
+    assert first.status == "incomplete"
+
+    # Edit target stage (extract -> s1.md) and re-pin package.
+    (pkg / FILES_DIR / "s1.md").write_text(
+        "Extract [CASE_ID] with changed target instructions.\n", encoding="utf-8"
+    )
+    pin_package(pkg)
+
+    with pytest.raises(PipelineError, match="differs from"):
+        run_pipeline_stage(
+            pkg,
+            "extract",
+            **common,
+            resume_state=state_path,
+            continuation="Continue extract.",
+            executor=KosmosAgentUnderTest(client, timeout_s=60),
+        )
+    assert len(client.messages) == 1
+
+
+@pytest.mark.parametrize("error_kind", ["auth", "dns", "connect"])
+def test_pipeline_resume_restores_state_on_confirmed_pre_dispatch_error(
+    recoverable_stage, monkeypatch: pytest.MonkeyPatch, error_kind: str
+) -> None:
+    import socket
+
+    pkg, common, _, state_path = recoverable_stage
+    client = _FakeKosmosStageClient(entries={}, cost_usd=1.0)
+    ticks = iter(range(100))
+    first = run_pipeline_stage(
+        pkg,
+        "extract",
+        **common,
+        executor=KosmosAgentUnderTest(
+            client,
+            timeout_s=10,
+            monotonic=lambda: next(ticks),
+            usage_post_timeout_s=0,
+            poll_interval_s=0,
+        ),
+    )
+    assert first.status == "incomplete"
+    prior_state = read_monitor_state(state_path)
+    original_send = client.send_chat_message
+
+    class _ChatError(Exception):
+        pass
+
+    class ConnectError(Exception):
+        pass
+
+    def fail_before_send(**_kwargs):
+        if error_kind == "auth":
+            raise _ChatError("An unexpected error occurred: Exception('Failed to authenticate')")
+        if error_kind == "dns":
+            raise socket.gaierror(8, "nodename nor servname provided, or not known")
+        raise ConnectError("All connection attempts failed")
+
+    monkeypatch.setattr(client, "send_chat_message", fail_before_send)
+    failed = run_pipeline_stage(
+        pkg,
+        "extract",
+        **common,
+        resume_state=state_path,
+        continuation="Continue after offline error.",
+        executor=KosmosAgentUnderTest(client, timeout_s=60),
+    )
+    assert failed.status == "failed"
+    assert "failed before send" in (failed.error or "")
+    restored = read_monitor_state(state_path)
+    assert restored == prior_state
+    assert restored.get("continuation_dispatch") != "pending"
+    assert restored["final"] is True
+    assert len(restored["segments"]) == 1
+
+    # Once network/auth recovers, --resume-state succeeds cleanly.
+    monkeypatch.setattr(client, "send_chat_message", original_send)
+    client.entries = _stage1_entries()
+    resumed = run_pipeline_stage(
+        pkg,
+        "extract",
+        **common,
+        resume_state=state_path,
+        continuation="Continue after recovery.",
+        executor=KosmosAgentUnderTest(
+            client, timeout_s=60, usage_post_timeout_s=0, poll_interval_s=0
+        ),
+    )
+    assert resumed.status == "completed"
+    assert len(client.messages) == 2
+
+
+def test_kosmos_persona_name_env_fallback_and_cli_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeEdisonClient:
+        def __init__(self, **_kw: Any) -> None:
+            self.base_url = "https://api.platform.edisonscientific.com"
+
+    fake_mod = types.ModuleType("edison_client")
+    fake_mod.EdisonClient = _FakeEdisonClient  # type: ignore[attr-defined]
+    fake_models = types.ModuleType("edison_client.models")
+
+    class _ExecType:
+        SESSION = "session"
+
+    fake_models.ExecutionType = _ExecType  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "edison_client", fake_mod)
+    monkeypatch.setitem(sys.modules, "edison_client.models", fake_models)
+
+    monkeypatch.delenv("KESTREL_KOSMOS_DEPLOYMENT_SUFFIX", raising=False)
+    monkeypatch.delenv("KESTREL_KOSMOS_JOB_NAME", raising=False)
+    monkeypatch.delenv("KESTREL_KOSMOS_PERSONA_ID", raising=False)
+    monkeypatch.setenv("KESTREL_KOSMOS_PERSONA_NAME", "ferroptosis-env-persona")
+
+    from_env = KosmosAgentUnderTest.from_env(timeout_s=60.0)
+    assert from_env.persona_name == "ferroptosis-env-persona"
+
+    explicit = KosmosAgentUnderTest.from_env(timeout_s=60.0, persona_name="ferroptosis-cli-persona")
+    assert explicit.persona_name == "ferroptosis-cli-persona"
+
+    # CLI wiring for both `pipeline run-stage` and `pipeline run`
+    pkg = _make_package(tmp_path)
+    case_in = tmp_path / "case_input.json"
+    case_in.write_text('{"case_id": "p1"}\n', encoding="utf-8")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def fake_from_env(**kw: Any) -> KosmosAgentUnderTest:
+        seen_kwargs.append(dict(kw))
+        return KosmosAgentUnderTest(
+            _FakeKosmosStageClient(entries=_stage1_entries()),
+            timeout_s=60.0,
+            persona_name=kw.get("persona_name"),
+            complete_log_dir=kw.get("complete_log_dir"),
+            required_handoff=kw.get("required_handoff"),
+            usage_post_timeout_s=0,
+            poll_interval_s=0,
+        )
+
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", staticmethod(fake_from_env))
+    runner = CliRunner()
+    res_stage = runner.invoke(
+        app,
+        [
+            "pipeline",
+            "run-stage",
+            str(pkg),
+            "extract",
+            "--output-dir",
+            str(tmp_path / "stage_out"),
+            "--executor",
+            "kosmos",
+            "--allow-paid-api",
+            "--observation-timeout-s",
+            "60",
+            "--handoff-source",
+            "stage_handoff.json",
+            "--persona-name",
+            "study-ferroptosis-stage",
+            "--param",
+            "CASE_ID=p1",
+            "--input",
+            f"case_input.json={case_in}",
+        ],
+    )
+    assert res_stage.exit_code == 0, res_stage.output
+    assert seen_kwargs[-1]["persona_name"] == "study-ferroptosis-stage"
+
+    res_run = runner.invoke(
+        app,
+        [
+            "pipeline",
+            "run",
+            str(pkg),
+            "--output-dir",
+            str(tmp_path / "pipe_out"),
+            "--stage",
+            "extract",
+            "--default-executor",
+            "kosmos",
+            "--allow-paid-api",
+            "--observation-timeout-s",
+            "60",
+            "--handoff-source",
+            "stage_handoff.json",
+            "--persona-name",
+            "study-ferroptosis-run",
+            "--param",
+            "CASE_ID=p1",
+            "--input",
+            f"case_input.json={case_in}",
+        ],
+    )
+    assert res_run.exit_code == 0, res_run.output
+    assert seen_kwargs[-1]["persona_name"] == "study-ferroptosis-run"
+
+    # --finalize rejects --persona-name as an executor option
+    res_fin = runner.invoke(
+        app,
+        [
+            "pipeline",
+            "run-stage",
+            str(pkg),
+            "extract",
+            "--output-dir",
+            str(tmp_path / "stage_out"),
+            "--finalize",
+            str(tmp_path / "stage_out" / "extract" / "log" / "monitor.json"),
+            "--persona-name",
+            "study-ferroptosis-stage",
+        ],
+    )
+    assert res_fin.exit_code != 0
+    assert "--finalize is offline" in Text.from_ansi(res_fin.output).plain
+
+
+def test_handoff_validated_stage_run_status_provenance_and_cli_harvest_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completed handoff_validated runs report stopped_on_handoff and wire --harvest-mode."""
+    pkg = _make_package(tmp_path)
+    case_in = tmp_path / "case_input.json"
+    case_in.write_text('{"case_id": "p1"}\n', encoding="utf-8")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _PendingStageClient(_FakeKosmosStageClient):
+        def send_chat_message(self, *args: Any, **kwargs: Any) -> Any:
+            resp = dict(super().send_chat_message(*args, **kwargs))
+            resp["status"] = "pending"
+            return resp
+
+    def fake_from_env(**kw: Any) -> KosmosAgentUnderTest:
+        seen_kwargs.append(dict(kw))
+        return KosmosAgentUnderTest(
+            _PendingStageClient(entries=_stage1_entries()),
+            timeout_s=60.0,
+            harvest_mode=kw.get("harvest_mode") or "full",
+            complete_log_dir=kw.get("complete_log_dir"),
+            required_handoff=kw.get("required_handoff"),
+            usage_post_timeout_s=0,
+            poll_interval_s=0,
+        )
+
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", staticmethod(fake_from_env))
+    runner = CliRunner()
+    out_dir = tmp_path / "stage_out"
+    res = runner.invoke(
+        app,
+        [
+            "pipeline",
+            "run-stage",
+            str(pkg),
+            "extract",
+            "--output-dir",
+            str(out_dir),
+            "--executor",
+            "kosmos",
+            "--allow-paid-api",
+            "--observation-timeout-s",
+            "60",
+            "--handoff-source",
+            "stage_handoff.json",
+            "--harvest-mode",
+            "slim",
+            "--param",
+            "CASE_ID=p1",
+            "--input",
+            f"case_input.json={case_in}",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen_kwargs[-1]["harvest_mode"] == "slim"
+
+    stage_run_path = out_dir / "extract" / "log" / "stage_run.json"
+    stage_run = json.loads(stage_run_path.read_text(encoding="utf-8"))
+    assert stage_run["status"] == "completed"
+    prov = stage_run["provenance"]
+    assert prov["handoff_validated"] is True
+    assert prov["edison_status"] == "stopped_on_handoff"
+    assert prov["edison_status_at_exit"] == "pending"
+
+    res_fin = runner.invoke(
+        app,
+        [
+            "pipeline",
+            "run-stage",
+            str(pkg),
+            "extract",
+            "--output-dir",
+            str(out_dir),
+            "--finalize",
+            str(out_dir / "extract" / "log" / "monitor.json"),
+            "--harvest-mode",
+            "slim",
+        ],
+    )
+    assert res_fin.exit_code != 0
+    assert "--finalize is offline" in Text.from_ansi(res_fin.output).plain
+

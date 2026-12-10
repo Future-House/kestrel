@@ -14,6 +14,7 @@ import hashlib
 import json
 import signal
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
@@ -124,6 +125,27 @@ def read_monitor_state(path: Path) -> dict[str, Any]:
         if not isinstance(state.get(key), str) or not state[key].strip():
             raise ValueError(f"Missing {key} in Kosmos monitor state: {path}")
     return state
+
+
+def stage_bindings_match(
+    saved: Mapping[str, Any] | None,
+    current: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when two stage bindings represent the same target-stage contract.
+
+    Ignores whole-package ``package_manifest_sha256`` so edits to unrelated stages
+    do not invalidate an in-flight stage receipt. Compares ``stage_prompt_sha256``
+    whenever both bindings carry it, preserving compatibility with legacy receipts.
+    """
+    if not isinstance(saved, Mapping) or not isinstance(current, Mapping):
+        return False
+    keys = (set(saved) | set(current)) - {"package_manifest_sha256"}
+    if ("stage_prompt_sha256" in saved) != ("stage_prompt_sha256" in current):
+        keys.discard("stage_prompt_sha256")
+    return all(
+        k in saved and k in current and saved[k] == current[k]
+        for k in keys
+    )
 
 
 def interrupt_chat_session(client: Any, session_id: str, *, reason: str) -> dict[str, Any]:
@@ -360,11 +382,12 @@ class KosmosMonitor:
         self._poll_log.clear()
         snapshot = self._poll_snapshot = {}
         usage = self._usage()
+        initial_spend = posted_session_and_project_usd(
+            usage, session_id=self.session_id, project_child_ids=[]
+        )
         snapshot.update(
-            tokens=_session_tokens(usage),
-            spend=posted_session_and_project_usd(
-                usage, session_id=self.session_id, project_child_ids=[]
-            ),
+            tokens=initial_spend["tokens"],
+            spend=initial_spend,
         )
         conv = self._conversation()
         snapshot["n_messages"] = len(_messages(conv))
@@ -408,6 +431,7 @@ class KosmosMonitor:
                 sorted(self._excluded_child_session_reasons.items())
             ),
             "project_task_statuses": statuses,
+            "tokens": spend["tokens"],
             "spend": spend,
             "poll_ops": list(self._poll_log),
         })
@@ -637,6 +661,25 @@ class KosmosMonitor:
                 state.get("segment_elapsed_s") or 0.0,
                 (now - launched).total_seconds(),
             )
+        prior_n = state.get("continuation_dispatch_prior_n_messages")
+        statuses = snapshot.get("project_task_statuses") or {}
+        child_statuses = snapshot.get("child_session_statuses") or {}
+        if (
+            final
+            and state.get("continuation_dispatch") == "pending"
+            and isinstance(prior_n, int)
+            and not isinstance(prior_n, bool)
+            and snapshot.get("conversation") is not None
+            and snapshot.get("n_messages") == prior_n
+            and claimed is not True
+            and snapshot.get("project_task_error") is None
+            and all(s in _WORKER_TERMINAL for s in statuses.values())
+            and snapshot.get("child_session_error") is None
+            and all(s in _WORKER_TERMINAL for s in child_statuses.values() if s)
+            and not unanswered_child_dispatch(snapshot.get("conversation"))
+        ):
+            state["continuation_dispatch"] = "cleared_not_dispatched"
+            state.pop("continuation_dispatch_prior_n_messages", None)
         hc = state.get("handoff_continuation")
         dispatches = (
             hc.get("dispatches")
