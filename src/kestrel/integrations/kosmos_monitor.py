@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import signal
 import time
 from collections.abc import Mapping
@@ -290,13 +291,20 @@ class KosmosMonitor:
             raise ImportError(
                 "Kosmos monitor requires the [edison] extra: pip install 'fhkestrel[edison]'"
             ) from exc
-        from kestrel.integrations.kosmos import _client_base_url, _sanitize_service_uri
+        from kestrel.integrations.kosmos import (
+            _client_base_url,
+            _sanitize_service_uri,
+            edison_api_key_env,
+        )
 
         kwargs.pop("client", None)
         deployment = kwargs.pop("deployment_provenance", None) or {}
         client_kw = {}
         if stage := deployment.get("api_stage"):
             client_kw["stage"] = stage.upper()
+        key_env = edison_api_key_env(stage or os.environ.get("EDISON_PLATFORM_STAGE"))
+        if api_key := os.environ.get(key_env):
+            client_kw["api_key"] = api_key
         if uri := _sanitize_service_uri(deployment.get("service_uri")):
             client_kw["service_uri"] = uri
         kwargs.setdefault("execution_type", ExecutionType.SESSION)
@@ -604,6 +612,7 @@ class KosmosMonitor:
             "n_messages": snapshot.get("n_messages"),
             "tokens": snapshot.get("tokens") or _session_tokens(None),
             "project_task_statuses": snapshot.get("project_task_statuses") or {},
+            "child_session_statuses": snapshot.get("child_session_statuses") or {},
             "project_child_ids": snapshot.get("project_child_ids") or [],
             "linked_child_session_ids": (
                 snapshot.get("linked_child_session_ids")

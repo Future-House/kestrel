@@ -104,6 +104,7 @@ from kestrel.integrations.kosmos_logs import (
 from kestrel.integrations.kosmos_monitor import (
     MONITOR_SCHEMA,
     MONITOR_STATE_NAME,
+    _MonitorDeadline,
     _session_tokens,
     interrupt_chat_session,
     interrupt_turn_observation,
@@ -159,7 +160,7 @@ def _turn_key_from_conversation(conv: Any, *, gate_id: str | None = None) -> str
     return f"msg:{len(msgs)}:{digest}"
 
 
-def _scoped_model_breakdowns(rows: Any) -> list[ModelBreakdown]:
+def scoped_model_breakdowns(rows: Any) -> list[ModelBreakdown]:
     if not isinstance(rows, list):
         return []
     out: list[ModelBreakdown] = []
@@ -170,18 +171,21 @@ def _scoped_model_breakdowns(rows: Any) -> list[ModelBreakdown]:
         if not model:
             continue
         cost_usd = row.get("cost_usd")
+        inp = row.get("input_token_count")
+        completion = row.get("completion_token_count")
         out.append(
             ModelBreakdown(
                 model=model,
                 provider="edison",
                 tokens=TokenCounts(
-                    input=row.get("input_token_count"),
-                    output=row.get("completion_token_count"),
+                    input=inp,
+                    output=completion,
+                    total=inp + completion if inp is not None and completion is not None else None,
                 ),
                 cost=CostAmount(
                     amount=cost_usd,
                     currency="USD" if cost_usd is not None else None,
-                    kind=CostKind.PROVIDER_OBSERVED,
+                    kind=CostKind.PROVIDER_OBSERVED if cost_usd is not None else CostKind.UNKNOWN,
                     attribution_scope="session_and_this_project",
                 ),
             )
@@ -474,6 +478,12 @@ def _sanitize_service_uri(value: str | None) -> str | None:
     return text.rstrip("/")
 
 
+def edison_api_key_env(stage: str | None) -> str:
+    if stage and stage.upper() == "DEV" and os.environ.get("EDISON_DEV_API_KEY"):
+        return "EDISON_DEV_API_KEY"
+    return "EDISON_PLATFORM_API_KEY"
+
+
 def _client_base_url(client: Any) -> str | None:
     raw = getattr(client, "base_url", None)
     if not isinstance(raw, str) or not raw.strip():
@@ -760,6 +770,8 @@ class KosmosAgentUnderTest:
         self._monotonic = monotonic or time.monotonic
         self.usage_query = UsageQuery(provider="edison", execution_type=str(execution_type))
         self.last_usage: UsageSnapshot | None = None
+        self._api_key_env: str | None = None
+        self._watchdog_started: float | None = None
         self._sql_usage = SqlUsageCollector() if sql_usage is True else sql_usage or None
         self._last_sql_usage: UsageSnapshot | None = None
         self.last_session_id: str | None = None
@@ -815,6 +827,7 @@ class KosmosAgentUnderTest:
             {
                 "job_name": self.job_name,
                 "api_stage": self.api_stage,
+                "api_key_env": self._api_key_env,
                 "service_uri": self.service_uri,
                 "api_base_url": self.api_base_url,
                 "deployment_suffix": self.deployment_suffix,
@@ -897,12 +910,16 @@ class KosmosAgentUnderTest:
         if harvest_mode and str(harvest_mode).strip():
             kwargs["harvest_mode"] = validate_harvest_mode(str(harvest_mode))
 
-        client_kw: dict[str, Any] = {}
+        key_env = edison_api_key_env(kwargs.get("api_stage"))
+        api_key = os.environ.get(key_env)
+        client_kw: dict[str, Any] = {"api_key": api_key} if api_key else {}
         if kwargs.get("api_stage"):
             client_kw["stage"] = str(kwargs["api_stage"]).upper()
         if service_uri is not None:
             client_kw["service_uri"] = service_uri
-        return cls(client=EdisonClient(**client_kw), **kwargs)
+        agent = cls(client=EdisonClient(**client_kw), **kwargs)
+        agent._api_key_env = key_env if api_key else None
+        return agent
 
     def emit_span(
         self,
@@ -1555,7 +1572,7 @@ class KosmosAgentUnderTest:
                         output=scoped_toks.get("subagent_completion_token_count"),
                     )
                 if "by_model" in cost_block:
-                    updates["by_model"] = _scoped_model_breakdowns(cost_block.get("by_model"))
+                    updates["by_model"] = scoped_model_breakdowns(cost_block.get("by_model"))
             self.last_usage = self.last_usage.model_copy(update=updates)
         self._write_span_log(dest)
 
@@ -1744,6 +1761,13 @@ class KosmosAgentUnderTest:
     def _save_watchdog_state(self, **fields: Any) -> None:
         if self._watchdog_state and self.complete_log_dir is not None:
             self._watchdog_state.update(fields)
+            if self._watchdog_state.get("stage_binding") and self._watchdog_started is not None:
+                now = datetime.now(UTC).isoformat()
+                elapsed = max(0.0, self._monotonic() - self._watchdog_started)
+                self._watchdog_state.update(updated_utc=now, elapsed_s=elapsed,
+                                            monitor_elapsed_s=elapsed)
+                if fields.get("final"):
+                    self._watchdog_state["finished_at"] = now
             self._watchdog_state["turn_spend"] = self._current_turn_spend_summary()
             write_monitor_state(self.complete_log_dir / MONITOR_STATE_NAME, self._watchdog_state)
 
@@ -1827,7 +1851,7 @@ class KosmosAgentUnderTest:
             update={
                 "extra": extra,
                 "child_tokens": child_tokens,
-                "by_model": _scoped_model_breakdowns(spend.get("by_model")),
+                "by_model": scoped_model_breakdowns(spend.get("by_model")),
                 "cost": CostAmount(
                     amount=posted,
                     currency="USD",
@@ -2013,6 +2037,57 @@ class KosmosAgentUnderTest:
             wait = self.poll_interval_s if self.poll_interval_s > 0 else 0.0
             self._sleep(min(wait, remaining) if wait else 0.0)
 
+    def _poll_handoff_settle(
+        self, session_id: str, dispatch_status: str, *, budget_s: float,
+    ) -> str | None:
+        """Attempt one timed, read-only refresh; never infer status from dispatch."""
+        def snapshot(status: str | None, usage_refreshed: bool) -> dict[str, Any]:
+            return {
+                "observed_at": datetime.now(UTC).isoformat(),
+                "edison_status": status,
+                "usage_refreshed": usage_refreshed,
+                "spend": self._watchdog_state.get("spend"),
+            }
+
+        before = {**snapshot(None, False), "edison_dispatch_status": dispatch_status or None}
+        self._save_watchdog_state(handoff_settle={"at_validation": before})
+        status = None
+        usage_refreshed = False
+        outcome = "budget_unavailable"
+        if budget_s > 0 and hasattr(signal, "setitimer") and not any(
+            signal.getitimer(signal.ITIMER_REAL)
+        ):
+            def expired(*_: Any) -> None:
+                raise _MonitorDeadline
+
+            previous = signal.signal(signal.SIGALRM, expired)
+            try:
+                signal.setitimer(signal.ITIMER_REAL, budget_s)
+                if self.poll_interval_s > 0:
+                    self._sleep(min(self.poll_interval_s, budget_s / 2))
+                getter = getattr(self.client, "get_session", None)
+                if callable(getter):
+                    with contextlib.suppress(Exception):
+                        payload = getter(uuid_or_str(session_id))
+                        rows = payload if isinstance(payload, list) else [payload]
+                        status = next((
+                            _status(_field(row, "status")) or None for row in rows
+                            if _row_session_id(row) == session_id
+                        ), None)
+                kids = self._watchdog_state.get("project_child_ids") or []
+                usage_refreshed = self._refresh_usage(kids, force_child_usage=True) is not None
+                outcome = "polled"
+            except _MonitorDeadline:
+                outcome = "timed_out"
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+        self._save_watchdog_state(handoff_settle={
+            "at_validation": before,
+            "after_poll": {**snapshot(status, usage_refreshed), "outcome": outcome},
+        })
+        return status
+
     def _launch_initial(self, task: TaskInput) -> Any:
         project_id = self._ensure_project()
         bases = list(self.attachment_bases) or [Path.cwd()]
@@ -2147,6 +2222,7 @@ class KosmosAgentUnderTest:
             if verified_prior:
                 self._record_linked_child_sessions(verified_prior, source="resume_state")
         launched = datetime.now(UTC).isoformat()
+        self._watchdog_started = self._monotonic()
         self._watchdog_state = {
             "schema_version": MONITOR_SCHEMA,
             "session_id": session_id,
@@ -2173,6 +2249,11 @@ class KosmosAgentUnderTest:
         if stage_binding is not None:
             self._watchdog_state.update(
                 stage_binding=stage_binding,
+                finished_at=None,
+                n_messages=None,
+                handoff_complete=False,
+                project_task_statuses={},
+                child_session_statuses={},
                 segmented_run=resume_state is not None,
                 resume_of=segments[-1]["segment_id"] if segments else None,
                 segment_elapsed_s=0.0,
@@ -2254,6 +2335,7 @@ class KosmosAgentUnderTest:
         usage = None
         conv = None
         handoff_validated = False
+        exit_remote_status = None
         timed_out = False
         continued_gate = None
         idle_handoff_reason: str | None = None
@@ -2322,7 +2404,16 @@ class KosmosAgentUnderTest:
                     used_ids = set(_execution_ids(usage))
                 elapsed = self._monotonic() - started
                 if stage_binding is not None:
-                    self._save_watchdog_state(segment_elapsed_s=elapsed)
+                    self._save_watchdog_state(
+                        monitor_status="watching",
+                        polled_at=datetime.now(UTC).isoformat(),
+                        segment_elapsed_s=elapsed,
+                        n_messages=len(_messages(conv)) if conv is not None else None,
+                        project_task_statuses={
+                            tid: status or None for tid, status in statuses.items()
+                        },
+                        child_session_statuses=self.child_session_statuses(),
+                    )
                 self._apply_structured_send_message_roles(conv)
                 if self.required_handoff is None and auto_continue:
                     if (
@@ -2539,7 +2630,13 @@ class KosmosAgentUnderTest:
                 timed_out = True
             if self.last_session_elapsed_s is None:
                 self.last_session_elapsed_s = self._monotonic() - started
-            self._wait_for_posted_usage()
+            if handoff_validated and stage_binding is not None:
+                budget = 5.0 if deadline is None else min(5.0, deadline - self._monotonic())
+                exit_remote_status = self._poll_handoff_settle(
+                    session_id, send_status, budget_s=budget,
+                )
+            else:
+                self._wait_for_posted_usage()
             self._save_watchdog_state(monitor_status="harvesting")
             print(
                 f"kosmos harvesting session_id={session_id} "
@@ -2615,9 +2712,14 @@ class KosmosAgentUnderTest:
                     dest, stage_binding=stage_binding, expected_session_id=session_id
                 )
             if selected is not None:
-                self._save_watchdog_state(monitor_status="handoff_validated", final=True)
+                self._save_watchdog_state(
+                    monitor_status="handoff_validated",
+                    observation_exit_reason="handoff_complete",
+                    handoff_complete=True,
+                    final=True,
+                )
                 mapped.metadata["handoff_validated"] = True
-                mapped.metadata["edison_status_at_exit"] = send_status or None
+                mapped.metadata["edison_status_at_exit"] = exit_remote_status
                 mapped.metadata["edison_status"] = "stopped_on_handoff"
                 return mapped
             self._save_watchdog_state(monitor_status="incomplete", final=True)

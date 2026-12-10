@@ -1795,9 +1795,10 @@ def test_continuation_policy_skips_complete_log_on_unchanged_revisions_during_se
 
     assert rec.status == "completed"
     assert len(client.sent) == 2
-    # Poll at t=0 downloads rev 1, polls at t=5..20 skip complete_log during the 20s settle window,
-    # nudge dispatches at t=20, next poll at t=25 downloads rev 2, plus 1 final harvest at t=25.
-    assert harvest_times == [0.0, 25.0, 25.0]
+    # Unchanged polling skips harvest until the revised handoff appears at t=25.
+    first, revised, final = harvest_times
+    assert (first, revised) == (0.0, 25.0)
+    assert revised < final <= revised + 5.0
 
 
 def test_signed_url_default_size_bounds_cover_large_stage_ledgers(tmp_path: Path) -> None:

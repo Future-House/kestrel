@@ -37,11 +37,12 @@ from kestrel.execution.splice_freeze import (
     prepare_log_for_promote,
     select_splice_handoff,
 )
-from kestrel.integrations.kosmos import KosmosAgentUnderTest
+from kestrel.integrations.kosmos import KosmosAgentUnderTest, scoped_model_breakdowns
 from kestrel.integrations.kosmos_monitor import (
     MONITOR_STATE_NAME,
     read_monitor_state,
     stage_bindings_match,
+    write_monitor_state,
 )
 from kestrel.models import (
     AgentResponse,
@@ -54,7 +55,6 @@ from kestrel.models.usage import (
     Completeness,
     CostAmount,
     CostKind,
-    ModelBreakdown,
     TokenCounts,
     UsageScope,
     UsageSource,
@@ -402,7 +402,9 @@ def _agent_provenance(
             "stop_reason",
             "usd_cap_reached",
         ):
-            if key in response.metadata and response.metadata[key] is not None:
+            if key in response.metadata and (
+                response.metadata[key] is not None or key == "edison_status_at_exit"
+            ):
                 prov[key] = response.metadata[key]
     return prov
 
@@ -747,24 +749,7 @@ def run_pipeline_stage(
                 for k in ("subagent_input_token_count", "subagent_completion_token_count")
             )
             else None,
-            by_model=[
-                ModelBreakdown(
-                    model=str(row["model"]),
-                    provider="edison",
-                    tokens=TokenCounts(
-                        input=row.get("input_token_count"),
-                        output=row.get("completion_token_count"),
-                    ),
-                    cost=CostAmount(
-                        amount=row.get("cost_usd"),
-                        currency="USD" if row.get("cost_usd") is not None else None,
-                        kind=CostKind.PROVIDER_OBSERVED,
-                        attribution_scope="session_and_this_project",
-                    ),
-                )
-                for row in (spend.get("by_model") or [])
-                if isinstance(row, Mapping) and row.get("model")
-            ],
+            by_model=scoped_model_breakdowns(spend.get("by_model")),
             extra=usage_extra,
         )
     elif isinstance(resolved, PythonStageExecutor):
@@ -939,6 +924,18 @@ def run_pipeline_stage(
             output_checksums = {
                 o.name: o.sha256 for o in frozen.outputs if o.sha256 is not None
             }
+            if saved is not None:
+                saved.pop("freeze_error", None)
+                saved["frozen_handoff"] = {
+                    "frozen": True,
+                    "status": "available",
+                    "freeze_dir": str(handoff_path.parent),
+                    "handoff_path": str(handoff_path),
+                    "handoff_sha256": handoff_sha,
+                    "files": list(output_checksums),
+                }
+                saved["updated_utc"] = _utc_now()
+                write_monitor_state(log_dir / MONITOR_STATE_NAME, saved)
         except PipelineError as exc:
             status = "failed"
             error = str(exc)

@@ -280,6 +280,26 @@ a missing handoff does not establish turn status. A failed or ambiguous dispatch
 retry the launch in a new directory until the prior dispatch is resolved. Kestrel refuses a
 second fresh launch into the same stage log directory.
 
+With `--api-stage dev`, the Kosmos executor uses `EDISON_DEV_API_KEY` when it is set and
+nonempty, and otherwise falls back to `EDISON_PLATFORM_API_KEY`. Other stages use
+`EDISON_PLATFORM_API_KEY`. `provenance.deployment.api_key_env` records the selected variable
+name. Reattachment selects credentials for the stage in the launch receipt.
+
+`log/monitor.json` records the latest polled message count and scoped worker statuses while
+the stage runs. After a handoff validates, the launcher makes one read-only status and usage
+refresh, bounded by five seconds and the remaining observation time. `handoff_settle`
+preserves the observations at validation and after the refresh, including unposted usage and
+whether the refresh completed. `edison_dispatch_status` remains the dispatch response;
+`edison_status_at_exit` is null when the session read does not report a status, as with the
+public Edison SDK session model. Neither a validated handoff nor a missing status proves
+provider completion. After the stage freezes its outputs, `monitor.json` records the same
+frozen directory and handoff digest as `stage_run.json`; `pipeline_run.json` indexes the directory.
+
+Per-model stage usage uses scoped rows: USD is `usage.by_model[].cost.amount`, and counts are
+under `usage.by_model[].tokens`. `tokens.total` is input plus output when both are present.
+If Edison reports a model name without cost or counts, those fields stay null and missing
+cost has `kind: "unknown"`; Kestrel does not allocate aggregate cost to individual models.
+
 ### Opt-in handoff-gated continuation (heuristic idle proxy)
 
 `run_pipeline_stage(..., handoff_continuation=HandoffContinuationPolicy(...))` and

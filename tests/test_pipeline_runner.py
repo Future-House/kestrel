@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import signal
 import sys
 import types
 from datetime import UTC, datetime, timedelta
@@ -672,6 +673,8 @@ def test_pipeline_finalize_cli_after_detached_monitor(recoverable_stage, monkeyp
         assert result.exit_code == 0, result.output
         frozen_path = Path(receipt["handoff_path"])
         assert receipt["handoff_sha256"] == sha256_file(frozen_path)
+        finalized = read_monitor_state(state_path)
+        assert finalized["frozen_handoff"]["handoff_sha256"] == receipt["handoff_sha256"]
         for item in load_handoff(frozen_path).outputs:
             assert item.sha256 == sha256_file(frozen_path.parent / item.name)
         assert run_pipeline_stage(pkg, "extract", **common, finalize_state=state_path).status == (
@@ -684,6 +687,7 @@ def test_pipeline_finalize_cli_after_detached_monitor(recoverable_stage, monkeyp
         assert result.exit_code == 1
         assert receipt["status"] == "failed" and receipt["handoff_path"] is None
         assert not (common["output_dir"] / "handoffs" / "extract" / HANDOFF_FILENAME).exists()
+        assert not read_monitor_state(state_path).get("frozen_handoff", {}).get("frozen")
         # Failed validation must not shadow a later harvested output with stale local bytes.
         assert not state_path.with_name("stage1_out.json").exists()
 
@@ -725,6 +729,7 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     monkeypatch.setitem(sys.modules, "edison_client.models", fake_models)
 
     monkeypatch.setenv("EDISON_PLATFORM_API_KEY", "super-secret-token-xyz")
+    monkeypatch.setenv("EDISON_DEV_API_KEY", "private-dev-token")
     monkeypatch.setenv("KESTREL_KOSMOS_DEPLOYMENT_SUFFIX", "aai-42")
     monkeypatch.setenv("KESTREL_EDISON_STAGE", "dev")
     monkeypatch.setenv("KESTREL_EDISON_SERVICE_URI", "https://dev-aai-42.example.org/")
@@ -740,7 +745,10 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     assert aut.service_uri == "https://dev-aai-42.example.org"
     assert aut.deployment_revision == "abc1234"
     assert aut.branch == "feat/fast-splices"
-    assert captured == [{"stage": "DEV", "service_uri": "https://dev-aai-42.example.org"}]
+    assert captured == [{
+        "stage": "DEV", "service_uri": "https://dev-aai-42.example.org",
+        "api_key": "private-dev-token",
+    }]
 
     prov = aut.deployment_provenance()
     assert prov["job_name"] == "job-futurehouse-aries-aai-42"
@@ -748,11 +756,21 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     assert prov["deployment_revision"] == "abc1234"
     assert prov["branch"] == "feat/fast-splices"
     assert prov["configured_system_arm"] is True
+    assert prov["api_key_env"] == "EDISON_DEV_API_KEY"
     assert "super-secret-token-xyz" not in json.dumps(prov)
+    assert "private-dev-token" not in json.dumps(prov)
 
     monitor_kw = dict(session_id="s", project_id="p", dest="log", observation_timeout_s=60)
     KosmosMonitor.from_env(deployment_provenance=prov, **monitor_kw)
-    assert captured[-1] == {"stage": "DEV", "service_uri": "https://dev-aai-42.example.org"}
+    assert captured[-1] == captured[0]
+    monkeypatch.setenv("EDISON_DEV_API_KEY", "")
+    fallback = KosmosAgentUnderTest.from_env(timeout_s=60.0)
+    assert captured[-1]["api_key"] == "super-secret-token-xyz"
+    assert fallback.deployment_provenance()["api_key_env"] == "EDISON_PLATFORM_API_KEY"
+    monkeypatch.setenv("EDISON_DEV_API_KEY", "private-dev-token")
+    platform = KosmosAgentUnderTest.from_env(api_stage="prod")
+    assert captured[-1]["api_key"] == "super-secret-token-xyz"
+    assert platform.deployment_provenance()["api_key_env"] == "EDISON_PLATFORM_API_KEY"
     with pytest.raises(ValueError, match="endpoint differs"):
         KosmosMonitor.from_env(
             deployment_provenance={**prov, "api_base_url": "https://other.example.org"},
@@ -1275,6 +1293,114 @@ def test_kosmos_persona_name_env_fallback_and_cli_option(
     assert "--finalize is offline" in Text.from_ansi(res_fin.output).plain
 
 
+@pytest.mark.parametrize(
+    "check", ["monitor", "freeze", "models", "settle", "unknown_status", "settle_timeout"],
+)
+def test_pipeline_run_final_qc_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str,
+) -> None:
+    pkg = _make_package(tmp_path)
+    case_in = tmp_path / "case_input.json"
+    case_in.write_text("{}", encoding="utf-8")
+    out = tmp_path / "run"
+    log = out / "extract" / "log"
+    polling = []
+    settle_reads = []
+    child = "00000000-0000-0000-0000-000000000023"
+
+    class Client(_FakeKosmosStageClient):
+        def send_chat_message(self, **kwargs):
+            return {**super().send_chat_message(**kwargs), "status": "pending"}
+
+        def get_tasks(self, **kwargs):
+            assert str(kwargs["project_id"]) == self.project_id
+            return [{"id": "worker", "status": "success", "project_id": self.project_id}]
+
+        def list_sessions(self, **kwargs):
+            assert str(kwargs["project_id"]) == self.project_id
+            return [{"id": child, "status": "completed", "project_id": self.project_id}]
+
+        def get_session(self, session_id):
+            if str(session_id) == child:
+                return {"session_id": child, "project_id": self.project_id}
+            receipt = log / "monitor.json"
+            if receipt.exists():
+                state = read_monitor_state(receipt)
+                settle = state.get("handoff_settle", {})
+                if settle.get("at_validation") and "after_poll" not in settle:
+                    settle_reads.append(str(session_id))
+                    if check == "settle_timeout":
+                        signal.raise_signal(signal.SIGALRM)
+                    self.cost_usd = 2.50
+            return [{
+                **super().get_session(session_id),
+                **({"status": "completed"} if check != "unknown_status" else {}),
+            }]
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            usage = super().get_job_event_usage(execution_id, execution_type)
+            if str(execution_id) != self.session_id:
+                return None
+            usage.executions[0]["by_model"] = [
+                {"model": "model-a", "cost_usd": self.cost_usd,
+                 "input_token_count": 12, "completion_token_count": 3},
+                {"model": "model-b"},
+            ]
+            return usage
+
+        def search_data_storage(self, **kwargs):
+            polling.append(read_monitor_state(log / "monitor.json"))
+            return super().search_data_storage(**kwargs)
+
+    client = Client(entries=_stage1_entries())
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
+        client, **{**kw, "poll_interval_s": 0, "usage_post_timeout_s": 0,
+                   "idle_handoff_settle_s": 0},
+    ))
+    result = CliRunner().invoke(app, [
+        "pipeline", "run", str(pkg), "--output-dir", str(out), "--stage", "extract",
+        "--default-executor", "kosmos", "--allow-paid-api", "--observation-timeout-s", "60",
+        "--handoff-source", "stage_handoff.json", "--harvest-mode", "slim",
+        "--param", "CASE_ID=p1", "--input", f"case_input.json={case_in}",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    state = read_monitor_state(log / "monitor.json")
+    stage = json.loads((log / "stage_run.json").read_text())
+    if check == "monitor":
+        for snapshot in (polling[0], state):
+            assert snapshot["updated_utc"]
+            assert snapshot["elapsed_s"] >= snapshot["monitor_elapsed_s"] >= 0
+            assert snapshot["n_messages"] == 1
+            assert snapshot["project_task_statuses"] == {"worker": "success"}
+            assert snapshot["child_session_statuses"] == {child: "completed"}
+        assert polling[0]["finished_at"] is None and not polling[0]["handoff_complete"]
+        assert state["finished_at"] and state["handoff_complete"] and state["final"]
+    elif check == "freeze":
+        pipeline = json.loads((out / "pipeline_run.json").read_text())
+        frozen = state["frozen_handoff"]
+        assert frozen["frozen"]
+        assert frozen["freeze_dir"] == pipeline["frozen_handoffs"]["extract"]
+        assert frozen["handoff_sha256"] == sha256_file(Path(frozen["handoff_path"]))
+    elif check == "models":
+        a, b = stage["usage"]["by_model"]
+        assert a["tokens"]["total"] == 15
+        assert a["model"] == "model-a" and a["cost"]["amount"] == 2.50
+        assert b["model"] == "model-b" and b["cost"]["kind"] == "unknown"
+    else:
+        settle = state["handoff_settle"]
+        assert settle["at_validation"]["spend"]["posted_total_usd"] == 1.25
+        expected = "completed" if check == "settle" else None
+        assert settle["after_poll"]["edison_status"] == expected
+        timed_out = check == "settle_timeout"
+        assert settle["after_poll"]["outcome"] == ("timed_out" if timed_out else "polled")
+        assert settle["after_poll"]["usage_refreshed"] is not timed_out
+        assert settle["after_poll"]["spend"]["posted_total_usd"] == (1.25 if timed_out else 2.50)
+        assert settle_reads == [client.session_id]
+        assert stage["provenance"]["edison_status_at_exit"] == expected
+        assert stage["provenance"]["edison_dispatch_status"] == "pending"
+        assert len(client.messages) == 1
+
+
 def test_handoff_validated_stage_run_status_provenance_and_cli_harvest_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1338,7 +1464,8 @@ def test_handoff_validated_stage_run_status_provenance_and_cli_harvest_mode(
     prov = stage_run["provenance"]
     assert prov["handoff_validated"] is True
     assert prov["edison_status"] == "stopped_on_handoff"
-    assert prov["edison_status_at_exit"] == "pending"
+    assert prov["edison_dispatch_status"] == "pending"
+    assert prov["edison_status_at_exit"] is None
 
     res_fin = runner.invoke(
         app,
