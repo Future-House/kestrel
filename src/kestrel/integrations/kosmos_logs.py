@@ -2128,10 +2128,6 @@ def harvest_kosmos_session(
 
     exec_rows = _executions(usage)
     seen_ids: dict[str, None] = {}
-    for row in exec_rows:
-        eid = row.get("execution_id")
-        if eid and not get_only:
-            seen_ids[eid] = None
 
     project_task_ids: list[str] = []
     sub_project_ids: list[str] = []
@@ -2196,6 +2192,7 @@ def harvest_kosmos_session(
                 harvested_child_usages[cid] = cusage
 
     known_task_statuses: dict[str, str] = {}
+    project_tasks_scoped = False
     if project_id:
         tcode, trows, terrs = _page_get_tasks(client, project_id)
         status_codes["get_tasks"] = tcode or None
@@ -2211,11 +2208,14 @@ def harvest_kosmos_session(
                     known_task_statuses[tid] = tstatus
                 if not get_only or tid != session_id:
                     seen_ids.setdefault(tid, None)
+        sub_project_tasks_ok = True
         for sub_pid in list(sub_project_ids):
             stcode, strows, sterrs = _page_get_tasks(client, sub_pid)
             status_codes.setdefault("sub_project_get_tasks", {})[sub_pid] = stcode or None
             errors.extend(sterrs)
-            if not sterrs:
+            if sterrs:
+                sub_project_tasks_ok = False
+            else:
                 record(f"sub_projects/{sub_pid}/tasks.json", strows)
             for strow in strows:
                 tid = _row_task_id(strow)
@@ -2226,6 +2226,7 @@ def harvest_kosmos_session(
                     if tstatus:
                         known_task_statuses[tid] = tstatus
                     seen_ids.setdefault(tid, None)
+        project_tasks_scoped = (not terrs) and sub_project_tasks_ok
         disc_fn = getattr(client, "list_discoveries_for_project", None)
         dcode, discs, derr = _call("list_discoveries_for_project", disc_fn, uuid_or_str(project_id))
         status_codes["discoveries"] = dcode or None
@@ -2234,16 +2235,43 @@ def harvest_kosmos_session(
         elif discs is not None:
             record("discoveries.json", discs)
 
+    foreign_ids: list[str] = []
+    foreign_set: set[str] = set()
+    if project_tasks_scoped:
+        scoped_task_ids = set(project_task_ids) | set(sub_project_task_ids)
+        child_session_set = set(child_session_ids)
+        for row in exec_rows:
+            eid = row.get("execution_id")
+            if (
+                eid
+                and eid != session_id
+                and eid not in scoped_task_ids
+                and eid not in child_session_set
+                and eid not in foreign_set
+            ):
+                foreign_set.add(eid)
+                foreign_ids.append(eid)
+    elif not get_only:
+        for row in exec_rows:
+            eid = row.get("execution_id")
+            if eid:
+                seen_ids.setdefault(eid, None)
+
     exec_child_ids = [
         row["execution_id"]
         for row in exec_rows
         if row.get("execution_id") and row["execution_id"] != session_id
     ]
+    history_exec_rows = (
+        [r for r in exec_rows if r.get("execution_id") not in foreign_set]
+        if project_tasks_scoped
+        else exec_rows
+    )
     history_ids: set[str] = set()
     if history:
-        history_ids = set(exec_child_ids)
+        history_ids = {eid for eid in exec_child_ids if eid not in foreign_set}
     else:
-        history_ids = select_history_sample(exec_rows, session_id, n=history_sample_n)
+        history_ids = select_history_sample(history_exec_rows, session_id, n=history_sample_n)
 
     traj_status: dict[str, int | None] = {}
     n_traj_ok = 0
@@ -2251,7 +2279,6 @@ def harvest_kosmos_session(
     n_files = 0
     n_history = 0
     prefixes: list[str] = []
-    foreign_ids: list[str] = []
     get_task = getattr(client, "get_task", None)
     if include_trajectories:
         total_trajs = len(seen_ids)

@@ -2713,3 +2713,122 @@ def test_summarize_turn_spend_handles_non_monotonic_and_legacy_dispatches() -> N
     assert lt2["delta_status"] == "unknown"
     assert lt2["delta_reason"] == "missing_start_snapshot"
     assert lt2["posted_total_usd"] is None
+
+
+@pytest.mark.parametrize(
+    "display_text",
+    [
+        (
+            "Worker dispatch failed with PermissionError: "
+            "Error creating task: Permission denied for task job-worker."
+        ),
+        (
+            "Upload failed with DataStoragePermissionError("
+            "'Error creating data storage entry, not authorized')."
+        ),
+    ],
+)
+def test_awaiting_human_platform_permission_error_skips_auto_continuation(
+    tmp_path: Path, display_text: str
+) -> None:
+    from kestrel.execution.runner import AgentIncomplete
+    from kestrel.execution.splice_freeze import HandoffSpec
+
+    clock = _FakeClock()
+
+    class _PermErrorGateClient(_ScriptedKosmosClient):
+        def get_conversation(self, session_id: Any, limit: int = 50) -> dict[str, Any]:
+            return {
+                "session_id": self.session_id,
+                "messages": [
+                    {"role": "user", "content": "Run stage"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call-perm-err",
+                                "name": "send_message",
+                                "arguments": {
+                                    "channel": "app",
+                                    "wait": True,
+                                    "display_text": display_text,
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call-perm-err", "content": "ok"},
+                ],
+            }
+
+    client = _PermErrorGateClient(
+        entries=_invalid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+    )
+    log_dir = tmp_path / "perm-err-log"
+    executor = _make_aut(client, clock, timeout_s=30.0)
+    executor.complete_log_dir = log_dir
+    executor.required_handoff = HandoffSpec(
+        source_name="stage_handoff.json",
+        names=("stage_handoff.json", "stage1_out.json"),
+        stage_id="extract",
+    )
+    with pytest.raises(AgentIncomplete, match="platform_permission_error"):
+        executor.run(TaskInput(task_id="t-perm", prompt="Run extract"))
+
+    # Only the initial launch turn should be sent; never burn a continuation turn.
+    assert len(client.sent) == 1
+    assert executor._send_meta.get("continue_sent") is not True
+    assert executor._send_meta.get("continue_skipped_reason") == "platform_permission_error"
+    state = json.loads((log_dir / "monitor.json").read_text(encoding="utf-8"))
+    assert state["observation_exit_reason"] == "handoff_blocked"
+
+
+def test_awaiting_human_platform_permission_error_skips_handoff_nudge(tmp_path: Path) -> None:
+    from kestrel.execution.runner import AgentIncomplete
+    from kestrel.execution.splice_freeze import HandoffSpec
+
+    clock = _FakeClock()
+
+    class _PermErrorNudgeClient(_ScriptedKosmosClient):
+        def get_conversation(self, session_id: Any, limit: int = 50) -> dict[str, Any]:
+            return {
+                "session_id": self.session_id,
+                "messages": [
+                    {"role": "user", "content": "Run stage"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call-perm-nudge",
+                                "name": "send_message",
+                                "arguments": {
+                                    "channel": "app",
+                                    "wait": True,
+                                    "display_text": "Blocked: PermissionError on worker dispatch.",
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call-perm-nudge", "content": "ok"},
+                ],
+            }
+
+    client = _PermErrorNudgeClient(
+        entries=_invalid_entries(),
+        tasks=[{"id": "w-1", "project_id": "proj-001", "status": "success"}],
+    )
+    policy = HandoffContinuationPolicy(message="Finish.", max_nudges=2, settle_seconds=2.0)
+    executor = _make_aut(client, clock, timeout_s=30.0, policy=policy)
+    executor.complete_log_dir = tmp_path / "perm-nudge-log"
+    executor.required_handoff = HandoffSpec(
+        source_name="stage_handoff.json",
+        names=("stage_handoff.json", "stage1_out.json"),
+        stage_id="extract",
+    )
+    with pytest.raises(AgentIncomplete, match="platform_permission_error"):
+        executor.run(TaskInput(task_id="t-perm-nudge", prompt="Run extract"))
+
+    assert len(client.sent) == 1
+    assert executor._send_meta.get("continue_skipped_reason") == "platform_permission_error"

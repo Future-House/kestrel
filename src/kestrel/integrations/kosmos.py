@@ -356,15 +356,45 @@ def _acknowledged_app_gate(conv: Any) -> str | None:
 
 
 def app_channel_display_text(conv: Any, *, n: int = 240) -> str:
+    text = _app_channel_full_display_text(conv)
+    if not text:
+        return ""
+    compact = " ".join(text.split())
+    return compact[:n]
+
+
+def _app_channel_full_display_text(conv: Any) -> str:
     item = _last_send_message_call(conv)
     if item is None:
         return ""
     args = _tool_call_arguments(item)
     text = args.get("display_text")
-    if not isinstance(text, str):
-        return ""
-    compact = " ".join(text.split())
-    return compact[:n]
+    return text if isinstance(text, str) else ""
+
+
+_UNRECOVERABLE_APP_GATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "platform_permission_error",
+        re.compile(
+            r"\b(?:DataStorage)?PermissionError\b"
+            r"|permission\s+denied\s+(?:for\s+task|to\s+view\s+project|to\s+create)"
+            r"|error\s+creating\s+(?:task|data\s+storage\s+entry)\b.*?"
+            r"(?:permission\s+denied|not\s+authorized)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+)
+
+
+def _unrecoverable_app_gate_reason(conv: Any) -> str | None:
+    """Return a reason code when an app gate reports an unrecoverable platform error."""
+    text = _app_channel_full_display_text(conv)
+    if not text:
+        return None
+    for reason, pattern in _UNRECOVERABLE_APP_GATE_PATTERNS:
+        if pattern.search(text):
+            return reason
+    return None
 
 
 def default_kosmos_log_root() -> Path:
@@ -1254,6 +1284,9 @@ class KosmosAgentUnderTest:
         ``send_message.display_text``; ``get_conversation`` last role is the tool result.
         """
         if self._continue_sent or not app_channel_waiting(conv):
+            return False
+        if (unrec := _unrecoverable_app_gate_reason(conv)) is not None:
+            self._send_meta["continue_skipped_reason"] = unrec
             return False
         if not self.last_session_id or not self.project_id:
             return False
@@ -2222,8 +2255,19 @@ class KosmosAgentUnderTest:
                             handoff_validated = True
                             break
                         if binding_result.outcome == "invalid":
+                            if (unrec := _unrecoverable_app_gate_reason(conv)) is not None:
+                                self._stop_reason = f"handoff_blocked:{unrec}"
+                                self._send_meta["continue_skipped_reason"] = unrec
+                                break
                             self._maybe_continue_after_app_gate(conv)
                     else:
+                        if (
+                            app_channel_waiting(conv)
+                            and (unrec := _unrecoverable_app_gate_reason(conv)) is not None
+                        ):
+                            self._stop_reason = f"handoff_blocked:{unrec}"
+                            self._send_meta["continue_skipped_reason"] = unrec
+                            break
                         self._maybe_continue_after_app_gate(conv)
                 self._resolve_pending_roles(kids)
                 for kid in kids:
@@ -2284,6 +2328,10 @@ class KosmosAgentUnderTest:
                                     handoff_validated = True
                                     break
                             if handoff_result.outcome == "invalid":
+                                if (unrec := _unrecoverable_app_gate_reason(conv)) is not None:
+                                    self._stop_reason = f"handoff_blocked:{unrec}"
+                                    self._send_meta["continue_skipped_reason"] = unrec
+                                    break
                                 if self._maybe_continue_after_app_gate(conv):
                                     continued_gate = gate
                                     settle_tracker.reset()
@@ -2307,6 +2355,24 @@ class KosmosAgentUnderTest:
                                 self._stop_reason = "pending_handoff"
                                 break
                     else:
+                        if (
+                            _acknowledged_app_gate(conv)
+                            and (unrec := _unrecoverable_app_gate_reason(conv)) is not None
+                        ):
+                            if handoff_result is None:
+                                observed_at = self._monotonic()
+                                if deadline is not None and observed_at >= deadline:
+                                    timed_out = True
+                                    break
+                                handoff_result = _check_handoff_cached(names, entry_rows, conv)
+                                if handoff_result.outcome == "valid" and handoff_result.selected:
+                                    self.last_session_elapsed_s = observed_at - started
+                                    handoff_validated = True
+                                    break
+                            if handoff_result.outcome == "invalid":
+                                self._stop_reason = f"handoff_blocked:{unrec}"
+                                self._send_meta["continue_skipped_reason"] = unrec
+                                break
                         if assessment.state == "idle" and settled:
                             if handoff_result is None:
                                 observed_at = self._monotonic()
@@ -2470,6 +2536,18 @@ class KosmosAgentUnderTest:
             self._save_watchdog_state(monitor_status="incomplete", final=True)
             raise AgentIncomplete("handoff_blocked: another app gate after one continuation",
                                   response=mapped)
+        if self._stop_reason and self._stop_reason.startswith("handoff_blocked:"):
+            reason_detail = self._stop_reason.split(":", 1)[1]
+            self._save_watchdog_state(
+                monitor_status="incomplete",
+                observation_exit_reason="handoff_blocked",
+                final=True,
+            )
+            raise AgentIncomplete(
+                f"handoff_blocked ({reason_detail}): unrecoverable platform error on app gate; "
+                "continuation skipped",
+                response=mapped,
+            )
         if self._stop_reason == "pending_handoff":
             self._save_watchdog_state(
                 observation_exit_reason="pending_handoff",

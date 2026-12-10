@@ -631,14 +631,16 @@ def require_valid(pkg: Path) -> PipelineManifest:
     return load_manifest(pkg)
 
 
-def pin_package(pkg: Path) -> list[FileChange]:
-    """Re-hash the declared files after an edit, log changes, and regenerate the docs."""
+def pin_package(pkg: Path, *, check: bool = False) -> list[FileChange]:
+    """Re-hash the declared files after an edit, log changes, and regenerate the docs.
+
+    When ``check=True``, report any pin drift without mutating package files.
+    """
     pkg = Path(pkg)
     rep = validate_package(pkg, check_pins=False)
     if rep.errors:
         raise PipelineError("cannot pin:\n  " + "\n  ".join(rep.errors))
     manifest = load_manifest(pkg)
-    prov = load_provenance(pkg)
     old = {f.path: f.sha256 for f in manifest.files}
     entries = []
     for rel in manifest.referenced_paths():
@@ -651,6 +653,9 @@ def pin_package(pkg: Path) -> list[FileChange]:
         for rel in sorted(set(old) | set(new))
         if old.get(rel) != new.get(rel)
     ]
+    if check:
+        return changes
+    prov = load_provenance(pkg)
     manifest = manifest.model_copy(update={"files": entries})
     prov.changes.extend(changes)
     write_package_metadata(pkg, manifest, prov)

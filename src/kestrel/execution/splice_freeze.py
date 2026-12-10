@@ -564,3 +564,95 @@ def prepare_log_for_promote(
     (log_dir / source_name).write_bytes(body)
     dest.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return {"complete": True, "missing": [], "handoff": str(dest), "status": status}
+
+
+def freeze_verified_stage_handoff(
+    log_dir: Path,
+    freeze_dir: Path,
+    *,
+    stage_binding: Mapping[str, Any],
+    expected_session_id: str | None = None,
+) -> dict[str, Any]:
+    """Materialize a verified stage handoff + companions and ``handoff.json`` into ``freeze_dir``.
+
+    Verifies the handoff and all declared/required companions in ``log_dir`` via
+    ``verify_stage_handoff``, copies the matching revision of each file via
+    ``iter_named_sources`` into ``freeze_dir``, re-validates the materialized files
+    with ``kestrel_handoff_from_manifest``, and writes ``handoff.json``
+    (``kestrel.handoff/v1``) atomically. Leaves ``freeze_dir`` untouched when
+    verification fails.
+    """
+    log_dir = Path(log_dir)
+    freeze_path = Path(freeze_dir).resolve()
+    status, selected = verify_stage_handoff(
+        log_dir,
+        stage_binding=stage_binding,
+        expected_session_id=expected_session_id,
+    )
+    if status != "available" or selected is None:
+        return {
+            "frozen": False,
+            "status": status,
+            "freeze_dir": str(freeze_path),
+            "handoff_path": None,
+            "handoff_sha256": None,
+            "files": [],
+        }
+
+    body, manifest = selected
+    source_name = str(stage_binding["handoff_source_name"]).strip()
+    source_obj = json.loads(body)
+    names = [item.name for item in manifest.outputs]
+    for name in names:
+        if not name or name in {".", ".."} or Path(name).name != name:
+            raise ValueError(f"Unsafe handoff output filename: {name!r}")
+
+    freeze_path.mkdir(parents=True, exist_ok=True)
+    for item in manifest.outputs:
+        target = freeze_path / item.name
+        if item.name == source_name:
+            tmp = freeze_path / f".{item.name}.tmp"
+            tmp.write_bytes(body)
+            tmp.replace(target)
+            continue
+        expected_sha = _bare_sha(item.sha256 or "")
+        matched_src: Path | bytes | None = None
+        for src in iter_named_sources(log_dir, item.name):
+            try:
+                cand_digest = _source_sha256(src)
+            except OSError:
+                continue
+            if _bare_sha(cand_digest) == expected_sha:
+                matched_src = src
+                break
+        if matched_src is None:
+            raise FileNotFoundError(
+                f"Verified companion {item.name!r} ({expected_sha}) not found in {log_dir}"
+            )
+        tmp = freeze_path / f".{item.name}.tmp"
+        _materialize_source(matched_src, tmp)
+        tmp.replace(target)
+
+    verified = kestrel_handoff_from_manifest(
+        freeze_path,
+        source_obj,
+        names,
+        source_name=source_name,
+    )
+    if verified is None:
+        raise ValueError(
+            f"Materialized handoff in {freeze_path} failed "
+            "kestrel_handoff_from_manifest verification"
+        )
+    handoff_dest = freeze_path / HANDOFF_FILENAME
+    tmp_handoff = freeze_path / f".{HANDOFF_FILENAME}.tmp"
+    tmp_handoff.write_text(verified.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    tmp_handoff.replace(handoff_dest)
+    return {
+        "frozen": True,
+        "status": status,
+        "freeze_dir": str(freeze_path),
+        "handoff_path": str(handoff_dest),
+        "handoff_sha256": sha256_file(handoff_dest),
+        "files": [item.name for item in verified.outputs],
+    }

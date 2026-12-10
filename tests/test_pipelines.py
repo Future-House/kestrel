@@ -455,3 +455,28 @@ def test_stage_task_parameters(source: Path, tmp_path: Path) -> None:
     )
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["task"]["prompt"].startswith("Study x.")
+
+
+def test_pipeline_pin_check_reports_drift_without_mutating(tmp_path: Path) -> None:
+    pkg = new_pipeline(
+        tmp_path, "check-pipe", title="Check", description="Pin check test.", stages=["a"]
+    )
+    clean_res = CliRunner().invoke(app, ["pipeline", "pin", str(pkg), "--check"])
+    assert clean_res.exit_code == 0, clean_res.output
+    assert json.loads(clean_res.output) == []
+
+    # Edit a pinned file and verify --check exits non-zero without mutating any package files.
+    (pkg / "files" / "stages" / "a.md").write_text("Edited instructions.\n", encoding="utf-8")
+    before = _snapshot(pkg)
+    drift_res = CliRunner().invoke(app, ["pipeline", "pin", str(pkg), "--check"])
+    assert drift_res.exit_code == 1, drift_res.output
+    drifted = json.loads(drift_res.output)
+    assert [c["path"] for c in drifted] == ["stages/a.md"]
+    assert _snapshot(pkg) == before
+
+    # Running pin without --check updates pins and makes subsequent --check pass.
+    pin_res = CliRunner().invoke(app, ["pipeline", "pin", str(pkg)])
+    assert pin_res.exit_code == 0, pin_res.output
+    after_res = CliRunner().invoke(app, ["pipeline", "pin", str(pkg), "--check"])
+    assert after_res.exit_code == 0, after_res.output
+    assert json.loads(after_res.output) == []

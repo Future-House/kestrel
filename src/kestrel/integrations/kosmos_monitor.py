@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from kestrel.api.files import atomic_write_text
-from kestrel.execution.splice_freeze import verify_stage_handoff
+from kestrel.execution.splice_freeze import freeze_verified_stage_handoff, verify_stage_handoff
 from kestrel.integrations.edison import _status
 from kestrel.integrations.edison_usage import execution_type_arg
 from kestrel.integrations.kosmos_logs import (
@@ -202,6 +202,7 @@ class KosmosMonitor:
         max_signed_url_bytes: int | None = None,
         max_total_signed_url_bytes: int | None = None,
         signed_url_opener: Any = None,
+        freeze_dir: Path | str | None = None,
         sleep: Any = None,
         now: Any = None,
     ):
@@ -249,8 +250,11 @@ class KosmosMonitor:
         self._max_signed_url_bytes = max_signed_url_bytes
         self._max_total_signed_url_bytes = max_total_signed_url_bytes
         self._signed_url_opener = signed_url_opener
+        self.freeze_dir = Path(freeze_dir) if freeze_dir is not None else None
         self._handoff_complete = False
         self._verified_handoff: dict[str, Any] | None = None
+        self._frozen_handoff: dict[str, Any] | None = None
+        self._freeze_error: str | None = None
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> KosmosMonitor:
@@ -288,6 +292,8 @@ class KosmosMonitor:
         self._poll_snapshot = {}
         self._handoff_complete = False
         self._verified_handoff = None
+        self._frozen_handoff = None
+        self._freeze_error = None
         phase = "wait"
         harvest_partial = bool((self.last_state or {}).get("harvest_partial"))
 
@@ -338,6 +344,8 @@ class KosmosMonitor:
                 exit_reason = "observation_timeout"
             except KeyboardInterrupt:
                 exit_reason = "local_detach"
+        if exit_reason == "handoff_complete":
+            self._maybe_freeze_verified_handoff()
         return self._persist(
             {**(self.last_state or {}), **self._poll_snapshot},
             elapsed_s=elapsed(),
@@ -496,6 +504,33 @@ class KosmosMonitor:
         }
         return True
 
+    def _resolve_freeze_dir(self) -> Path | None:
+        if self.freeze_dir is not None:
+            return self.freeze_dir
+        stage_binding = (self.last_state or {}).get("stage_binding")
+        if isinstance(stage_binding, dict):
+            raw = stage_binding.get("freeze_dir") or stage_binding.get("freeze_destination")
+            if isinstance(raw, str) and raw.strip():
+                return Path(raw.strip())
+        return None
+
+    def _maybe_freeze_verified_handoff(self) -> None:
+        target = self._resolve_freeze_dir()
+        stage_binding = (self.last_state or {}).get("stage_binding")
+        if target is None or not isinstance(stage_binding, dict):
+            return
+        try:
+            self._frozen_handoff = freeze_verified_stage_handoff(
+                self.dest,
+                target,
+                stage_binding=stage_binding,
+                expected_session_id=self.session_id,
+            )
+            self._freeze_error = None
+        except (OSError, ValueError) as exc:
+            self._frozen_handoff = None
+            self._freeze_error = str(exc)
+
     def _persist(
         self, snapshot: dict[str, Any], *, elapsed_s: float, final: bool = False,
         observation_exit_reason: str | None = None, deadline_phase: str | None = None,
@@ -515,10 +550,19 @@ class KosmosMonitor:
             monitor_status = "stop_requested"
         else:
             monitor_status = "watching"
+        now = self._now()
+        now_iso = _iso(now)
         base = {
             k: v for k, v in (self.last_state or {}).items()
             if k != "posted_spend_threshold_usd"
         }
+        monitor_elapsed_s = max(0.0, float(elapsed_s))
+        launched = _parse_iso(base.get("launched_at"))
+        total_elapsed_s = (
+            max(monitor_elapsed_s, (now - launched).total_seconds())
+            if launched is not None
+            else monitor_elapsed_s
+        )
         state = {
             **base,
             "schema_version": MONITOR_SCHEMA,
@@ -526,9 +570,12 @@ class KosmosMonitor:
             "project_id": self.project_id,
             "persona_id": self.persona_id,
             "complete_log_dir": str(self.dest.resolve()),
-            "polled_at": _iso(self._now()),
+            "polled_at": now_iso,
+            "updated_utc": now_iso,
+            "finished_at": now_iso if final else None,
             "wall_started_at": _iso(self.wall_started_at) if self.wall_started_at else None,
-            "elapsed_s": elapsed_s,
+            "elapsed_s": total_elapsed_s,
+            "monitor_elapsed_s": monitor_elapsed_s,
             "observation_timeout_s": self.observation_timeout_s,
             "n_messages": snapshot.get("n_messages"),
             "tokens": snapshot.get("tokens") or _session_tokens(None),
@@ -552,6 +599,16 @@ class KosmosMonitor:
             "provider_completion_verified": False,
             "handoff_complete": self._handoff_complete,
             "verified_handoff": self._verified_handoff,
+            **(
+                {"frozen_handoff": self._frozen_handoff}
+                if self._frozen_handoff is not None
+                else {}
+            ),
+            **(
+                {"freeze_error": self._freeze_error}
+                if self._freeze_error is not None
+                else {}
+            ),
             "monitor_status": monitor_status,
             "cancel_attempts": list(self._cancel_attempts),
             "cancelled_ids": sorted(self._cancelled_ids),
@@ -575,13 +632,11 @@ class KosmosMonitor:
                 if harvest_partial is None else harvest_partial
             ),
         }
-        if state.get("segments"):
-            launched = _parse_iso(state.get("launched_at"))
-            if launched is not None:
-                state["segment_elapsed_s"] = max(
-                    state.get("segment_elapsed_s") or 0.0,
-                    (self._now() - launched).total_seconds(),
-                )
+        if state.get("segments") and launched is not None:
+            state["segment_elapsed_s"] = max(
+                state.get("segment_elapsed_s") or 0.0,
+                (now - launched).total_seconds(),
+            )
         hc = state.get("handoff_continuation")
         dispatches = (
             hc.get("dispatches")

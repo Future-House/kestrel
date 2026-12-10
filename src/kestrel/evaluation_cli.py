@@ -2257,6 +2257,13 @@ def kosmos_monitor(
     poll_interval_s: Annotated[
         float, typer.Option("--poll-interval-s", help="Seconds between polls.")
     ] = 5.0,
+    freeze_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--freeze-dir",
+            help="Materialize verified handoff + handoff.json here on handoff_complete.",
+        ),
+    ] = None,
 ) -> None:
     """Passively reattach to a Kosmos run after the original Kestrel process exits.
 
@@ -2306,9 +2313,13 @@ def kosmos_monitor(
             observation_timeout_s=observation_timeout_s,
             state_path=state,
             poll_interval_s=poll_interval_s,
+            **({"freeze_dir": freeze_dir} if freeze_dir is not None else {}),
             **({"deployment_provenance": deployment} if deployment else {}),
         )
         result = monitor.run()
+        frozen_info = result.get("frozen_handoff")
+        if isinstance(frozen_info, dict) and frozen_info.get("handoff_path"):
+            typer.echo(f"frozen_handoff={frozen_info['handoff_path']}", err=True)
         if not result.get("harvest_partial") and (complete_log_dir / "manifest.json").is_file():
             root = Path(RUNS_DIR)
             scope = grouped_harvest_attempts(root, complete_log_dir) or root
@@ -2445,15 +2456,24 @@ def pipeline_validate(
 @pipeline_app.command("pin")
 def pipeline_pin(
     package: Annotated[Path, typer.Argument(help="Pipeline package directory.")],
+    check: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Report pin drift and exit 1 without mutating any files.",
+        ),
+    ] = False,
 ) -> None:
     """Re-pin checksums after an edit, record the changes, and regenerate README/SKILL."""
     from kestrel.pipelines import PipelineError, pin_package
 
     try:
-        changes = pin_package(package)
+        changes = pin_package(package, check=check)
     except PipelineError as exc:
         _pipeline_fail(exc)
     typer.echo(json.dumps([c.model_dump() for c in changes], indent=2))
+    if check and changes:
+        raise typer.Exit(1)
 
 
 @pipeline_app.command("export")

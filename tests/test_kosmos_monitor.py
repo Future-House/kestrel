@@ -1327,3 +1327,202 @@ def test_monitor_reattach_preserves_pre_nudge_spend_and_updates_turn_spend(tmp_p
         assert t1["posted_total_usd"] == pytest.approx(0.50)
         assert t2["delta_status"] == "known"
         assert t2["posted_total_usd"] == pytest.approx(0.85)
+
+
+def test_monitor_auto_freezes_verified_handoff_from_stage_binding(tmp_path):
+    from kestrel.api.files import sha256_file
+    from kestrel.execution.splice_freeze import HANDOFF_FILENAME
+    from kestrel.models.handoff import load_handoff
+
+    comp_a = b'{"stage": "stage_b", "part": "a"}\n'
+    comp_b = b'{"stage": "stage_b", "part": "b"}\n'
+    handoff_body = json.dumps(
+        {
+            "stage_id": "stage_b",
+            "run_id": "run-auto-freeze",
+            "session_id": SESSION,
+            "pending": [],
+            "completed": ["stage_b"],
+            "outputs": [
+                {"name": "part_a.json", "sha256": _sha256_hex(comp_a)},
+                {"name": "part_b.json", "sha256": _sha256_hex(comp_b)},
+            ],
+        }
+    ).encode()
+    signed_url = "https://storage.googleapis.com/example-bucket/part_b.json?sig=2"
+    entries = {
+        "00000001-0000-0000-0000-000000000001": {
+            "name": "stage_handoff.json",
+            "content": handoff_body.decode(),
+        },
+        "00000002-0000-0000-0000-000000000002": {
+            "name": "part_a.json",
+            "content": comp_a.decode(),
+        },
+        "00000003-0000-0000-0000-000000000003": {
+            "name": "part_b.json",
+            "content": None,
+            "signed_url": signed_url,
+        },
+    }
+    fake = _StorageFake(entries=entries, tasks=[{"id": CHILD, "status": "success"}])
+    dest = tmp_path / "stage_b_log"
+    freeze_dir = tmp_path / "handoffs" / "stage_b"
+    _write_stage_monitor_state(
+        dest,
+        {
+            "pipeline_id": "fixture-pipeline",
+            "stage_id": "stage_b",
+            "handoff_source_name": "stage_handoff.json",
+            "required_outputs": ["part_a.json", "part_b.json"],
+            "freeze_dir": str(freeze_dir),
+        },
+    )
+
+    def fake_opener(req, timeout=None):
+        return _FakeSignedUrlResponse(comp_b)
+
+    clock = Clock()
+    mon = _monitor(
+        fake,
+        dest,
+        clock,
+        observation_timeout_s=60.0,
+        poll_interval_s=5.0,
+        signed_url_opener=fake_opener,
+    )
+    state = mon.run()
+    assert state["observation_exit_reason"] == "handoff_complete"
+    assert state["frozen_handoff"]["frozen"] is True
+    assert state["frozen_handoff"]["freeze_dir"] == str(freeze_dir.resolve())
+    handoff_path = freeze_dir / HANDOFF_FILENAME
+    assert handoff_path.is_file()
+    assert state["frozen_handoff"]["handoff_path"] == str(handoff_path.resolve())
+    assert state["frozen_handoff"]["handoff_sha256"] == sha256_file(handoff_path)
+    loaded = load_handoff(handoff_path)
+    assert loaded.stage_id == "stage_b"
+    assert loaded.n_pending == 0
+    assert (freeze_dir / "stage_handoff.json").read_bytes() == handoff_body
+    assert (freeze_dir / "part_a.json").read_bytes() == comp_a
+    assert (freeze_dir / "part_b.json").read_bytes() == comp_b
+    for out in loaded.outputs:
+        assert sha256_file(freeze_dir / out.name) == out.sha256
+
+
+def test_cli_monitor_freeze_dir_option_materializes_handoff(monkeypatch, tmp_path):
+    from kestrel.execution.splice_freeze import HANDOFF_FILENAME
+    from kestrel.models.handoff import load_handoff
+
+    comp = b'{"stage": "stage_c", "ok": true}\n'
+    handoff_body = json.dumps(
+        {
+            "stage_id": "stage_c",
+            "run_id": "run-cli-freeze",
+            "session_id": SESSION,
+            "pending": [],
+            "completed": ["stage_c"],
+            "outputs": [{"name": "results.json", "sha256": _sha256_hex(comp)}],
+        }
+    ).encode()
+    entries = {
+        "00000001-0000-0000-0000-000000000001": {
+            "name": "stage_handoff.json",
+            "content": handoff_body.decode(),
+        },
+        "00000002-0000-0000-0000-000000000002": {
+            "name": "results.json",
+            "content": comp.decode(),
+        },
+    }
+    fake = _StorageFake(entries=entries, tasks=[{"id": CHILD, "status": "success"}])
+    dest = tmp_path / "stage_c_log"
+    _write_stage_monitor_state(
+        dest,
+        {
+            "pipeline_id": "fixture-pipeline",
+            "stage_id": "stage_c",
+            "handoff_source_name": "stage_handoff.json",
+        },
+    )
+    freeze_dir = tmp_path / "cli_freeze_target"
+    clock = Clock()
+    monkeypatch.setattr(
+        KosmosMonitor,
+        "from_env",
+        lambda **kw: KosmosMonitor(fake, sleep=clock.sleep, now=clock.now, **kw),
+    )
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(
+        app,
+        [
+            "kosmos",
+            "monitor",
+            "--allow-paid-api",
+            "--state",
+            str(dest / MONITOR_STATE_NAME),
+            "--freeze-dir",
+            str(freeze_dir),
+            "--poll-interval-s",
+            "1",
+            "--observation-timeout-s",
+            "30",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (freeze_dir / HANDOFF_FILENAME).is_file()
+    assert (freeze_dir / "results.json").read_bytes() == comp
+    loaded = load_handoff(freeze_dir / HANDOFF_FILENAME)
+    assert loaded.stage_id == "stage_c"
+    state = json.loads((dest / MONITOR_STATE_NAME).read_text(encoding="utf-8"))
+    assert state["frozen_handoff"]["frozen"] is True
+    assert state["frozen_handoff"]["freeze_dir"] == str(freeze_dir.resolve())
+
+
+def test_freeze_verified_stage_handoff_leaves_dest_untouched_when_incomplete(tmp_path):
+    from kestrel.execution.splice_freeze import freeze_verified_stage_handoff
+
+    log_dir = tmp_path / "empty_log"
+    log_dir.mkdir()
+    freeze_dir = tmp_path / "never_created"
+    res = freeze_verified_stage_handoff(
+        log_dir,
+        freeze_dir,
+        stage_binding={"stage_id": "stage_x", "handoff_source_name": "stage_handoff.json"},
+        expected_session_id=SESSION,
+    )
+    assert res["frozen"] is False
+    assert res["status"] == "missing"
+    assert not freeze_dir.exists()
+
+
+def test_monitor_records_updated_utc_finished_at_and_total_elapsed_from_launched_at(tmp_path):
+    dest = tmp_path / "reattach_wall"
+    dest.mkdir()
+    clock = Clock()
+    launched_at = (clock.now() - timedelta(seconds=120)).isoformat()
+    (dest / MONITOR_STATE_NAME).write_text(
+        json.dumps(
+            {
+                "schema_version": "kestrel.kosmos_monitor/v1",
+                "session_id": SESSION,
+                "project_id": PROJECT,
+                "persona_id": "persona-1",
+                "complete_log_dir": str(dest),
+                "launched_at": launched_at,
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake = FakeKosmos()
+    mon = _monitor(fake, dest, clock, observation_timeout_s=3, poll_interval_s=1)
+    state = mon.run()
+    assert state["final"] is True
+    assert state["observation_exit_reason"] == "observation_timeout"
+    assert state["updated_utc"] == state["polled_at"]
+    assert state["finished_at"] == state["updated_utc"]
+    assert state["monitor_elapsed_s"] == pytest.approx(3.0)
+    assert state["elapsed_s"] == pytest.approx(123.0)
+    persisted = json.loads((dest / MONITOR_STATE_NAME).read_text(encoding="utf-8"))
+    assert persisted["finished_at"] == state["finished_at"]
+    assert persisted["updated_utc"] == state["updated_utc"]
+    assert persisted["elapsed_s"] == pytest.approx(123.0)
