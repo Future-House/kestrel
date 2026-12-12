@@ -491,6 +491,84 @@ def test_observation_without_caps_detaches_without_steering(recoverable_stage, m
     assert saved["observation_exit_reason"] == "local_detach"
 
 
+@pytest.mark.parametrize("nudges", [[], ["--handoff-nudge", "retry", "--max-handoff-nudges", "1"]])
+def test_single_turn_pipeline_recovers_late_handoff(tmp_path, monkeypatch, nudges):
+    pkg = _make_package(tmp_path)
+    case = tmp_path / "case_input.json"
+    case.write_text("{}")
+    out = tmp_path / "run"
+    log = out / "extract" / "log"
+    client = _FakeKosmosStageClient(entries=_stage1_entries())
+    client.entries["stage1_out.json"] = b"wrong checksum"
+    monkeypatch.setattr(client, "get_conversation", lambda *a, **kw: {"messages": [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "gate-1", "name": "send_message",
+            "arguments": {"channel": "app", "wait": True},
+        }]},
+        {"role": "tool", "name": "send_message", "tool_call_id": "gate-1",
+         "content": "Message sent."},
+    ]})
+
+    def detach(_seconds):
+        raise KeyboardInterrupt
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unexpected remote mutation or replay")
+
+    monkeypatch.setattr(client, "interrupt_chat_session", unexpected, raising=False)
+    monkeypatch.setattr(client, "cancel_task", unexpected, raising=False)
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", lambda **kw: KosmosAgentUnderTest(
+        client, **kw, sleep=detach, usage_post_timeout_s=0, idle_handoff_settle_s=30,
+    ))
+    cli = CliRunner()
+    result = cli.invoke(app, [
+        "pipeline", "run", str(pkg), "--output-dir", str(out), "--stage", "extract",
+        "--default-executor", "kosmos", "--allow-paid-api", "--observation-timeout-s", "60",
+        "--handoff-source", "stage_handoff.json", "--harvest-mode", "slim", "--no-follow-up",
+        "--param", "CASE_ID=p1", "--input", f"case_input.json={case}", *nudges,
+    ])
+    assert len(client.send_kwargs) == 1, result.output
+    assert result.exit_code != 0
+    assert read_monitor_state(log / "monitor.json")["observation_exit_reason"] == "local_detach"
+    original = {p.relative_to(log): p.read_bytes() for p in log.rglob("*") if p.is_file()}
+    monkeypatch.setattr(client, "send_chat_message", unexpected)
+
+    monkeypatch.setattr(
+        KosmosMonitor, "from_env", lambda **kw: types.SimpleNamespace(client=client),
+    )
+    dest = tmp_path / "collected"
+    args = ["kosmos", "collect", "--state", str(log / "monitor.json"),
+            "--dest", str(dest), "--allow-paid-api"]
+    result = cli.invoke(app, args)
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output)["handoff_status"] == "incomplete"
+    assert not dest.exists()
+
+    client.entries = _stage1_entries()
+    client.cost_usd = 2.5
+    result = cli.invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    recovered = json.loads(result.output)
+    assert recovered["observer_exit_reason"] == "local_detach"
+    assert recovered["provider_completion"] == "unknown"
+    assert recovered["handoff_status"] == "verified"
+    assert recovered["cost_usd"]["session_and_this_project"] == 2.5
+    frozen = dest / "handoff"
+    handoff = json.loads((frozen / "handoff.json").read_text())
+    for item in handoff["outputs"]:
+        assert sha256_file(frozen / item["name"]) == item["sha256"]
+    assert {p.relative_to(log): p.read_bytes() for p in log.rglob("*") if p.is_file()} == original
+
+    monkeypatch.setattr(KosmosMonitor, "from_env", unexpected)
+    # A launch receipt from the same opening can identify the already collected result.
+    args[3] = str(log / "launch.json")
+    result = cli.invoke(app, args)
+    assert result.exit_code == 0 and json.loads(result.output) == recovered
+    (frozen / "stage1_out.json").write_text("corrupt")
+    result = cli.invoke(app, args)
+    assert result.exit_code == 1 and "checksum" in result.output
+
+
 def test_fresh_stage_cli_does_not_replay_ambiguous_dispatch(recoverable_stage, monkeypatch):
     _, _, cli, state_path = recoverable_stage
     client = _FakeKosmosStageClient(entries=_stage1_entries())
@@ -764,9 +842,16 @@ def test_kosmos_from_env_dev_branch_provenance_and_secret_safety(
     KosmosMonitor.from_env(deployment_provenance=prov, **monitor_kw)
     assert captured[-1] == captured[0]
     monkeypatch.setenv("EDISON_DEV_API_KEY", "")
-    fallback = KosmosAgentUnderTest.from_env(timeout_s=60.0)
-    assert captured[-1]["api_key"] == "super-secret-token-xyz"
-    assert fallback.deployment_provenance()["api_key_env"] == "EDISON_PLATFORM_API_KEY"
+    monkeypatch.setenv("EDISON_API_KEY", "legacy-token")
+    for construct in (
+        lambda: KosmosAgentUnderTest.from_env(timeout_s=60.0),
+        lambda: KosmosMonitor.from_env(deployment_provenance=prov, **monitor_kw),
+    ):
+        with pytest.raises(ValueError, match="EDISON_DEV_API_KEY") as error:
+            construct()
+        assert "super-secret-token-xyz" not in str(error.value)
+        assert "legacy-token" not in str(error.value)
+    assert len(captured) == 2
     monkeypatch.setenv("EDISON_DEV_API_KEY", "private-dev-token")
     platform = KosmosAgentUnderTest.from_env(api_stage="prod")
     assert captured[-1]["api_key"] == "super-secret-token-xyz"
@@ -1147,7 +1232,8 @@ def test_pipeline_resume_restores_state_on_confirmed_pre_dispatch_error(
     assert failed.status == "failed"
     assert "failed before send" in (failed.error or "")
     restored = read_monitor_state(state_path)
-    assert restored == prior_state
+    assert restored["updated_utc"] > prior_state["updated_utc"]
+    assert restored == {**prior_state, "updated_utc": restored["updated_utc"]}
     assert restored.get("continuation_dispatch") != "pending"
     assert restored["final"] is True
     assert len(restored["segments"]) == 1

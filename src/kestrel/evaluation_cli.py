@@ -72,7 +72,7 @@ app.add_typer(kosmos_app, name="kosmos")
 pipeline_app = typer.Typer(
     help=(
         "Pipeline packages: inspect, import, new, validate, pin, export, "
-        "stage-task, run-stage, run, handoff-review."
+        "stage-task, probe, run-stage, run, handoff-review."
     ),
     no_args_is_help=True,
 )
@@ -872,14 +872,16 @@ def run_agent(
         bool,
         typer.Option(
             "--cancel-when-child",
-            help="Kosmos: cancel_task on the first this-project child (small-spend probe).",
+            help="Kosmos: request a stop on child dispatch (requires explicit user approval).",
+
         ),
     ] = False,
     max_children: Annotated[
         int | None,
         typer.Option(
             "--max-children",
-            help="Kosmos: cancel when this many this-project child execution_ids have appeared.",
+            help="Kosmos: request a stop at this child count (requires explicit user approval).",
+
         ),
     ] = None,
     span_addendum: Annotated[
@@ -2227,6 +2229,28 @@ def kosmos_migrate(
         raise typer.Exit(1)
 
 
+@kosmos_app.command("collect")
+def kosmos_collect(
+    state: Annotated[Path, typer.Option(help="Saved Kosmos launch or monitor receipt.")],
+    dest: Annotated[Path, typer.Option(help="Fresh destination outside the original log.")],
+    allow_paid_api: Annotated[
+        bool, typer.Option(help="Authorize live, read-only Edison requests.")
+    ] = False,
+) -> None:
+    """Collect and verify a late handoff without dispatching or stopping work."""
+    from kestrel.integrations.kosmos_monitor import collect_kosmos_handoff
+
+    if not allow_paid_api:
+        _pipeline_fail(ValueError("kosmos collect needs --allow-paid-api for live reads"))
+    try:
+        result = collect_kosmos_handoff(state, dest)
+    except (ValueError, OSError, ImportError) as exc:
+        _pipeline_fail(exc)
+    typer.echo(json.dumps({k: v for k, v in result.items() if k != "stage_binding"}))
+    if result["handoff_status"] != "verified":
+        raise typer.Exit(1)
+
+
 @kosmos_app.command("monitor")
 def kosmos_monitor(
     session_id: Annotated[
@@ -2489,6 +2513,96 @@ def pipeline_export(
     except PipelineError as exc:
         _pipeline_fail(exc)
     typer.echo(f"Exported {path}")
+
+
+@pipeline_app.command("probe")
+def pipeline_probe(
+    prompt_file: Annotated[Path, typer.Argument(help="UTF-8 prompt for one Kosmos turn.")],
+    complete_log_dir: Annotated[Path, typer.Option(help="New directory for the probe receipt.")],
+    api_stage: Annotated[str | None, typer.Option(help="Edison stage, such as dev.")] = None,
+    job_name: Annotated[str | None, typer.Option(help="Kosmos job name.")] = None,
+    observation_timeout_s: Annotated[
+        float, typer.Option(help="Local observation timeout in seconds; does not stop Edison.")
+    ] = 180.0,
+    allow_paid_api: Annotated[bool, typer.Option(help="Authorize live Edison calls.")] = False,
+    cancel_on_first_child: Annotated[
+        bool, typer.Option(help="Request a stop on the first child; needs explicit approval.")
+    ] = False,
+) -> None:
+    """Send one diagnostic turn and report its stop outcome and posted USD."""
+    from kestrel.execution.runner import AgentIncomplete
+    from kestrel.integrations.kosmos import EdisonStageKeyError, KosmosAgentUnderTest
+    from kestrel.integrations.kosmos_logs import http_status
+    from kestrel.integrations.kosmos_monitor import (
+        MONITOR_STATE_NAME,
+        read_monitor_state,
+        validate_observation_timeout,
+    )
+    from kestrel.models import TaskInput
+
+    if not allow_paid_api:
+        _pipeline_fail(ValueError("pipeline probe needs --allow-paid-api"))
+    try:
+        validate_observation_timeout(observation_timeout_s)
+        prompt = prompt_file.read_text(encoding="utf-8")
+        if not prompt.strip():
+            raise ValueError("probe prompt must not be empty")
+        complete_log_dir.mkdir(parents=True, exist_ok=False)
+    except (ValueError, OSError) as exc:
+        _pipeline_fail(exc)
+    path = complete_log_dir.resolve() / MONITOR_STATE_NAME
+    error = None
+    try:
+        aut = KosmosAgentUnderTest.from_env(
+            api_stage=api_stage,
+            job_name=job_name,
+            complete_log_dir=complete_log_dir,
+            timeout_s=observation_timeout_s,
+            usage_post_timeout_s=0,
+            harvest_mode="slim",
+            max_children=1 if cancel_on_first_child else None,
+        )
+        aut.run(
+            TaskInput(task_id="kosmos-probe", prompt=prompt),
+            allow_app_continuation=False,
+            stop_on_sigterm=False,
+        )
+    except (AgentIncomplete, KeyboardInterrupt):
+        pass  # The monitor receipt distinguishes stop, local timeout, and detach.
+    except EdisonStageKeyError as exc:
+        _pipeline_fail(exc)
+    except Exception as exc:
+        error = exc
+    state = read_monitor_state(path) if path.is_file() else {}
+    attempts = state.get("cancel_attempts") or []
+    permission_error = (
+        isinstance(error, PermissionError)
+        or (error is not None and http_status(error) in (401, 403))
+        or state.get("stop_reason") == "handoff_blocked:platform_permission_error"
+        or any(
+            a.get("status") in (401, 403) or "PermissionError:" in (a.get("detail") or "")
+            for a in attempts
+        )
+    )
+    outcome = state.get("observation_exit_reason") or state.get("stop_reason") or "error"
+    if permission_error:
+        outcome = "permission_error"
+    elif outcome == "max_children" and any(
+        a.get("detail") or a.get("returned") is False for a in attempts
+    ):
+        outcome = "stop_request_failed"
+    typer.echo(json.dumps({
+        "outcome": outcome,
+        "error_type": type(error).__name__ if error is not None else None,
+        "session_id": state.get("session_id"),
+        "monitor_path": str(path) if state else None,
+        "posted_usd": (state.get("spend") or {}).get("posted_total_usd"),
+        "stop_requested": state.get("stop_requested"),
+        "stop_confirmed": state.get("stop_confirmed"),
+        "stop_outcomes": state.get("stop_outcomes"),
+    }))
+    if error is not None or outcome != "max_children":
+        raise typer.Exit(1)
 
 
 @pipeline_app.command("stage-task")
@@ -3202,12 +3316,15 @@ def pipeline_run(
             ),
         ),
     ] = None,
+    no_follow_up: Annotated[
+        bool, typer.Option(help="Send only the opening Kosmos message; still require the handoff.")
+    ] = False,
 ) -> None:
     """Run pipeline stages in order, chaining verified handoffs across stages."""
     from kestrel.pipelines import PipelineError, run_pipeline
 
     try:
-        hc_policy = _build_handoff_continuation(
+        hc_policy = None if no_follow_up else _build_handoff_continuation(
             handoff_nudge, max_handoff_nudges, handoff_nudge_settle_s, handoff_review_mode
         )
         common = dict(
@@ -3249,6 +3366,7 @@ def pipeline_run(
             handoff_continuation=hc_policy,
             freeze_dir=freeze_dir,
             max_batch_usd=max_batch_usd,
+            no_follow_up=no_follow_up,
         )
         typer.echo(record.model_dump_json(indent=2))
         if record.status != "completed":

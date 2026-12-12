@@ -343,12 +343,17 @@ def test_transient_usage_read_error_marks_missing_rather_than_zero(tmp_path: Pat
     assert state1["linked_child_session_ids"] == [CHILD_A, CHILD_B]
     assert state1["spend"]["posted_child_sessions_usd"] is None
     assert state1["spend"]["posted_project_children_usd"] is None
-    assert state1["spend"]["unposted_child_session_ids"] == [CHILD_A, CHILD_B]
+    assert state1["spend"]["unposted_child_session_ids"] == []
+    assert state1["spend"]["unresolved_child_session_lookups"] == {
+        CHILD_A: "get_job_event_usage_error", CHILD_B: "get_job_event_usage_error",
+    }
     assert state1["spend"]["child_sessions_usage_complete"] is False
     assert set(state1["spend"]["child_session_usage_errors"]) == {CHILD_A, CHILD_B}
     assert aut.last_usage is not None
     assert aut.last_usage.child_cost is None
-    assert aut.last_usage.extra["unposted_child_session_ids"] == [CHILD_A, CHILD_B]
+    assert aut.last_usage.extra["unresolved_child_session_lookups"] == (
+        state1["spend"]["unresolved_child_session_lookups"]
+    )
 
     # Advance past poll interval: CHILD_A recovers, CHILD_B stays failed.
     now[0] = 15.0
@@ -357,7 +362,10 @@ def test_transient_usage_read_error_marks_missing_rather_than_zero(tmp_path: Pat
     assert state2["spend"]["posted_child_sessions_usd"] == pytest.approx(0.40)
     assert state2["spend"]["posted_project_children_usd"] == pytest.approx(0.40)
     assert state2["spend"]["posted_total_usd"] == pytest.approx(3.40)
-    assert state2["spend"]["unposted_child_session_ids"] == [CHILD_B]
+    assert state2["spend"]["unposted_child_session_ids"] == []
+    assert state2["spend"]["unresolved_child_session_lookups"] == {
+        CHILD_B: "get_job_event_usage_error",
+    }
     assert state2["spend"]["child_sessions_usage_complete"] is False
     assert list(state2["spend"]["child_session_usage_errors"]) == [CHILD_B]
     assert aut.last_usage is not None

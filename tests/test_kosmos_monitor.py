@@ -219,6 +219,26 @@ def test_persona_tree_posting_does_not_make_scoped_spend_known():
     assert spend["posted_total_usd"] is None
 
 
+def test_task_usage_does_not_attribute_rejected_chat_handles():
+    unresolved, upstream = KIDS[0], FOREIGN
+    spend = posted_session_and_project_usd(
+        {
+            "execution_id": SESSION, "cost_usd": 1.0,
+            "executions": [{"execution_id": cid, "cost_usd": 50.0}
+                           for cid in (unresolved, upstream)],
+        },
+        session_id=SESSION,
+        project_child_ids=[unresolved, upstream],
+        child_session_scope_rejections={
+            unresolved: "get_session_error", upstream: "excluded_project_id",
+        },
+    )
+    assert spend["posted_total_usd"] == 1.0
+    assert spend["attributed_child_ids"] == spend["unposted_child_ids"] == []
+    assert spend["unresolved_child_session_lookups"] == {unresolved: "get_session_error"}
+    assert not spend["child_sessions_usage_complete"]
+
+
 def test_delayed_unposted_usage_is_not_current_spend(tmp_path):
     class Lagged(RecordingFake):
         def get_job_event_usage(self, execution_id, execution_type):
@@ -1198,7 +1218,11 @@ def test_monitor_rejects_foreign_and_unverified_child_sessions_from_spend(tmp_pa
     mon._load_state()
     snap = mon.poll()
     assert snap["linked_child_session_ids"] == [legit_child]
-    assert set(snap["excluded_child_session_ids"]) == {upstream_sess, unverified_child}
+    assert snap["excluded_child_session_ids"] == [upstream_sess]
+    assert snap["spend"]["unresolved_child_session_lookups"] == {
+        unverified_child: "get_session_error",
+    }
+    assert not snap["spend"]["child_sessions_usage_complete"]
     assert snap["spend"]["posted_child_sessions_usd"] == pytest.approx(0.40)
     assert snap["spend"]["posted_total_usd"] == pytest.approx(1.60)
     assert snap["spend"]["unposted_child_session_ids"] == []

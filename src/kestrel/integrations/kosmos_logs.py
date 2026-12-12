@@ -310,6 +310,11 @@ def _own_session_usage(
     return cost, posted
 
 
+UNRESOLVED_CHILD_SCOPE_REASONS = frozenset({
+    "get_session_error", "get_session_unavailable", "missing_project_id",
+})
+
+
 def posted_session_and_project_usd(
     usage: Any,
     *,
@@ -320,6 +325,7 @@ def posted_session_and_project_usd(
     child_usages: Iterable[Any] = (),
     child_session_usages: Mapping[str, Any] | None = None,
     child_session_errors: Mapping[str, str] | None = None,
+    child_session_scope_rejections: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Count only the requested session, unique project/sub-project trajectories, and children.
 
@@ -328,11 +334,14 @@ def posted_session_and_project_usd(
     explicitly rather than assumed to be zero.
     """
     rows = dict(unique_executions(usage))
-    direct_kids = {eid for eid in project_child_ids if eid and eid != session_id}
-    sub_proj_kids = {eid for eid in sub_project_child_ids if eid and eid != session_id}
+    rejected = set(child_session_scope_rejections or ())
+    rejected.add(session_id)
+    # A project task or a usage-tree row cannot establish a rejected chat handle's scope.
+    direct_kids = {eid for eid in project_child_ids if eid and eid not in rejected}
+    sub_proj_kids = {eid for eid in sub_project_child_ids if eid and eid not in rejected}
 
     ordered_child_sessions: list[str] = []
-    seen_child_sess: set[str] = {session_id} if session_id else set()
+    seen_child_sess = rejected.copy()
     for raw_cid in child_session_ids or ():
         cid = as_id(raw_cid)
         if not cid or cid in seen_child_sess or cid in direct_kids or cid in sub_proj_kids:
@@ -420,6 +429,16 @@ def posted_session_and_project_usd(
         [r for eid, r in scoped_by_id.items() if eid in sub_proj_only]
     )
 
+    errors_out = {
+        cid: str(err)
+        for cid, err in (child_session_errors or {}).items()
+        if cid in child_sess_kids and err
+    }
+    unresolved = {
+        cid: reason for cid, reason in (child_session_scope_rejections or {}).items()
+        if reason in UNRESOLVED_CHILD_SCOPE_REASONS
+    }
+    unresolved.update({cid: "get_job_event_usage_error" for cid in errors_out})
     child_sessions_usd = 0.0
     posted_child_session_ids: list[str] = []
     unposted_child_session_ids: list[str] = []
@@ -430,11 +449,11 @@ def posted_session_and_project_usd(
         if cid_posted:
             child_sessions_usd += cid_cost or 0.0
             posted_child_session_ids.append(cid)
-        else:
+        elif cid not in unresolved:
             unposted_child_session_ids.append(cid)
 
     unposted_child_ids: list[str] = []
-    for eid in sorted(all_kids):
+    for eid in sorted(all_kids - unresolved.keys()):
         if eid in child_sess_kids:
             if eid in unposted_child_session_ids:
                 unposted_child_ids.append(eid)
@@ -442,12 +461,6 @@ def posted_session_and_project_usd(
         row = scoped_by_id.get(eid)
         if row is None or row.get("cost_usd") is None:
             unposted_child_ids.append(eid)
-
-    errors_out = {
-        cid: str(err)
-        for cid, err in (child_session_errors or {}).items()
-        if cid in child_sess_kids and err
-    }
 
     child_usd = unique_known_usd(list(scoped_by_id.values()))
     # Persona-tree activity alone does not show that scoped spend has posted.
@@ -469,7 +482,7 @@ def posted_session_and_project_usd(
         posted_children_usd = None
 
     total = (session_usd or 0.0) + traj_usd + sub_proj_usd + child_sessions_usd if posted else None
-    child_usage_status = "unknown" if (not posted or unposted_child_ids) else "known"
+    child_usage_status = "unknown" if (not posted or unposted_child_ids or unresolved) else "known"
 
     requested = as_id(_field(usage, "execution_id"))
     own_in = (
@@ -563,7 +576,8 @@ def posted_session_and_project_usd(
         "attributed_child_ids": sorted(scoped_by_id),
         "unposted_child_ids": unposted_child_ids,
         "unposted_child_session_ids": unposted_child_session_ids,
-        "child_sessions_usage_complete": len(unposted_child_session_ids) == 0,
+        "unresolved_child_session_lookups": dict(sorted(unresolved.items())),
+        "child_sessions_usage_complete": not unposted_child_session_ids and not unresolved,
         "child_session_usage_errors": errors_out,
         "child_usage_status": child_usage_status,
         "note": (
@@ -2331,7 +2345,7 @@ def harvest_kosmos_session(
     excluded_proj_ids: set[str] = {
         nid for raw in (exclude_project_ids or ()) if (nid := _norm_session_id(raw))
     }
-    excluded_child_session_reasons: dict[str, str] = {}
+    excluded_child_session_reasons = dict.fromkeys(excluded_session_ids, "excluded_session_id")
     verified_child_cache: dict[str, dict[str, Any]] = {}
     explicit_handle_ids = extract_child_session_ids(
         conv, session_id=session_id, project_id=project_id
@@ -3073,7 +3087,12 @@ def harvest_kosmos_session(
         child_session_ids=discovered_child_sessions,
         child_session_usages=fetched_child_usages,
         child_session_errors=child_usage_errors,
+        child_session_scope_rejections=excluded_child_session_reasons,
     )
+    excluded_child_session_reasons = {
+        cid: reason for cid, reason in excluded_child_session_reasons.items()
+        if reason not in UNRESOLVED_CHILD_SCOPE_REASONS
+    }
     msgs = _messages(conv)
     seen_pref: set[str] = set()
     pref_out: list[str] = []
@@ -3155,6 +3174,7 @@ def harvest_kosmos_session(
             "this_project_child_sessions": spend["posted_child_sessions_usd"],
             "this_project_children": spend["posted_project_children_usd"],
             "unposted_child_session_ids": spend["unposted_child_session_ids"],
+            "unresolved_child_session_lookups": spend["unresolved_child_session_lookups"],
             "child_sessions_usage_complete": spend["child_sessions_usage_complete"],
             "sub_project_children": spend["posted_sub_project_children_usd"],
             "child_sessions": spend["posted_child_sessions_usd"],

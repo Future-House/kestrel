@@ -1963,6 +1963,7 @@ def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend
     upstream_proj = "86756165-5a74-476c-a1ae-5cf52737a1fc"
     same_proj_child = "36e6b57d-bcd6-4f3d-a801-4db23b614c31"
     unverified_sess = "77777777-7777-4777-8777-777777777777"
+    unposted_sess = "88888888-8888-4888-8888-888888888888"
 
     class ChainedClient(FakeKosmos):
         def get_session(self, session_id):
@@ -1976,7 +1977,7 @@ def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend
                         "created_at": "2026-12-08T21:09:44Z",
                     }
                 ]
-            if sid == same_proj_child:
+            if sid in {same_proj_child, unposted_sess}:
                 return [
                     {
                         "id": sid,
@@ -1994,7 +1995,7 @@ def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend
                         "created_at": "2026-12-08T18:00:00Z",
                     }
                 ]
-            raise RuntimeError("503 unavailable")
+            raise Http404()
 
         def get_conversation(self, session_id, **kwargs):
             return DumpNS(
@@ -2038,6 +2039,8 @@ def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend
                         )
                     ],
                 )
+            if eid == unposted_sess:
+                return None
             if eid == same_proj_child:
                 return DumpNS(
                     execution_id=same_proj_child,
@@ -2081,15 +2084,19 @@ def test_harvest_excludes_upstream_handoff_and_foreign_child_sessions_from_spend
         tmp_path / "chained",
         session_id=SESSION,
         project_id=PROJECT,
-        linked_child_session_ids=[upstream_sess, unverified_sess],
+        linked_child_session_ids=[upstream_sess, unverified_sess, unposted_sess],
     )
-    assert man["linked_child_session_ids"] == [same_proj_child]
-    assert set(man["excluded_child_session_ids"]) == {upstream_sess, unverified_sess}
+    assert man["linked_child_session_ids"] == [same_proj_child, unposted_sess]
+    assert man["excluded_child_session_ids"] == [upstream_sess]
     assert man["child_session_scope_rejections"][upstream_sess] == "predates_parent_session"
-    assert man["child_session_scope_rejections"][unverified_sess] == "get_session_error"
-    assert man["cost_usd"]["this_project_child_sessions"] == pytest.approx(0.75)
-    assert man["cost_usd"]["session_and_this_project"] == pytest.approx(3.90)
-    assert man["cost_usd"]["unposted_child_session_ids"] == []
+    assert man["status_codes"]["child_sessions"][unverified_sess] == 404
+    spend = man["cost_usd"]
+    assert spend["unresolved_child_session_lookups"] == {unverified_sess: "get_session_error"}
+    assert spend["child_usage_status"] == "unknown"
+    assert not spend["child_sessions_usage_complete"]
+    assert spend["this_project_child_sessions"] == pytest.approx(0.75)
+    assert spend["session_and_this_project"] == pytest.approx(3.90)
+    assert spend["unposted_child_session_ids"] == [unposted_sess]
 
 
 def test_harvest_does_not_fetch_foreign_usage_trajectories_when_get_tasks_succeeds(tmp_path):

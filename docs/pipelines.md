@@ -114,7 +114,10 @@ kestrel pipeline validate .kestrel/pipelines/table-profile
 records the changes, and regenerates `README.md` and `SKILL.md` from the manifest, so edits to
 those two files are overwritten. `validate` reports missing files, symlinks and special files,
 files under `files/` that the manifest does not reference, checksum changes since the last pin,
-and entries outside the package layout (warnings; export omits them).
+and entries outside the package layout (warnings; export omits them). It also warns when stage
+instructions name `schema.json` or a file ending in `.schema.json`, `_schema.json`, or
+`-schema.json` that is neither declared as an input under that name nor produced by the stage.
+This filename check does not resolve dynamically constructed names or validate schema contents.
 
 `examples/pipelines/table-profile/` is a two-stage demo made this way, with synthetic data. Its
 `files/scripts/check_profile.py` uses only the Python standard library to check the first
@@ -260,8 +263,12 @@ earlier stage's `handoff.json` (`kestrel.handoff/v1`). The handoff must belong t
 have no pending items, and pin a sha256 that matches the file bytes. The output includes
 `input_checksums` for every attachment.
 
-`KosmosAgentUnderTest.run` uploads those attachments and opens a new session with the prompt;
-an offline test with a fake client checks this after the source directory has been deleted.
+`KosmosAgentUnderTest.run` uploads those attachments and opens a new session with the prompt.
+A matching digest in the prior handoff's `outputs[]` verifies the local bytes but does not make the
+file readable in the new sandbox. Until Edison can reuse a verified storage entry across projects,
+Kestrel uploads declared inputs even when their bytes are unchanged. Only the prior handoff's
+`outputs[]` supplies expected carry-forward digests. Upload progress bars are suppressed when
+stderr is not a terminal.
 `kestrel pipeline run-stage` and `kestrel pipeline run` (and `run_pipeline_stage` /
 `run_pipeline`) execute one or more stages using either an agent executor (including
 `KosmosAgentUnderTest.from_env` with `--job-name`, `--deployment-suffix`, `--api-stage`,
@@ -270,6 +277,28 @@ an offline test with a fake client checks this after the source directory has be
 per-stage USD, tokens, elapsed time, and provenance (`kestrel.pipeline_stage_run/v1`). Live
 Kosmos verification is still pending an approved paid run. Other harnesses (Pi, Claude Code,
 Codex) have no Kestrel stage adapter.
+
+### Probe one Kosmos turn
+
+```bash
+kestrel pipeline probe probe.txt --api-stage dev --job-name JOB \
+  --complete-log-dir NEW_DIR --observation-timeout-s 180 --allow-paid-api
+```
+
+The probe sends one message and does not reply to app gates. The observation timeout starts
+after dispatch and stops local polling only; it does not cap spend or stop the turn. Add
+`--cancel-on-first-child` only with explicit user approval for that invocation: it requests a
+parent interrupt and cancellation of observed in-scope workers when the first project child
+appears. If the threshold is not reached before the probe exits, no stop is requested.
+The legacy `--cancel-when-child` and `--max-children` flags on `kestrel run agent` also require
+explicit user approval because they request the same remote mutations.
+
+The last stdout line is JSON. `posted_usd` is the scoped amount posted so far, a lower bound
+that can be `null` if unavailable. A zero exit with `outcome: "max_children"` means the probe
+reached the cancellation trigger and recorded no request error; `stop_confirmed` remains false
+because the parent interrupt is not verified termination. Local timeout, permission errors,
+and other failures exit nonzero. After an ambiguous send, inspect `NEW_DIR/launch.json` before
+retrying in a new directory.
 
 ### Observe a fresh Kosmos stage
 
@@ -280,13 +309,15 @@ a missing handoff does not establish turn status. A failed or ambiguous dispatch
 retry the launch in a new directory until the prior dispatch is resolved. Kestrel refuses a
 second fresh launch into the same stage log directory.
 
-With `--api-stage dev`, the Kosmos executor uses `EDISON_DEV_API_KEY` when it is set and
-nonempty, and otherwise falls back to `EDISON_PLATFORM_API_KEY`. Other stages use
-`EDISON_PLATFORM_API_KEY`. `provenance.deployment.api_key_env` records the selected variable
-name. Reattachment selects credentials for the stage in the launch receipt.
+With `--api-stage dev`, the Kosmos executor requires `EDISON_DEV_API_KEY` and fails before login
+if it is missing. Other stages use `EDISON_PLATFORM_API_KEY`. Kestrel does not read
+`EDISON_API_KEY`. `provenance.deployment.api_key_env` records the variable name, and reattachment
+selects credentials for the stage in the launch receipt.
 
 `log/monitor.json` records the latest polled message count and scoped worker statuses while
-the stage runs. After a handoff validates, the launcher makes one read-only status and usage
+the stage runs. Use `updated_utc` for the age of the last receipt write, including spend and
+child updates; it does not establish that the remote turn is still active. After a handoff
+validates, the launcher makes one read-only status and usage
 refresh, bounded by five seconds and the remaining observation time. `handoff_settle`
 preserves the observations at validation and after the refresh, including unposted usage and
 whether the refresh completed. `edison_dispatch_status` remains the dispatch response;
@@ -417,6 +448,35 @@ specify `--session-id` and `--project-id` instead of `--state`. Press Ctrl-C to 
 or set `--observation-timeout-s` to end local polling and harvesting on a local deadline for
 that invocation without stopping Edison.
 
+Use `kestrel pipeline run --no-follow-up --handoff-source NAME` for one opening message
+per fresh Kosmos stage. The flag suppresses legacy app-gate replies and overrides handoff nudge
+and review settings. The stage still requires a valid handoff; an invalid handoff does not
+become a completed stage just because the observer exits.
+
+Collect a late handoff without reattaching or sending a message:
+
+```bash
+kestrel kosmos collect --state RUN/extract/log/monitor.json \
+  --dest RECOVERY --allow-paid-api
+```
+
+Collection uses the saved session, project, deployment, and handoff binding. A `launch.json`
+that records the returned session ID and binding also works; for older launches, use
+`monitor.json`. The command makes bounded-scope read requests against Edison, including
+project storage search, and refreshes scoped posted usage. It never dispatches or requests a stop.
+It exits zero only after verifying the handoff and all companion checksums. It writes the
+harvest to `RECOVERY/log`, the frozen handoff to `RECOVERY/handoff`, and the collection receipt
+to `RECOVERY/collection.json`, leaving the original run intact. If verification fails, retry
+with the same destination; no result is published. If it succeeds, retrying with the same
+receipt and destination rechecks the frozen checksums and returns the saved result without
+making new Edison requests.
+
+`observer_exit_reason` records the original local observer outcome. A `verified` handoff does
+not establish that the provider turn ended, so `provider_completion` remains `unknown`.
+`cost_usd.session_and_this_project` is a lower bound. The receipt lists unresolved child-session
+lookups separately from known unposted children and excluded session IDs; a lookup error such
+as HTTP 404 leaves child-session usage incomplete.
+
 Kestrel separates parent interrupts from worker cancellations because live dev probes showed
 that `POST /v0.1/chat/{session_id}/interrupt` does not stop worker trajectories and Edison
 public APIs expose no independent parent execution status, whereas separate `cancel_task`
@@ -443,8 +503,8 @@ forces `stop_confirmed: false`, and preserves historical `cancel_attempts` and `
 Before resuming a stage, let the watcher exit and verify independently that the prior turn and
 its workers are no longer running.
 
-Use the same pinned package, output directory, parameters, runtime inputs, upstream handoffs,
-and `--handoff-source` when recovering. Kestrel checks the saved stage binding and matches
+For offline finalization or same-session continuation, use the same pinned package, output
+directory, parameters, runtime inputs, upstream handoffs, and `--handoff-source`. Kestrel checks the saved stage binding and matches
 `session_id`, `project_id`, and `persona_id` against the harvest. Receipts written before stage
 bindings were added cannot be used for recovery.
 

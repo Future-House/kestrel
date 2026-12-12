@@ -426,12 +426,22 @@ def _handoff(dir_: Path, stage: str, name: str, body: str, *, pending: int = 0) 
 
 
 def test_stage_task_consumes_checksummed_handoff(tmp_path: Path) -> None:
+    from tests.test_kosmos_logs import FakeKosmos, _agent
+
     hand = _handoff(tmp_path / "h", "profile-table", "column_profile.json", '{"n_rows": 5}')
     with pytest.raises(PipelineError, match="handoffs: missing"):
         build_stage_task(DEMO, "write-summary")
     st = build_stage_task(DEMO, "write-summary", handoffs={"profile-table": hand})
     assert [a["name"] for a in st.task.context["attachments"]] == ["column_profile.json"]
     assert st.input_checksums["column_profile.json"] == sha256_file(hand / "column_profile.json")
+    fake = FakeKosmos()
+    aut = _agent(fake, tmp_path, complete_log_dir=tmp_path / "log")
+    with pytest.raises(AgentIncomplete):
+        aut.run(st.task)
+    (uploaded,) = fake.uploads
+    assert Path(uploaded["path"]).read_bytes() == b'{"n_rows": 5}'
+    assert uploaded["name"] == "column_profile.json"
+    assert fake.last_storage_ids == ["ds-1"]
 
     (hand / "column_profile.json").write_text('{"n_rows": 6}', encoding="utf-8")
     with pytest.raises(PipelineError, match="does not match"):
@@ -442,6 +452,31 @@ def test_stage_task_consumes_checksummed_handoff(tmp_path: Path) -> None:
     wrong = _handoff(tmp_path / "w", "other", "column_profile.json", "{}")
     with pytest.raises(PipelineError, match="is for stage"):
         build_stage_task(DEMO, "write-summary", handoffs={"profile-table": wrong})
+
+
+def test_validate_warns_about_schema_names_missing_from_stage_inputs(
+    source: Path, tmp_path: Path,
+) -> None:
+    prompt = source / "run_prompt.md"
+    prompt.write_text(
+        'Study [TRAIT_NAME]. Read `schema.json`, "output-ledger.schema.json", '
+        'and `summary_schema.json`. Write result.json.\n',
+        encoding="utf-8",
+    )
+    mapping = _mapping()
+    mapping.stages[0].runtime_inputs.append("output-ledger.schema.json")
+    pkg = Path(import_pipeline(source, mapping, tmp_path / "o").pipeline_dir)
+    result = CliRunner().invoke(app, ["pipeline", "validate", str(pkg)])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["errors"] == []
+    assert report["warnings"] == [
+        "stage 'extract': instructions reference undeclared schema input 'summary_schema.json'",
+        "stage 'review': instructions reference undeclared schema input "
+        "'output-ledger.schema.json'",
+        "stage 'review': instructions reference undeclared schema input 'schema.json'",
+        "stage 'review': instructions reference undeclared schema input 'summary_schema.json'",
+    ]
 
 
 def test_stage_task_parameters(source: Path, tmp_path: Path) -> None:

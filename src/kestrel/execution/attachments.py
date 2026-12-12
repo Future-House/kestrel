@@ -5,14 +5,20 @@ Paths and display names only — never file bytes in git or prompts.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from kestrel.models import TaskInput
 
 # Stripped from Edison/Kosmos chat text so paths are not stuffed into the model prompt.
 QUERY_CONTEXT_SKIP = frozenset({"attachments", "kestrel_attachments", "data_storage_ids"})
+
+_EDISON_UPLOAD_MODULE = "edison_client.clients.data_storage_methods"
+_EDISON_UPLOAD_LOCK = RLock()
 
 
 def query_context(task: TaskInput) -> dict[str, Any]:
@@ -95,6 +101,23 @@ def data_storage_ids_from_task(task: TaskInput) -> list[str]:
     return out
 
 
+def _store_attachment(fn: Any, **kwargs: Any) -> Any:
+    # The Edison SDK has no progress flag on store_file_content. Scope the override to
+    # its upload progress factory, so warnings and errors still reach stderr.
+    if getattr(fn, "__module__", None) != _EDISON_UPLOAD_MODULE:
+        return fn(**kwargs)
+    sdk = sys.modules[_EDISON_UPLOAD_MODULE]
+    with _EDISON_UPLOAD_LOCK:
+        progress = getattr(sdk, "tqdm", None)
+        if progress is None or (sys.stderr is not None and sys.stderr.isatty()):
+            return fn(**kwargs)
+        sdk.tqdm = partial(progress, disable=True)
+        try:
+            return fn(**kwargs)
+        finally:
+            sdk.tqdm = progress
+
+
 def upload_attachments(
     client: Any,
     project_id: str,
@@ -108,7 +131,7 @@ def upload_attachments(
     for name, path in files:
         if not path.is_file():
             raise FileNotFoundError(f"attachment not found: {path}")
-        result = fn(name=name, file_path=path, project_id=project_id)
+        result = _store_attachment(fn, name=name, file_path=path, project_id=project_id)
         dsid = None
         if result is None:
             pass

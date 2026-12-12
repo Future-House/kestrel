@@ -478,8 +478,16 @@ def _sanitize_service_uri(value: str | None) -> str | None:
     return text.rstrip("/")
 
 
+class EdisonStageKeyError(ValueError):
+    """The selected Edison stage has no configured credential."""
+
+
 def edison_api_key_env(stage: str | None) -> str:
-    if stage and stage.upper() == "DEV" and os.environ.get("EDISON_DEV_API_KEY"):
+    if stage and stage.strip().upper() == "DEV":
+        if not os.environ.get("EDISON_DEV_API_KEY", "").strip():
+            raise EdisonStageKeyError(
+                "Edison stage dev requires EDISON_DEV_API_KEY; no platform-key fallback"
+            )
         return "EDISON_DEV_API_KEY"
     return "EDISON_PLATFORM_API_KEY"
 
@@ -1761,15 +1769,16 @@ class KosmosAgentUnderTest:
     def _save_watchdog_state(self, **fields: Any) -> None:
         if self._watchdog_state and self.complete_log_dir is not None:
             self._watchdog_state.update(fields)
+            now = datetime.now(UTC)
             if self._watchdog_state.get("stage_binding") and self._watchdog_started is not None:
-                now = datetime.now(UTC).isoformat()
                 elapsed = max(0.0, self._monotonic() - self._watchdog_started)
-                self._watchdog_state.update(updated_utc=now, elapsed_s=elapsed,
-                                            monitor_elapsed_s=elapsed)
+                self._watchdog_state.update(elapsed_s=elapsed, monitor_elapsed_s=elapsed)
                 if fields.get("final"):
-                    self._watchdog_state["finished_at"] = now
+                    self._watchdog_state["finished_at"] = now.isoformat()
             self._watchdog_state["turn_spend"] = self._current_turn_spend_summary()
-            write_monitor_state(self.complete_log_dir / MONITOR_STATE_NAME, self._watchdog_state)
+            write_monitor_state(
+                self.complete_log_dir / MONITOR_STATE_NAME, self._watchdog_state, now=now,
+            )
 
     def _scoped_spend(self, usage: Any, kids: list[str]) -> dict[str, Any]:
         return posted_session_and_project_usd(
@@ -1779,6 +1788,7 @@ class KosmosAgentUnderTest:
             child_session_ids=self._linked_child_session_ids,
             child_session_usages=self._child_session_usage,
             child_session_errors=self._child_session_usage_errors,
+            child_session_scope_rejections=self._excluded_child_session_reasons,
         )
 
     def _refresh_usage(
@@ -1815,14 +1825,18 @@ class KosmosAgentUnderTest:
         self._poll_child_session_usage(force_all=force_child_usage)
         spend = self._scoped_spend(response, kids)
         self.last_usage = self._session_chat_snapshot(response, snap, extra, spend)
+        rejections = {
+            cid: reason for cid, reason in self._excluded_child_session_reasons.items()
+            if cid not in spend["unresolved_child_session_lookups"]
+        }
         self._save_watchdog_state(
             spend=spend,
             usage_posted=spend["usage_posted"],
             tokens=spend["tokens"],
             project_child_ids=kids,
             linked_child_session_ids=list(self._linked_child_session_ids),
-            excluded_child_session_ids=sorted(self._excluded_child_session_reasons),
-            child_session_scope_rejections=dict(sorted(self._excluded_child_session_reasons.items())),
+            excluded_child_session_ids=sorted(rejections),
+            child_session_scope_rejections=rejections,
         )
         self._note_children_from_usage(response, kids)
         return response
@@ -1840,6 +1854,7 @@ class KosmosAgentUnderTest:
         extra["this_project_child_usd"] = child_usd
         extra["linked_child_session_ids"] = list(self._linked_child_session_ids)
         extra["unposted_child_session_ids"] = list(spend["unposted_child_session_ids"])
+        extra["unresolved_child_session_lookups"] = spend["unresolved_child_session_lookups"]
         extra["child_sessions_usage_complete"] = spend["child_sessions_usage_complete"]
         extra["posted_usd_is_lower_bound"] = True
         scoped_toks = spend.get("tokens") or {}
@@ -2153,6 +2168,9 @@ class KosmosAgentUnderTest:
         continuation: str | None = None,
         exclude_child_session_ids: Iterable[str] | None = None,
         exclude_project_ids: Iterable[str] | None = None,
+        allow_app_continuation: bool = True,
+        stop_on_sigterm: bool = True,
+        no_follow_up: bool = False,
     ) -> AgentResponse:
         self.last_session_elapsed_s = None
         self.setup_timed_out_before_dispatch = False
@@ -2170,10 +2188,18 @@ class KosmosAgentUnderTest:
             self.complete_log_dir = default_kosmos_log_root() / uuid4().hex[:12]
         dest = self.complete_log_dir
         state_path = dest / MONITOR_STATE_NAME
-        policy = self.handoff_continuation
+        if no_follow_up and (
+            self.required_handoff is None or resume_state is not None
+            or self.cancel_when_child_appears or self.max_children is not None
+        ):
+            raise ValueError("No-follow-up requires a fresh handoff-gated run without child stops")
+        policy = None if no_follow_up else self.handoff_continuation
         if policy is not None and self.required_handoff is None:
             raise ValueError("Handoff-gated continuation requires required_handoff")
-        auto_continue = self.timeout_s is not None and resume_state is None and policy is None
+        auto_continue = (
+            not no_follow_up and allow_app_continuation and self.timeout_s is not None
+            and resume_state is None and policy is None
+        )
         if self.timeout_s is None and self.required_handoff is None:
             raise ValueError("Kosmos execution without an observation timeout requires a handoff")
         segments: list[dict[str, Any]] = []
@@ -2300,9 +2326,20 @@ class KosmosAgentUnderTest:
                 reviews=prior_reviews or None,
                 pending_review_id=prior_pending_review_id,
             )
+        self._watchdog_state.update(
+            no_follow_up=no_follow_up,
+            required_outputs=list(self.required_handoff.names) if self.required_handoff else [],
+            upstream_session_ids=sorted(self._exclude_child_session_ids),
+            upstream_project_ids=sorted(self._exclude_project_ids),
+        )
         if resume_state is not None:
             sent = self._dispatch_continuation(state_path, resume_state, continuation)
         else:
+            write_json(dest / "launch.json", {
+                **self._watchdog_state,
+                "steps": self._launch_steps,
+                "dispatch_attempted": self._dispatch_attempted,
+            })
             self._save_watchdog_state()
         print(f"kosmos session_id={session_id} project_id={project_id} "
               f"state={state_path.resolve()} complete_log={dest.resolve()}", flush=True)
@@ -2380,7 +2417,7 @@ class KosmosAgentUnderTest:
                 last_handoff_result = result
             return result
 
-        bound = self._bind_watchdog_signals()
+        bound = self._bind_watchdog_signals() if stop_on_sigterm else []
         try:
             while deadline is None or self._monotonic() < deadline:
                 self._last_project_tasks_error = None
@@ -2397,6 +2434,10 @@ class KosmosAgentUnderTest:
                         conv = conv_fn(uuid_or_str(session_id), limit=50)
                     except TypeError:
                         conv = conv_fn(uuid_or_str(session_id))
+                    except PermissionError:
+                        if not allow_app_continuation:
+                            raise
+                        conv = None
                     except Exception:
                         conv = None
                 if self._discover_transcript_child_sessions(conv):
@@ -2415,6 +2456,13 @@ class KosmosAgentUnderTest:
                         child_session_statuses=self.child_session_statuses(),
                     )
                 self._apply_structured_send_message_roles(conv)
+                if (
+                    not allow_app_continuation and app_channel_waiting(conv)
+                    and (unrec := _unrecoverable_app_gate_reason(conv)) is not None
+                ):
+                    self._stop_reason = f"handoff_blocked:{unrec}"
+                    self._send_meta["continue_skipped_reason"] = unrec
+                    break
                 if self.required_handoff is None and auto_continue:
                     if (
                         app_channel_waiting(conv)
@@ -2733,6 +2781,7 @@ class KosmosAgentUnderTest:
             self._save_watchdog_state(
                 monitor_status="incomplete",
                 observation_exit_reason="handoff_blocked",
+                stop_reason=self._stop_reason,
                 final=True,
             )
             raise AgentIncomplete(

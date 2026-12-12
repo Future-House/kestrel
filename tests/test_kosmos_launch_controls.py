@@ -7,16 +7,22 @@ from __future__ import annotations
 
 import json
 import signal
+import sys
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from rich.text import Text
 from typer.testing import CliRunner
 
 from kestrel.cli import app
+from kestrel.execution.attachments import upload_attachments
+from kestrel.execution.runner import AgentIncomplete
 from kestrel.integrations.kosmos import KosmosAgentUnderTest
 from kestrel.integrations.kosmos_monitor import MONITOR_STATE_NAME, KosmosMonitor
+from kestrel.models import TaskInput
 from tests.test_kosmos_logs import CHILD, EXTRA, PROJECT, SESSION, DumpNS, FakeKosmos
 from tests.test_pipeline_runner import _FakeKosmosStageClient, _make_package, _stage1_entries
 
@@ -144,6 +150,171 @@ def test_local_observation_timeout_detaches_without_stopping_edison(tmp_path, mo
     assert state["observation_exit_reason"] == "observation_timeout"
     assert state["stop_requested"] is False
     assert state["stop_confirmed"] is False
+
+
+@pytest.mark.parametrize("case", ["denied", "passive", "cancel", "permission", "gate", "launch"])
+def test_pipeline_probe(tmp_path, monkeypatch, case):
+    class ProbeClient(FakeKosmos):
+        def send_chat_message(self, *args, **kwargs):
+            sent = super().send_chat_message(*args, **kwargs)
+            if case == "launch":
+                raise PermissionError("cannot dispatch")
+            return sent
+
+        def get_conversation(self, session_id, limit=50):
+            if case not in {"passive", "gate"}:
+                return super().get_conversation(session_id, limit)
+            text = "PermissionError: cannot create worker" if case == "gate" else "Waiting"
+            return {"messages": [
+                {"role": "assistant", "tool_calls": [{
+                    "id": "gate", "name": "send_message",
+                    "arguments": {"channel": "app", "wait": True, "display_text": text},
+                }]},
+                {"role": "tool", "tool_call_id": "gate", "content": "Message sent."},
+            ]}
+
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            return [] if offset else [{"id": CHILD, "status": "in progress"}]
+
+        def cancel_task(self, task_id=None):
+            self.cancels.append(str(task_id))
+            if case == "permission":
+                raise PermissionError("cannot cancel")
+            self._task_status = ["cancelled"]
+            return True
+
+    fake = ProbeClient()
+
+    def make_agent(**kwargs):
+        assert case != "denied", "constructed an unauthorized client"
+        assert kwargs["api_stage"] == "dev"
+        assert kwargs["job_name"] == "fake-job"
+        return KosmosAgentUnderTest(
+            fake, monotonic=count(step=0.1).__next__, poll_interval_s=0, **kwargs,
+        )
+
+    monkeypatch.setattr(KosmosAgentUnderTest, "from_env", make_agent)
+    prompt = tmp_path / "probe.txt"
+    prompt.write_text("Start a toy worker.", encoding="utf-8")
+    log = tmp_path / "probe"
+    args = [
+        "pipeline", "probe", str(prompt), "--api-stage", "dev", "--job-name", "fake-job",
+        "--complete-log-dir", str(log), "--observation-timeout-s", "1",
+    ]
+    if case != "denied":
+        args.append("--allow-paid-api")
+    if case != "passive":
+        args.append("--cancel-on-first-child")
+    runner = CliRunner()
+    result = runner.invoke(app, args)
+    assert result.exit_code == (0 if case == "cancel" else 1), result.output
+    if case == "denied":
+        assert fake.sends == 0 and not log.exists()
+        return
+    assert fake.sends == 1 and fake.last_message.startswith("Start a toy worker.")
+    cancelled = case in {"cancel", "permission"}
+    assert fake.interrupts == ([SESSION] if cancelled else [])
+    assert fake.cancels == ([CHILD] if cancelled else [])
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert receipt["outcome"] == {
+        "passive": "observation_timeout",
+        "cancel": "max_children",
+        "permission": "permission_error",
+        "gate": "permission_error",
+        "launch": "permission_error",
+    }[case]
+    if case == "launch":
+        assert receipt["posted_usd"] is None and receipt["monitor_path"] is None
+        assert json.loads((log / "launch.json").read_text())["dispatch_attempted"] is True
+    else:
+        state = json.loads((log / MONITOR_STATE_NAME).read_text())
+        assert state["final"] is True
+        assert receipt["posted_usd"] == pytest.approx(0.3)
+        assert receipt["posted_usd"] == state["spend"]["posted_total_usd"]
+        assert receipt["stop_requested"] is cancelled and receipt["stop_confirmed"] is False
+    assert runner.invoke(app, args).exit_code == 1
+    assert fake.sends == 1 and len(fake.cancels) == int(cancelled)
+
+
+def test_standalone_receipt_updates_when_children_and_spend_change(tmp_path, monkeypatch):
+    from kestrel.integrations import kosmos
+
+    clock = _Clock()
+    receipt = tmp_path / MONITOR_STATE_NAME
+    observed = []
+
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now()
+
+    class GrowingClient(FakeKosmos):
+        def get_tasks(self, project_id=None, limit=50, offset=0, **kwargs):
+            if offset:
+                return []
+            rows = [{"id": CHILD, "status": "in progress"}]
+            if observed:
+                rows.append({"id": EXTRA, "status": "in progress"})
+            return rows
+
+        def get_job_event_usage(self, execution_id, execution_type):
+            usage = super().get_job_event_usage(execution_id, execution_type)
+            usage.cost_usd = 0.1 + 0.1 * len(observed)
+            usage.executions[0].cost_usd = usage.cost_usd
+            return usage
+
+    def on_sleep(seconds):
+        observed.append(json.loads(receipt.read_text()))
+        clock.sleep(seconds)
+
+    monkeypatch.setattr(kosmos, "datetime", FakeDateTime)
+    start = clock.now()
+    aut = KosmosAgentUnderTest(
+        GrowingClient(), complete_log_dir=tmp_path, timeout_s=2, poll_interval_s=1,
+        sleep=on_sleep, monotonic=lambda: (clock.now() - start).total_seconds(),
+        usage_post_timeout_s=0,
+    )
+    with pytest.raises(AgentIncomplete, match="remote turn not stopped"):
+        aut.run(TaskInput(task_id="progress", prompt="Check progress."))
+    before, after = observed
+    assert len(before["project_child_ids"]) < len(after["project_child_ids"])
+    assert before["spend"]["posted_total_usd"] < after["spend"]["posted_total_usd"]
+    assert before["updated_utc"] < after["updated_utc"]
+    assert json.loads(receipt.read_text())["final"] is True
+
+
+def test_upload_progress_respects_stderr_and_restores_sdk_after_error(
+    tmp_path, monkeypatch, capsys,
+):
+    sdk = ModuleType("edison_client.clients.data_storage_methods")
+    monkeypatch.setitem(sys.modules, sdk.__name__, sdk)
+
+    def progress(*, disable=False):
+        if disable is not True:
+            print("Uploading", file=sys.stderr)
+
+    def store_file_content(*, name, file_path, project_id):
+        sdk.tqdm()
+        print("upload diagnostic", file=sys.stderr)
+        if name == "fail":
+            raise PermissionError("upload denied")
+        return {"id": "storage-id"}
+
+    sdk.tqdm = progress
+    store_file_content.__module__ = sdk.__name__
+    client = SimpleNamespace(store_file_content=store_file_content)
+    path = tmp_path / "input.txt"
+    path.write_text("input", encoding="utf-8")
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: False)
+    with pytest.raises(PermissionError, match="upload denied"):
+        upload_attachments(client, PROJECT, [("fail", path)])
+    assert capsys.readouterr().err == "upload diagnostic\n"
+    assert sdk.tqdm is progress
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    assert upload_attachments(client, PROJECT, [("input", path)]) == [
+        {"name": "input", "bytes": 5, "data_storage_id": "storage-id"},
+    ]
+    assert capsys.readouterr().err == "Uploading\nupload diagnostic\n"
 
 
 def test_explicit_sigterm_stop_separates_parent_interrupt_from_worker_cancellation(

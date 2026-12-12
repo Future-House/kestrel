@@ -542,6 +542,7 @@ def run_pipeline_stage(
     continuation: str | None = None,
     finalize_state: Path | None = None,
     handoff_continuation: HandoffContinuationPolicy | None = None,
+    no_follow_up: bool = False,
 ) -> StageRunRecord:
     """Execute or recover one stage and write its receipt and verified handoff.
 
@@ -716,6 +717,7 @@ def run_pipeline_stage(
             "this_project_child_usd": spend.get("posted_project_children_usd"),
             "linked_child_session_ids": list(saved.get("linked_child_session_ids") or []),
             "unposted_child_session_ids": list(spend.get("unposted_child_session_ids") or []),
+            "unresolved_child_session_lookups": spend.get("unresolved_child_session_lookups", {}),
             "child_sessions_usage_complete": spend.get("child_sessions_usage_complete", True),
             "posted_usd_is_lower_bound": True,
         }
@@ -853,6 +855,7 @@ def run_pipeline_stage(
                     continuation=continuation,
                     exclude_child_session_ids=upstream_session_ids,
                     exclude_project_ids=upstream_project_ids,
+                    no_follow_up=no_follow_up,
                 )
             else:
                 response = _call_agent(resolved, stage_task)
@@ -1012,6 +1015,7 @@ def run_pipeline(
     max_batch_usd: float | None = None,
     stop_on_incomplete: bool = True,
     run_id: str | None = None,
+    no_follow_up: bool = False,
 ) -> PipelineRunRecord:
     """Run all or a subset of stages in a pipeline package, chaining frozen handoffs.
 
@@ -1132,7 +1136,8 @@ def run_pipeline(
             handoffs=stage_handoffs,
             extra_inputs=s_extra,
             handoff_source_name=h_src,
-            handoff_continuation=h_cont,
+            handoff_continuation=None if no_follow_up else h_cont,
+            no_follow_up=no_follow_up,
             freeze_dir=freeze_root,
             run_id=f"{rid}:{sid}",
         )

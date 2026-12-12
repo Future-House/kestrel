@@ -19,15 +19,21 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from kestrel.api.files import atomic_write_text
-from kestrel.execution.splice_freeze import freeze_verified_stage_handoff, verify_stage_handoff
+from kestrel.execution.splice_freeze import (
+    freeze_verified_stage_handoff,
+    named_bytes,
+    verify_stage_handoff,
+)
 from kestrel.integrations.edison import _status
 from kestrel.integrations.edison_usage import execution_type_arg
 from kestrel.integrations.kosmos_logs import (
     _WORKER_TERMINAL,
     SESSION_USAGE_TYPE,
+    UNRESOLVED_CHILD_SCOPE_REASONS,
     _field,
     _messages,
     _norm_session_id,
@@ -53,6 +59,8 @@ from kestrel.integrations.kosmos_logs import (
 from kestrel.integrations.kosmos_logs import (
     summarize_stop_attempts as summarize_stop_attempts,
 )
+from kestrel.models.handoff import load_handoff
+from kestrel.stages.promote import sha256_file
 
 MONITOR_SCHEMA = "kestrel.kosmos_monitor/v1"
 MONITOR_STATE_NAME = "monitor.json"
@@ -96,7 +104,10 @@ def _row_status(row: Any) -> str:
     return _status(getattr(row, "status", None))
 
 
-def write_monitor_state(path: Path, state: dict[str, Any]) -> None:
+def write_monitor_state(
+    path: Path, state: dict[str, Any], *, now: datetime | None = None,
+) -> None:
+    state["updated_utc"] = _iso(now if now is not None else _utc_now())
     if segments := state.get("segments"):
         segment = segments[-1]
         posted = (state.get("spend") or {}).get("posted_total_usd")
@@ -422,7 +433,12 @@ class KosmosMonitor:
             child_session_ids=self._linked_child_session_ids,
             child_session_usages=self._child_session_usage,
             child_session_errors=self._child_session_usage_errors,
+            child_session_scope_rejections=self._excluded_child_session_reasons,
         )
+        rejections = {
+            cid: reason for cid, reason in self._excluded_child_session_reasons.items()
+            if cid not in spend["unresolved_child_session_lookups"]
+        }
         snapshot.update({
             "usage": usage,
             "conversation": conv,
@@ -434,10 +450,8 @@ class KosmosMonitor:
             "linked_child_session_ids": list(self._linked_child_session_ids),
             "child_session_statuses": dict(self._child_session_statuses),
             "child_session_error": self._child_session_error,
-            "excluded_child_session_ids": sorted(self._excluded_child_session_reasons),
-            "child_session_scope_rejections": dict(
-                sorted(self._excluded_child_session_reasons.items())
-            ),
+            "excluded_child_session_ids": sorted(rejections),
+            "child_session_scope_rejections": rejections,
             "project_task_statuses": statuses,
             "tokens": spend["tokens"],
             "spend": spend,
@@ -603,7 +617,6 @@ class KosmosMonitor:
             "persona_id": self.persona_id,
             "complete_log_dir": str(self.dest.resolve()),
             "polled_at": now_iso,
-            "updated_utc": now_iso,
             "finished_at": now_iso if final else None,
             "wall_started_at": _iso(self.wall_started_at) if self.wall_started_at else None,
             "elapsed_s": total_elapsed_s,
@@ -620,6 +633,8 @@ class KosmosMonitor:
                 else list(self._linked_child_session_ids)
             ),
             "spend": spend,
+            "excluded_child_session_ids": snapshot.get("excluded_child_session_ids", []),
+            "child_session_scope_rejections": snapshot.get("child_session_scope_rejections", {}),
             "usage_posted": spend.get("usage_posted"),
             "posted_usd_is_lower_bound": True,
             "sandbox_claimed": claimed,
@@ -701,7 +716,7 @@ class KosmosMonitor:
             final_tokens=state["tokens"],
             final_captured_at=state["polled_at"],
         )
-        write_monitor_state(self.state_path, state)
+        write_monitor_state(self.state_path, state, now=now)
         self.last_state = state
         return state
 
@@ -827,6 +842,7 @@ class KosmosMonitor:
                         continue
                     if cid not in self._linked_child_session_ids:
                         self._linked_child_session_ids.append(cid)
+                    self._excluded_child_session_reasons.pop(cid, None)
                     self._child_session_statuses[cid] = _row_status(row)
         explicit_handles = extract_child_session_ids(
             conv, session_id=self.session_id, project_id=self.project_id
@@ -908,6 +924,121 @@ class KosmosMonitor:
                 continue
             self._child_session_usage[cid] = resp
             self._child_session_usage_errors.pop(cid, None)
+
+
+def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
+    """Collect a bound handoff once, without running the observer or mutating Edison."""
+    saved = read_monitor_state(state_path)
+    binding = saved.get("stage_binding")
+    source = binding.get("handoff_source_name") if isinstance(binding, dict) else None
+    if not isinstance(source, str) or source in {"", ".", ".."} or Path(source).name != source:
+        raise ValueError("Kosmos receipt has no valid handoff source binding")
+    deployment = saved.get("deployment_provenance")
+    if not isinstance(deployment, dict) or not (deployment.get("api_stage")
+                                                 or deployment.get("api_base_url")):
+        raise ValueError("Kosmos receipt is missing deployment provenance")
+    required = (saved.get("required_outputs") or binding.get("required_outputs")
+                or binding.get("handoff_files") or [])
+    if not isinstance(required, list) or any(not isinstance(n, str) for n in required):
+        raise ValueError("Invalid required outputs in Kosmos receipt")
+    names = {source, *required}
+    # The validator's required_outputs are companions, not the source manifest itself.
+    binding = {**binding, "required_outputs": sorted(names - {source})}
+    dest = dest.resolve()
+    original = saved.get("complete_log_dir")
+    if dest.is_relative_to(state_path.resolve().parent) or (
+        original and dest.is_relative_to(Path(original).resolve())
+    ):
+        raise ValueError("Collection destination must be outside the original log directory")
+    identity = {key: saved[key] for key in ("session_id", "project_id")}
+    if dest.exists():
+        receipt = dest / "collection.json"
+        if not receipt.is_file():
+            raise ValueError(f"Collection destination already exists: {dest}")
+        prior = json.loads(receipt.read_bytes())
+        if (
+            not isinstance(prior, dict) or prior.get("stage_binding") != binding
+            or any(prior.get(k) != v for k, v in identity.items())
+        ):
+            raise ValueError("Existing collection belongs to a different session or stage")
+        path = dest / "handoff" / "handoff.json"
+        if sha256_file(path) != prior.get("handoff_sha256") or any(
+            out.name != Path(out.name).name or out.path != out.name
+            or sha256_file(path.parent / out.name) != out.sha256
+            for out in load_handoff(path).outputs
+        ):
+            raise ValueError("Collected handoff or companion checksum failed verification")
+        return prior
+
+    monitor = KosmosMonitor.from_env(
+        **identity, dest=dest, deployment_provenance=deployment,
+    )
+    previous_rejections = saved.get("child_session_scope_rejections") or {}
+    unresolved = (saved.get("spend") or {}).get("unresolved_child_session_lookups") or {}
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".kestrel-collect-", dir=dest.parent) as temp:
+        staged = Path(temp) / "result"
+        log = staged / "log"
+
+        def harvest() -> dict[str, Any]:
+            return harvest_kosmos_session(
+                monitor.client, log, **identity,
+                persona_id=saved.get("persona_id"), job_name=saved.get("job_name"),
+                run_id=binding.get("run_id"), harvest_mode="slim", signed_url_names=names,
+                linked_child_session_ids={
+                    *(saved.get("linked_child_session_ids") or ()), *unresolved,
+                    *(cid for cid, reason in previous_rejections.items()
+                      if reason in UNRESOLVED_CHILD_SCOPE_REASONS),
+                },
+                exclude_child_session_ids={
+                    *(saved.get("upstream_session_ids") or ()),
+                    *(cid for cid, reason in previous_rejections.items()
+                      if reason not in UNRESOLVED_CHILD_SCOPE_REASONS),
+                },
+                exclude_project_ids=saved.get("upstream_project_ids"),
+            )
+
+        manifest = harvest()
+        initial_names = names.copy()
+        # Legacy receipts have only the source name. Fetch additional declared companions
+        # and let the normal validator select a unique revision by checksum.
+        for body in named_bytes(log, source):
+            try:
+                candidate = json.loads(body)
+            except ValueError:
+                continue
+            outputs = candidate.get("outputs") if isinstance(candidate, dict) else None
+            if isinstance(outputs, list):
+                for row in outputs:
+                    name = row.get("name") if isinstance(row, dict) else None
+                    if (
+                        isinstance(name, str) and name not in {"", ".", ".."}
+                        and Path(name).name == name
+                    ):
+                        names.add(name)
+        if names != initial_names:
+            manifest = harvest()
+        frozen = freeze_verified_stage_handoff(
+            log, staged / "handoff", stage_binding=binding, expected_session_id=saved["session_id"],
+        )
+        result = {
+            **identity,
+            "stage_binding": binding,
+            "observer_exit_reason": saved.get("observation_exit_reason"),
+            "provider_completion": "unknown",
+            "handoff_status": "verified" if frozen["frozen"] else frozen["status"],
+            "handoff_sha256": frozen["handoff_sha256"],
+            "cost_usd": {k: manifest["cost_usd"][k] for k in (
+                "session_and_this_project", "attributed_child_ids", "unposted_child_ids",
+                "unresolved_child_session_lookups", "child_sessions_usage_complete",
+                "child_usage_status", "posted_usd_is_lower_bound",
+            )},
+            "excluded_child_session_ids": manifest["excluded_child_session_ids"],
+        }
+        if frozen["frozen"]:
+            atomic_write_text(staged / "collection.json", json.dumps(result, indent=2) + "\n")
+            staged.rename(dest)
+        return result
 
 
 def _session_tokens(usage: Any) -> dict[str, Any]:

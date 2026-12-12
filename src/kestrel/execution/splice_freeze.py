@@ -491,7 +491,10 @@ def verify_stage_handoff(
         all_matched = True
         for comp_name in companion_names:
             expected_sha = declared.get(comp_name)
-            if not expected_sha:
+            if (
+                not expected_sha or comp_name in {".", ".."}
+                or Path(comp_name).name != comp_name
+            ):
                 all_matched = False
                 break
             found_digest: str | None = None

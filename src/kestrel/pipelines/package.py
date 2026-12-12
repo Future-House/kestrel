@@ -56,6 +56,7 @@ PACKAGE_DOCS = (README_NAME, SKILL_NAME)
 PIPELINE_ID = re.compile(r"^(?=.{1,64}$)[a-z0-9]+(-[a-z0-9]+)*$")
 PARAM_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
+SCHEMA_FILENAME = re.compile(r"(?<![\w.*-])(?:[\w.-]+[._-])?schema\.json(?![\w-]|\.[\w])")
 
 # Matched case-insensitively against each path segment. Never copied, even when mapped.
 SECRET_PATTERNS = (
@@ -610,6 +611,22 @@ def validate_package(pkg: Path, *, check_pins: bool = True) -> ValidationReport:
             rep.modified_since_source.append(rel)
     for rel in sorted(on_disk - expected):
         rep.errors.append(f"undeclared file: {FILES_DIR}/{rel}")
+    for stage in manifest.stages:
+        attached = {item.name for item in (*stage.inputs, *stage.consumes)} | set(
+            stage.runtime_inputs
+        )
+        mentioned: set[str] = set()
+        for rel in stage.instructions:
+            if rel in on_disk:
+                try:
+                    text = (pkg / FILES_DIR / rel).read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                mentioned.update(SCHEMA_FILENAME.findall(text))
+        for name in sorted(mentioned - attached - set(stage.produces)):
+            rep.warnings.append(
+                f"stage {stage.stage_id!r}: instructions reference undeclared schema input {name!r}"
+            )
     known = set(PACKAGE_DOCS) | {f"{META_DIR}/{MANIFEST_NAME}", f"{META_DIR}/{PROVENANCE_NAME}"}
     for rel in files:
         if rel not in known and not rel.startswith(FILES_DIR + "/"):
