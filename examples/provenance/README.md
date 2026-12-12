@@ -10,9 +10,11 @@ Each destination must be new. Remove or rename the example's `.kestrel/provenanc
 
 ```python
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from kestrel.integrations.pi_session import read_pi_session
+from kestrel.models.evidence import EvidenceRef
 from kestrel.reports.provenance import (
     ResearchNote,
     build_research_record,
@@ -32,7 +34,9 @@ source = demo / "synthetic-session.jsonl"
 entries = [
     {"type": "session", "version": 3, "id": "synthetic-provenance-demo"},
     {"type": "message", "id": "assistant", "message": {
-        "role": "assistant", "content": "Synthetic audit demonstration.",
+        "role": "assistant", "content": [
+            {"type": "toolCall", "name": "synthetic-audit", "id": "call-1"},
+        ],
         "usage": {"totalTokens": 12},
     }},
     {"type": "message", "id": "tool", "parentId": "assistant", "message": {
@@ -52,16 +56,27 @@ notes = [ResearchNote(
     text="The bundled quotation check does not establish source authority or entailment.",
     observation_refs=[observation_ref(session.session_id, "verification")],
 )]
+for name, path, feature in (
+    ("Quotation audit", "citation.json", "source-text-comparison"),
+    ("Split audit", "splits.json", "split-membership-comparison"),
+):
+    notes.append(ResearchNote(
+        id=path, kind="design", origin="human_annotation", text=name,
+        method="synthetic-audit-codebook/v1",
+        functional_features=["manifest-driven", feature],
+        observation_refs=[observation_ref(session.session_id, "verification")],
+        evidence=[EvidenceRef(uri=path, sha256="sha256:" + sha256((root / path).read_bytes()).hexdigest())],
+    ))
 write_research_export([session], demo / "publication")
 write_research_export(
-    [session], demo / "private", notes=notes, private=True,
+    [session], demo / "private", notes=notes, private=True, trajectory_html=True,
     artifact_root=root, preserve_paths=["source.txt", "citation.json", "splits.json"],
 )
 retained = json.loads((demo / "private/research.json").read_text())
 assert reproduce_research_record(retained) == build_research_record([session], notes=notes)
 ```
 
-Inspect `.kestrel/provenance-demo/private/research.json` for exact observation references, linked findings, protocol identity and hash, evidence states and hashes, the explicitly attributed annotation, and resource coverage. The preserved files under `private/artifacts/` are the exact assessed versions. `publication/methods.md` is a methods disclosure draft; `publication/summary.csv` is a supplementary table, and `publication/publication.json` contains the per-session accounting summary. `manifest.json` pins the exported file bytes, excluding itself.
+Open `.kestrel/provenance-demo/private/trajectory.html` to follow the synthetic call, result, and verification. The two design notes share one of three feature labels, so the comparison plots an overlap of one third. Inspect `.kestrel/provenance-demo/private/research.json` for exact observation references, linked findings, protocol identity and hash, evidence states and hashes, the explicitly attributed annotation, and resource coverage. The preserved files under `private/artifacts/` are the exact assessed versions. `publication/methods.md` is a methods disclosure draft; `publication/summary.csv` is a supplementary table, and `publication/publication.json` contains the per-session accounting summary. `manifest.json` pins the exported file bytes, excluding itself.
 
 The example uses synthetic inputs and demonstrates the export format, not scientific validity or capture completeness.
 
@@ -73,7 +88,9 @@ The example uses synthetic inputs and demonstrates the export format, not scient
 2. The structured projection retains common observations and their original provenance labels, verification findings, protocol ID/version/hash, evidence paths/states/hashes, and caller-supplied scientific notes. A finding reference names its observation and finding index. Native observation IDs are scoped to their source session; matching bare IDs or timestamps never joins sessions.
 3. Derived summaries cite their supporting observation references and the accounting method. `reproduce_research_record(json.loads(...))` rebuilds the projection from retained structured observations and notes, without trusting stored totals or reopening raw logs. This is reconstruction of the projection, not authentication of its contents.
 
-`ResearchNote` supports objectives, hypotheses, designs, outcomes, decisions, negative results, interventions, uncertainties, and protocol deviations. Notes are supplied by the caller; they are never inferred from agent messages. `origin` distinguishes `human_annotation`, `agent_reported`, and `model_assisted`; the last requires a declared `method`. `revises` references an earlier supplied note. `observation_refs` must resolve within the selected sessions. Optional `EvidenceRef` values point to externally retained immutable evidence without fetching it or attesting its contents. An empty evidence list explicitly permits an unsupported annotation; it does not turn it into a verified fact.
+`ResearchNote` supports objectives, hypotheses, designs, outcomes, decisions, negative results, interventions, uncertainties, and protocol deviations. Notes are supplied by the caller; they are never inferred from agent messages. `origin` distinguishes `human_annotation`, `agent_reported`, and `model_assisted`; the last requires a declared `method`. `revises` references an earlier supplied note. `observation_refs` must resolve within the selected sessions. `EvidenceRef` values point to immutable evidence without fetching it or attesting its contents. An empty evidence list explicitly permits an unsupported annotation; it does not turn it into a verified fact.
+
+A design can supply `functional_features`, a nonempty list of unique, case-sensitive labels. A coded design requires a `method` identifying the task and versioned codebook, at least one observation reference, and at least one evidence reference. The HTML report compares only notes with the same `method`. Omit features for an uncoded design, or attach an uncertainty note where the code is ambiguous. Notes are retained verbatim as scientific assertions; the report neither resolves methodological differences nor chooses which revision to use.
 
 Persist notes through the consuming application's existing records. This module does not maintain a scientific state database or infer rationale, causality, lifecycle completion, human contributions, or hidden reasoning.
 
@@ -97,7 +114,7 @@ Export uses the existing staged-directory helper and a final rename. Ordinary ex
 
 ## Export interfaces
 
-Use `kestrel report` for a CLI export. Use `write_research_export()` in Python to attach notes or preserve selected artifact bytes. The private and aggregate JSON projections are versioned as `kestrel.research_record/v1` and `kestrel.research_publication/v1`, respectively.
+Use `kestrel report` for a CLI export. Use `--private --notes` or the Python `notes` argument to attach annotations. Use `write_research_export()` in Python to preserve selected artifact bytes. The private and aggregate JSON projections are versioned as `kestrel.research_record/v1` and `kestrel.research_publication/v1`, respectively.
 
 ## Retaining and sharing trace text
 

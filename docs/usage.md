@@ -77,9 +77,24 @@ Complete totals require explicit token counts for all captured assistant message
 
 The reader covers all branches saved in a Pi v3 file. By default, even `--private` includes paths, findings, and recorded model and tool labels without copying raw messages or tool payloads. Observations link to source line numbers and digests, and the source-prefix digest covers complete lines only. Re-run after an unterminated final line finishes; a malformed complete line is rejected. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
 
+### Inspect a private trajectory
+
+```sh
+kestrel report --private --trajectory-html \
+  --out .kestrel/exports/trajectory-1 "$SESSION"
+```
+
+Open `trajectory.html` locally. The report works with the existing saved-session adapters for Pi, Claude Code, Gemini CLI, Codex, and OpenCode. Use the same format flags as for `report`. Select a recorded parent or matching tool call to jump to its activity, and use `research.json` to resolve exact source records and full verification findings. The timeline follows saved observation order and shows recorded timestamps when available. Pi assistant rows include saved call IDs and names; a tool named `subagent` records a dispatch request, but does not establish a child session or its work. No parallelism, idle time, durations, or cross-session ancestry are inferred from timestamps.
+
+Each session retains its existing assistant token coverage, cost subtotals by basis, and Kestrel audit and probe times. Tool counts describe saved results, including unknown outcomes; they are not counts of unique attempts. Shared history is not summed across sessions. The report runs after capture and does not register a hook, call a model, or change agent execution.
+
+Use `--notes notes.json` with `--private` to attach a JSON array of [`ResearchNote` objects](../examples/provenance/README.md#scientific-records-and-evidence). For comparisons, supply linked design notes with `functional_features` and a common task and codebook ID in `method`. The report plots the fraction of feature labels shared for each pair: the size of the intersection divided by the size of the union. Different codebooks and uncoded notes are not compared. This retrospective comparison is a diagnostic of caller-supplied labels, not basin detection or a scientific score. See the [evaluation protocol](trajectory-study.md) for proposed validation.
+
+The HTML is standalone and checksummed, and it does not load external resources. It includes notes, tool labels, and evidence paths and hashes, so keep it under the same privacy policy as `research.json`. It does not include raw message or reasoning blocks, tool payloads, or artifact bytes. Export selected trace text separately.
+
 ### Retain selected Pi message text
 
-Install and use Kestrel as usual to leave trace retention off. To authorize local retention, select one native Pi v3 file (including from Pi ACP), its exact project directory, and the message roles you want to keep. Add `--trace-role assistant` separately to retain assistant text and the corresponding tool-call IDs and names. Preview shows the source, native session ID, roles, counts, and proposed destination without showing message bodies or writing files.
+Install and use Kestrel as usual to leave trace retention off. To authorize local retention, select one native Pi v3 file (including from Pi ACP), its exact project directory, and the message roles you want to keep. Add `--trace-role assistant` separately to retain assistant text and the native block indexes for assistant tool calls. Preview shows the source, native session ID, roles, counts, and proposed destination without showing message bodies or writing files.
 
 ```sh
 kestrel report --private --trace-project "$PROJECT" --trace-role user \
@@ -88,7 +103,7 @@ kestrel report --private --trace-project "$PROJECT" --trace-role user \
   --out "$PRIVATE_DIR/revision-1" "$SESSION"
 ```
 
-A trace report includes `trace.json` alongside `research.json`, both pinned by `manifest.json`. It omits tool arguments and results, images, reasoning blocks, compaction summaries, and raw error payloads. Findings and recorded failure flags remain in `research.json`. Ordinary reports for Pi, Claude Code, Gemini CLI, Codex, and OpenCode are unchanged. See [provenance exports](../examples/provenance/README.md#retaining-and-sharing-trace-text) for the schema, externally scheduled snapshots, and a reviewed HTTPS handoff.
+A trace report includes `trace.json` alongside `research.json`, both pinned by `manifest.json`. It omits tool arguments and results, images, reasoning blocks, compaction summaries, and raw error payloads. Findings and recorded failure flags remain in `research.json`. Ordinary reports do not retain these text blocks. See [provenance exports](../examples/provenance/README.md#retaining-and-sharing-trace-text) for the schema, externally scheduled snapshots, and a reviewed HTTPS handoff.
 
 ### Claude Code and Gemini CLI session import
 

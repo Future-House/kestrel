@@ -24,7 +24,7 @@ kestrel findings /path/to/pi-session.jsonl
 kestrel report --out .kestrel/exports/revision-1 /path/to/pi-session.jsonl
 ```
 
-Usage separates captured token counts, missing measurements, and cost estimates. Reports include per-session summaries, a checksummed manifest, and a draft methods disclosure. `findings` reads audits retained during a session; use `kestrel audit` for a retrospective check of local artifacts. `report --private` also includes linked observations and individual findings. Use controlled storage and review exports before sharing.
+Usage separates captured token counts, missing measurements, and cost estimates. Reports include per-session summaries, a checksummed manifest, and a draft methods disclosure. `findings` reads audits retained during a session; use `kestrel audit` for a retrospective check of local artifacts. `report --private` also includes linked observations and individual findings. Add `--trajectory-html` for a [local activity, evidence, and approach view](docs/usage.md#inspect-a-private-trajectory). Use controlled storage and review exports before sharing.
 
 | Harness | Saved sessions | Optional runtime coverage |
 | --- | --- | --- |

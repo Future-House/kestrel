@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from pydantic import TypeAdapter, ValidationError
 
 from kestrel.integrations.session_inputs import (
     ClaudeInput,
@@ -14,7 +15,7 @@ from kestrel.integrations.session_inputs import (
     OpenCodeInput,
     read_saved_sessions,
 )
-from kestrel.reports.provenance import build_research_record, write_research_export
+from kestrel.reports.provenance import ResearchNote, build_research_record, write_research_export
 from kestrel.verification.trajectory import read_pi_trajectory
 
 Sessions = Annotated[
@@ -80,9 +81,18 @@ def report_command(
     preview: Annotated[
         bool, typer.Option(help="Show trace scope without writing content.")
     ] = False,
+    trajectory_html: Annotated[
+        bool,
+        typer.Option(help="Include a standalone activity and evidence view in a private export."),
+    ] = False,
+    notes: Annotated[
+        Path | None, typer.Option(help="Local JSON array of scientific notes for a private export.")
+    ] = None,
 ) -> None:
     """Export recorded research and a methods disclosure draft for review."""
     try:
+        if (trajectory_html or notes is not None) and not private:
+            raise ValueError("--trajectory-html and --notes require --private")
         if (
             trace_role
             or trace_project is not None
@@ -90,6 +100,10 @@ def report_command(
             or archive
             or preview
         ):
+            if trajectory_html or notes is not None:
+                raise ValueError(
+                    "export retained trace text separately from trajectory HTML and notes"
+                )
             if (
                 not private
                 or not trace_role
@@ -120,7 +134,19 @@ def report_command(
         selected = read_saved_sessions(
             sessions, claude=claude, codex=codex, gemini=gemini, opencode=opencode, separate=True
         )
-        write_research_export(selected, out, private=private)
+        try:
+            annotations = (
+                TypeAdapter(list[ResearchNote]).validate_json(notes.read_bytes())
+                if notes is not None
+                else []
+            )
+        except ValidationError as exc:
+            raise ValueError(
+                "invalid notes JSON; expected an array of ResearchNote objects"
+            ) from exc
+        write_research_export(
+            selected, out, private=private, notes=annotations, trajectory_html=trajectory_html
+        )
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(out)

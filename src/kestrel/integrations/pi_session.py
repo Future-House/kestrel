@@ -13,7 +13,7 @@ from typing import BinaryIO
 
 from pydantic import ValidationError
 
-from kestrel.models.observation import Observation, ObservedSession, RecordRef
+from kestrel.models.observation import Observation, ObservedSession, RecordedToolCall, RecordRef
 from kestrel.models.usage import (
     Completeness,
     CostAmount,
@@ -131,6 +131,15 @@ def _observe(entry: dict, ref: RecordRef, kind: str, session_id: str) -> Observa
             obs.kind = "assistant"
             obs.usage = _assistant_usage(message, obs.id, session_id)
             obs.thinking_level = _text(message.get("thinkingLevel"))
+            content = message.get("content")
+            if isinstance(content, list):
+                obs.tool_calls = [
+                    RecordedToolCall(id=call_id, name=name)
+                    for item in content
+                    if (block := _object(item)).get("type") == "toolCall"
+                    and (call_id := _text(block.get("id")))
+                    and (name := _text(block.get("name")))
+                ] or None
             reason = _text(message.get("stopReason"))
             obs.failed = reason in ("error", "aborted") if reason else None
         elif role == "toolResult":

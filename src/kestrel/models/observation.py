@@ -13,6 +13,11 @@ class RecordRef(StrictModel):
     sha256: str
 
 
+class RecordedToolCall(StrictModel):
+    id: str
+    name: str
+
+
 class Observation(StrictModel):
     id: str
     parent_id: str | None
@@ -22,6 +27,7 @@ class Observation(StrictModel):
     recorded_at: str | None = None
     usage: UsageSnapshot | None = None
     thinking_level: str | None = None
+    tool_calls: list[RecordedToolCall] | None = None
     tool_name: str | None = None
     tool_call_id: str | None = None
     tool_result_id: str | None = None

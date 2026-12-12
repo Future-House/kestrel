@@ -13,10 +13,10 @@ import stat
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote
 
-from pydantic import Field
+from pydantic import Field, StringConstraints, model_validator
 
 from kestrel.models.common import StrictModel
 from kestrel.models.evidence import EvidenceRef
@@ -60,6 +60,24 @@ class ResearchNote(StrictModel):
     evidence: list[EvidenceRef] = Field(default_factory=list)
     revises: str | None = None
     method: str | None = None
+    functional_features: (
+        list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] | None
+    ) = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _coded_approach(self) -> ResearchNote:
+        if self.functional_features is not None:
+            if (
+                self.kind != "design"
+                or not self.method
+                or not self.method.strip()
+                or not self.observation_refs
+                or not self.evidence
+            ):
+                raise ValueError("coded designs require a method, observations, and evidence")
+            if len(set(self.functional_features)) != len(self.functional_features):
+                raise ValueError("duplicate functional feature")
+        return self
 
 
 def observation_ref(
@@ -114,7 +132,14 @@ def build_research_record(
                 raise ValueError("expected deduplicated common observations")
             seen[ref] = obs
             refs.append(ref)
-            observations.append({"ref": ref, **obs.model_dump(mode="json")})
+            observations.append(
+                {
+                    "ref": ref,
+                    **obs.model_dump(
+                        mode="json", exclude={"tool_calls"} if obs.tool_calls is None else None
+                    ),
+                }
+            )
             if obs.audit is None:
                 continue
             audit = obs.audit
@@ -172,7 +197,13 @@ def build_research_record(
         "sources": sources,
         "observations": observations,
         "findings": findings,
-        "notes": [note.model_dump(mode="json") for note in notes],
+        "notes": [
+            note.model_dump(
+                mode="json",
+                exclude={"functional_features"} if note.functional_features is None else None,
+            )
+            for note in notes
+        ],
         "summaries": summaries,
         "limitations": limitations,
     }
@@ -323,6 +354,7 @@ def write_research_export(
     preserve_paths: Sequence[str] = (),
     max_artifact_bytes: int = 1_048_576,
     trace: dict | None = None,
+    trajectory_html: bool = False,
 ) -> Path:
     """Atomically publish a new local directory; never overwrite or upload.
 
@@ -330,8 +362,8 @@ def write_research_export(
     caller annotations and optionally allowlisted artifact bytes or selected trace text.
     No raw log is copied. Use a controlled, gitignored destination.
     """
-    if (preserve_paths or trace is not None) and not private:
-        raise ValueError("artifact or trace retention requires private=True")
+    if (preserve_paths or trace is not None or trajectory_html) and not private:
+        raise ValueError("artifact, trace, or trajectory output requires private=True")
     sessions = _sessions(sessions)
     record = build_research_record(sessions, notes=notes)
     with _new_directory(destination) as out:
@@ -402,6 +434,10 @@ def write_research_export(
                 json.dumps(record, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+        if trajectory_html:
+            from kestrel.reports.trajectory_html import render_trajectory_html
+
+            (out / "trajectory.html").write_text(render_trajectory_html(record), encoding="utf-8")
         if trace is not None:
             (out / "trace.json").write_text(
                 json.dumps(trace, indent=2, sort_keys=True) + "\n", encoding="utf-8"
