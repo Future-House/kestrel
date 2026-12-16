@@ -194,8 +194,11 @@ def start(
                 f"Work with the scientist to draft {project.name} using the "
                 "kestrel.verification_project/v1 schema. Propose an objective, requirements, "
                 "evidence roles and workspace paths, and acceptance criteria. Encode criteria in "
-                "each obligation and choose a versioned verifier. Present the draft for the "
-                "scientist to review and approve separately. The manifest schema is "
+                "each obligation and choose a versioned verifier. Each requirement's "
+                "applies_to value must match a subject kind, and each subject kind must "
+                "have a requirement. Check that `kestrel run status` prints the draft digests "
+                "before presenting it to the scientist for separate approval. "
+                "The manifest schema is "
                 + json.dumps(Project.model_json_schema())
                 + "\n\n"
                 + prompt
