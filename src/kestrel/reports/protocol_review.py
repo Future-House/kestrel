@@ -28,6 +28,7 @@ class Entry(StrictModel):
 class Worker(StrictModel):
     parent: Entry
     child_session_id: str
+    label: str | None = Field(default=None, min_length=1)
 
 
 class Handoff(StrictModel):

@@ -61,6 +61,8 @@ function statusName(value) {
 }
 function workerName(id) {
   if (!id) return "Pi session";
+  const label = workers.get(id)?.label;
+  if (label) return label;
   if (!/^[a-f0-9-]{30,}$/i.test(id)) return id;
   const stage = index.stages[stageBySession.get(id)];
   const isLead = session => !workers.has(session) &&
@@ -89,7 +91,6 @@ function checkCounts(entries) {
 }
 function workerHealth(id) {
   const trace = sessions.get(id);
-  if (!trace) return {text: "Trace not supplied", style: "muted"};
   const {failures, rechecks} = checkCounts(trace);
   if (failures) return {text: failures + (failures === 1 ? " failure" : " failures"), style: "failed"};
   if (rechecks) return {text: rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"), style: "passed"};
@@ -195,12 +196,13 @@ function runNodes(id) {
 }
 
 function workerNodes(stage) {
-  return stage.sessions.map(id => {
+  const recorded = new Set(stage.sessions.filter(id => sessions.has(id)));
+  return [...recorded].map(id => {
     const worker = workers.get(id);
     const parent = worker?.parent.session_id;
     const health = workerHealth(id);
     return {
-      key: id, parent: stage.sessions.includes(parent) ? parent : null,
+      key: id, parent: recorded.has(parent) ? parent : null,
       ref: "worker/" + id, source: "worker/" + id, title: workerName(id),
       detail: health.text, style: health.style,
     };
@@ -291,8 +293,9 @@ function renderStageControls() {
     target.append(el("strong", stage.name));
   }
   const counts = [];
-  if (stage.sessions.length > 1) counts.push(stage.sessions.length + " sessions");
-  if (absent) counts.push(absent + (absent === 1 ? " trace not supplied" : " traces not supplied"));
+  const available = stage.sessions.length - absent;
+  if (stage.sessions.length > 1) counts.push(available + (available === 1 ? " trace" : " traces"));
+  if (absent) counts.push(absent + (absent === 1 ? " worker listed without a trace" : " workers listed without traces"));
   if (failures) counts.push(failures + (failures === 1 ? " failure" : " failures"));
   if (rechecks) counts.push(rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"));
   if (unavailable) counts.push(unavailable + (unavailable === 1 ? " audit unavailable" : " audits unavailable"));
@@ -493,9 +496,12 @@ function select() {
   } else if (obs) showObservation(target, obs);
   else if (requestedWorker && stageBySession.has(requestedWorker)) {
     target.append(el("h2", workerName(requestedWorker)));
-    const health = workerHealth(requestedWorker);
-    paragraph(target, health.text, health.style);
-    if (!sessions.has(requestedWorker)) paragraph(target, "The stage records this worker. Its Pi session was not included.", "muted");
+    if (sessions.has(requestedWorker)) {
+      const health = workerHealth(requestedWorker);
+      paragraph(target, health.text, health.style);
+    } else {
+      paragraph(target, "Listed in the stage index. This export contains no session record for this worker.", "muted");
+    }
     const worker = workers.get(requestedWorker);
     if (worker) appendLink(target, entryRef(worker.parent), "Recorded parent event");
     const handoffs = index.handoffs.filter(h => [h.sender.session_id, h.receiver.session_id].includes(requestedWorker));
