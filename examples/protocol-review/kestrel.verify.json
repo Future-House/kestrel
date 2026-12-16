@@ -1,0 +1,19 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Separate synthetic calibration records into their assigned development and confirmation cohorts before summarizing measurements.",
+  "protocol": {
+    "id": "synthetic-calibration-split",
+    "version": 1,
+    "requirements": [
+      {
+        "id": "cohort-disjointness",
+        "applies_to": "evaluation",
+        "obligation": "No exact specimen ID may occur in both declared cohorts.",
+        "verifier": "split_disjoint/v1"
+      }
+    ]
+  },
+  "subjects": [
+    {"id": "calibration-cohorts", "kind": "evaluation", "evidence": {"splits": "splits.json"}}
+  ]
+}

@@ -44,6 +44,9 @@ class Protocol(StrictModel):
     version: Annotated[int, Field(strict=True, ge=1)]
     requirements: Annotated[list[Requirement], Field(min_length=1)]
 
+    def digest(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
     @model_validator(mode="after")
     def unique_requirements(self) -> Protocol:
         if len({r.id for r in self.requirements}) != len(self.requirements):
@@ -221,7 +224,7 @@ def audit(
         objective=project.objective,
         protocol_id=project.protocol.id,
         protocol_version=project.protocol.version,
-        protocol_sha256=hashlib.sha256(project.protocol.model_dump_json().encode()).hexdigest(),
+        protocol_sha256=project.protocol.digest(),
         changed_path=changed.relative_to(root).as_posix() if changed is not None else None,
         findings=findings,
         elapsed_seconds=time.perf_counter() - start,

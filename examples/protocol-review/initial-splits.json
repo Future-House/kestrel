@@ -1,0 +1,4 @@
+{
+  "development": ["C01", "C02", "C03", "C04"],
+  "confirmation": ["C04", "C05", "C06", "C07", "C08"]
+}

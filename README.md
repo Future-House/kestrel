@@ -43,3 +43,6 @@ Use [pipeline packages](docs/pipelines.md) to version stages and ordinary input 
 See [scientific verification examples](examples/scientific_verification), [provenance exports](examples/provenance), and [measurement limits](docs/usage.md#measurement-coverage-and-limits).
 
 Kestrel is distributed under the [Apache 2.0 license](LICENSE).
+
+For project startup, scientist approval, Pi confirmation, and private browser review,
+see the [protocol review workflow](examples/protocol-review/README.md).
