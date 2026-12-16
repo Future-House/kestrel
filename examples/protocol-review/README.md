@@ -40,7 +40,8 @@ For multiple workers, supply each saved Pi session with `--session` and pass a t
 index with `--layout`. The index uses `stages` entries with `name` and `sessions`.
 `workers` entries carry `parent`, `child_session_id`, and an optional `label`. A `parent`
 identifies a `session_id` and `observation_id`. The stage counts listed workers without a
-supplied session. The tree shows worker branches backed by a supplied session. `handoffs` entries carry `sender` and `receiver` references
+supplied session. Select a worker card to expand or collapse its recorded steps in the same
+tree. Multiple workers can stay expanded while you inspect a step. `handoffs` entries carry `sender` and `receiver` references
 in that form, plus the shared `artifact`. The reviewer can inspect those
 assertions and their underlying records. Pi's native entry IDs and parent IDs supply the
 within-session tree. Kestrel findings and results reported by the agent appear separately.

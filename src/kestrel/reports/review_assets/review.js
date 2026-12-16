@@ -17,7 +17,8 @@ const entryRef = entry => sessions.get(entry.session_id)?.find(obs => obs.id ===
 const findingsByEvent = new Map();
 const toolTargets = new Map();
 let stageIndex = 0;
-let sessionId;
+const expandedWorkers = new Set();
+let treeSelection = {};
 
 for (const entries of sessions.values()) {
   const results = new Map(entries.filter(obs => obs.kind === "tool_result").map(obs => [obs.id, obs.ref]));
@@ -197,16 +198,49 @@ function runNodes(id) {
 
 function workerNodes(stage) {
   const recorded = new Set(stage.sessions.filter(id => sessions.has(id)));
-  return [...recorded].map(id => {
+  const workerKey = id => "worker/" + id;
+  const stepKey = (id, key) => JSON.stringify([id, key]);
+  const paths = new Map([...recorded].map(id => [id, runNodes(id)]));
+  const result = [];
+  for (const [id, path] of paths) {
     const worker = workers.get(id);
-    const parent = worker?.parent.session_id;
+    const parentId = worker?.parent.session_id;
+    let parent = recorded.has(parentId) ? workerKey(parentId) : null;
+    if (parent && expandedWorkers.has(parentId)) {
+      const dispatch = paths.get(parentId).find(step => step.key === worker.parent.observation_id);
+      if (dispatch) parent = stepKey(parentId, dispatch.key);
+    }
     const health = workerHealth(id);
-    return {
-      key: id, parent: recorded.has(parent) ? parent : null,
-      ref: "worker/" + id, source: "worker/" + id, title: workerName(id),
+    result.push({
+      key: workerKey(id), parent, branch: path.length ? id : undefined,
+      ref: workerKey(id), source: workerKey(id), title: workerName(id),
       detail: health.text, style: health.style,
-    };
-  });
+    });
+    if (!expandedWorkers.has(id)) continue;
+    for (const step of path) {
+      result.push({
+        ...step, key: stepKey(id, step.key),
+        parent: step.parent ? stepKey(id, step.parent) : workerKey(id),
+      });
+    }
+  }
+  return result;
+}
+
+function renderTree() {
+  const stage = index.stages[stageIndex];
+  const nodes = stage?.sessions.length === 1 ? runNodes(stage.sessions[0]) :
+    stage ? workerNodes(stage) : [];
+  drawTree(nodes, treeSelection);
+}
+
+function toggleWorker(id) {
+  if (expandedWorkers.has(id)) expandedWorkers.delete(id);
+  else expandedWorkers.add(id);
+  renderTree();
+  const toggle = [...byId("canvas").querySelectorAll("button[data-worker]")]
+    .find(button => button.dataset.worker === id);
+  toggle?.focus({preventScroll: true});
 }
 
 function svgEl(tag, attributes) {
@@ -214,7 +248,7 @@ function svgEl(tag, attributes) {
   for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
   return element;
 }
-function drawTree(nodes, selected, source) {
+function drawTree(nodes, {ref, source, worker}) {
   const target = byId("canvas");
   target.replaceChildren();
   if (!nodes.length) {
@@ -240,8 +274,9 @@ function drawTree(nodes, selected, source) {
     "aria-label": "Recorded branches",
   });
   const active = new Set();
-  for (let point = points.find(p => p.data.ref === selected || p.data.source === source);
-    point?.parent; point = point.parent) active.add(point.data.key);
+  const selected = points.find(p => p.data.ref === ref || p.data.source === source) ||
+    points.find(p => p.data.branch && p.data.branch === worker);
+  for (let point = selected; point?.parent; point = point.parent) active.add(point.data.key);
   for (const edge of root.links().filter(edge => edge.source !== root)) {
     const top = y(edge.source) + height, bottom = y(edge.target), middle = (top + bottom) / 2;
     svg.append(svgEl("path", {
@@ -252,12 +287,23 @@ function drawTree(nodes, selected, source) {
   for (const point of points) {
     const data = point.data;
     const frame = svgEl("foreignObject", {x: x(point) - width / 2, y: y(point), width, height});
-    const a = link(data.ref, undefined, active.has(data.key) ? "step active" : "step");
-    a.title = data.title;
-    a.setAttribute("aria-current", String(data.ref === selected || data.source === source));
-    a.append(el("strong", data.title));
-    if (data.detail) a.append(el("small", data.detail, data.style));
-    frame.append(a);
+    const style = active.has(data.key) ? "step active" : "step";
+    const control = data.branch ? el("button", undefined, style) : link(data.ref, undefined, style);
+    control.title = data.title;
+    if (point === selected) control.setAttribute("aria-current", "true");
+    if (data.branch) {
+      const expanded = expandedWorkers.has(data.branch);
+      control.type = "button";
+      control.dataset.worker = data.branch;
+      control.setAttribute("aria-expanded", String(expanded));
+      control.onclick = () => toggleWorker(data.branch);
+      const indicator = el("span", expanded ? "−" : "+", "branch-toggle");
+      indicator.setAttribute("aria-hidden", "true");
+      control.append(indicator);
+    }
+    control.append(el("strong", data.title));
+    if (data.detail) control.append(el("small", data.detail, data.style));
+    frame.append(control);
     svg.append(frame);
   }
   target.append(svg);
@@ -280,16 +326,7 @@ function renderStageControls() {
       target.append(button);
     }
   }
-  if (stage.sessions.length > 1 && sessionId) {
-    const breadcrumb = el("nav", undefined, "breadcrumb");
-    breadcrumb.setAttribute("aria-label", "Trajectory breadcrumb");
-    const current = el("span", workerName(sessionId));
-    current.setAttribute("aria-current", "location");
-    const separator = el("span", "/");
-    separator.setAttribute("aria-hidden", "true");
-    breadcrumb.append(link("stage/" + stageIndex, stage.name), separator, current);
-    target.append(breadcrumb);
-  } else if (stage.sessions.length > 1 && index.stages.length === 1) {
+  if (stage.sessions.length > 1 && index.stages.length === 1) {
     target.append(el("strong", stage.name));
   }
   const counts = [];
@@ -429,10 +466,11 @@ function showFinding(target, finding, obs) {
   related(target, source || obs.ref);
 }
 function showObservation(target, obs) {
-  const call = callFor(obs);
+  const action = observations.get(toolTargets.get(obs.ref)) || obs;
+  const call = callFor(action);
   const args = call?.arguments;
   const file = typeof args?.path === "string" ? args.path : "";
-  target.append(el("h2", file ? obsLabel(obs) + " " + file.split("/").at(-1) : obsLabel(obs)));
+  target.append(el("h2", file ? obsLabel(action) + " " + file.split("/").at(-1) : obsLabel(action)));
   if (obs.monitor_outcome === "unavailable") {
     paragraph(target, "Audit unavailable", "muted");
     const reason = run && !run.project && run.mode !== "draft"
@@ -443,9 +481,7 @@ function showObservation(target, obs) {
   if (obs.failed) paragraph(target, "Failed", "failed");
   const checks = findingsAt(obs.ref);
   for (const finding of checks) appendLink(target, finding.ref, checkStatus(finding), finding.status);
-  const source = toolTargets.get(obs.ref);
-  if (source) appendLink(target, source, "View recorded tool action");
-  related(target, obs.ref);
+  related(target, action.ref);
 
   if (typeof args?.content === "string") {
     artifactPreview(target, "Written content", args.content);
@@ -454,8 +490,8 @@ function showObservation(target, obs) {
     artifactPreview(target, "Replacement text", args.newText);
   } else {
     if (typeof args?.command === "string") artifactPreview(target, "Command", args.command);
-    const output = textFrom(nativeMessage(obs));
-    if (output) artifactPreview(target, obs.kind === "tool_result" ? "Tool output" : "Message text", output);
+    const output = textFrom(nativeMessage(action));
+    if (output) artifactPreview(target, action.kind === "tool_result" ? "Tool output" : "Message text", output);
   }
   for (const call of obs.tool_calls || []) {
     const results = sessions.get(sessionByRef.get(obs.ref))
@@ -486,8 +522,10 @@ function select() {
   const selectedSession = obs ? sessionByRef.get(obs.ref) : requestedWorker || undefined;
   if (stageBySession.has(selectedSession)) stageIndex = stageBySession.get(selectedSession);
   stageInfo = index.stages[stageIndex];
-  sessionId = stageBySession.has(selectedSession) ? selectedSession :
-    (stageInfo?.sessions.length === 1 ? stageInfo.sessions[0] : undefined);
+  if (stageInfo?.sessions.length > 1 && sessions.has(selectedSession)) {
+    expandedWorkers.add(selectedSession);
+    if (obs && !handoff) target.append(el("small", workerName(selectedSession)));
+  }
   if (finding) showFinding(target, finding, obs);
   else if (handoff) {
     target.append(el("h2", handoff.artifact));
@@ -510,8 +548,8 @@ function select() {
     target.append(el("h2", stageInfo?.sessions.length > 1 ? "Workers" : "Trajectory"));
   }
   renderStageControls();
-  const source = obs && (toolTargets.get(obs.ref) || obs.ref);
-  drawTree(sessionId && sessions.has(sessionId) ? runNodes(sessionId) : stageInfo ? workerNodes(stageInfo) : [], ref, source);
+  treeSelection = {ref, source: obs && (toolTargets.get(obs.ref) || obs.ref), worker: selectedSession};
+  renderTree();
   indexFindings(finding);
 }
 
