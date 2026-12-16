@@ -74,7 +74,7 @@ function findingsAt(ref) {
 }
 function workerHealth(id) {
   const trace = sessions.get(id);
-  if (!trace) return {text: "Trace missing", style: "failed"};
+  if (!trace) return {text: "Trace not supplied", style: "muted"};
   const errors = trace.filter(obs => obs.failed).length;
   const failed = trace.flatMap(obs => obs.audit?.findings || []).filter(f => f.status === "failed").length;
   const failures = errors + failed;
@@ -91,17 +91,7 @@ function renderProtocol() {
   if (mode) line.append(el("small", mode));
   if (label) line.append(el("small", label));
   target.append(line);
-  const metadata = el("div");
-  if (run?.project?.objective) paragraph(metadata, run.project.objective);
-  if (protocol) paragraph(metadata, protocol.protocol_sha256 || protocol.sha256, "muted");
-  if (run?.approval) {
-    paragraph(metadata, "Approval recorded for " + run.approval.approved_by);
-    paragraph(metadata, "Operator identity is self-attested.", "muted");
-  } else {
-    paragraph(metadata, "No approval record.", "muted");
-  }
-  if (run?.exit_code !== undefined && run.exit_code !== null) paragraph(metadata, "Pi exit " + run.exit_code, "muted");
-  wrapDetails(target, "Run details", metadata);
+  if (run?.exit_code) paragraph(target, "Pi exited with code " + run.exit_code + ".", "failed");
   if (missingRoot) paragraph(target, "Primary Pi trace missing.", "failed");
   if (run?.project_drift_at_exit || (run?.protocol &&
       record.findings.some(f => f.protocol.sha256 !== run.protocol.protocol_sha256))) {
@@ -233,43 +223,70 @@ function renderStageControls() {
     }
   }
   if (stage.sessions.length > 1 && sessionId) {
-    const back = el("button", "← " + stage.name);
-    back.onclick = () => { location.hash = "stage/" + stageIndex; };
-    target.append(back, el("strong", workerName(sessionId)));
+    const breadcrumb = el("nav", undefined, "breadcrumb");
+    breadcrumb.setAttribute("aria-label", "Trajectory breadcrumb");
+    const current = el("span", workerName(sessionId));
+    current.setAttribute("aria-current", "location");
+    const separator = el("span", "/");
+    separator.setAttribute("aria-hidden", "true");
+    breadcrumb.append(link("stage/" + stageIndex, stage.name), separator, current);
+    target.append(breadcrumb);
   } else if (stage.sessions.length > 1 && index.stages.length === 1) {
     target.append(el("strong", stage.name));
   }
   const counts = [];
-  if (stage.sessions.length > 1) counts.push(stage.sessions.length + " workers", absent + " missing");
+  if (stage.sessions.length > 1) counts.push(stage.sessions.length + " sessions");
+  if (absent) counts.push(absent + (absent === 1 ? " trace not supplied" : " traces not supplied"));
   if (failures || stage.sessions.length > 1) counts.push(failures + (failures === 1 ? " failure" : " failures"));
-  if (unavailable) counts.push(unavailable + " audits unavailable");
+  if (unavailable) counts.push(unavailable + (unavailable === 1 ? " audit unavailable" : " audits unavailable"));
   if (counts.length) target.append(el("small", counts.join(", "), "stage-count"));
 }
 
 function indexFindings() {
   const target = byId("findings");
-  const groups = new Map();
-  for (const subject of run?.project?.subjects || []) {
-    for (const requirement of run.project.protocol.requirements.filter(r => r.applies_to === subject.kind)) {
-      groups.set(JSON.stringify([subject.id, requirement.id, run.protocol.protocol_sha256]),
-        {subject: subject.id, requirement, events: []});
+  const protocols = new Map();
+  function version(digest, id, version) {
+    if (!protocols.has(digest)) protocols.set(digest, {id, version, requirements: new Map()});
+    return protocols.get(digest).requirements;
+  }
+  function group(requirements, subject, requirement) {
+    const key = JSON.stringify([subject, requirement.id]);
+    if (!requirements.has(key)) requirements.set(key, {subject, requirement, events: []});
+    return requirements.get(key);
+  }
+  if (run?.protocol && run.project) {
+    const requirements = version(run.protocol.protocol_sha256, run.protocol.id, run.protocol.version);
+    for (const subject of run.project.subjects) {
+      for (const requirement of run.project.protocol.requirements.filter(r => r.applies_to === subject.kind)) {
+        group(requirements, subject.id, requirement);
+      }
     }
+    paragraph(target, run.project.objective);
+    if (run.approval) paragraph(target, "Approval attested by " + run.approval.approved_by, "muted");
   }
   for (const finding of findings.values()) {
-    const key = JSON.stringify([finding.subject_id, finding.requirement.id, finding.protocol.sha256]);
-    if (!groups.has(key)) groups.set(key, {subject: finding.subject_id, requirement: finding.requirement, events: []});
-    groups.get(key).events.push(finding);
+    const protocol = finding.protocol;
+    group(version(protocol.sha256, protocol.id, protocol.version),
+      finding.subject_id, finding.requirement).events.push(finding);
   }
-  if (!groups.size) paragraph(target, "No checks recorded.", "muted");
-  for (const {subject, requirement, events} of groups.values()) {
-    const group = el("div", undefined, "finding-group");
-    group.append(el("h3", subject + " / " + requirement.id));
-    if (!events.length) paragraph(group, "No evidence recorded", "muted");
-    for (const finding of events) {
-      appendLink(group, finding.ref, statusName(finding.status) + " (line " +
-        observations.get(finding.observation_ref).record.line + ")", finding.status);
+  byId("finding-index").hidden = !protocols.size;
+  for (const [digest, protocol] of protocols) {
+    const heading = el("div", undefined, "finding-group");
+    heading.append(el("h3", protocol.id + " v" + protocol.version));
+    paragraph(heading, "SHA-256 " + digest, "muted");
+    target.append(heading);
+    for (const {subject, requirement, events} of protocol.requirements.values()) {
+      const criteria = el("div", undefined, "finding-group");
+      criteria.append(el("h3", requirement.id));
+      paragraph(criteria, requirement.obligation);
+      paragraph(criteria, subject + " / " + requirement.verifier, "muted");
+      if (!events.length) paragraph(criteria, "No finding recorded", "muted");
+      for (const finding of events) {
+        appendLink(criteria, finding.ref, statusName(finding.status) + " (line " +
+          observations.get(finding.observation_ref).record.line + ")", finding.status);
+      }
+      target.append(criteria);
     }
-    target.append(group);
   }
 }
 
@@ -291,12 +308,20 @@ function indexHandoffs() {
   }
 }
 function indexRecords() {
+  const details = byId("record-index");
+  const entries = sessions.get(sessionId);
+  details.hidden = !entries?.length;
+  details.querySelector("summary").textContent = entries?.length ? "Full trace (" + entries.length + ")" : "Full trace";
   const target = byId("records");
   target.replaceChildren();
-  byId("record-index").hidden = !sessions.has(sessionId);
-  for (const obs of sessions.get(sessionId) || []) {
-    appendLink(target, obs.ref, "Line " + obs.record.line + ": " + obsLabel(obs));
-  }
+  const populate = () => {
+    if (!details.open || !entries || target.childNodes.length) return;
+    for (const obs of entries) {
+      appendLink(target, obs.ref, "Line " + obs.record.line + ": " + obsLabel(obs));
+    }
+  };
+  details.ontoggle = populate;
+  populate();
 }
 function related(target, ref) {
   for (const [i, handoff] of index.handoffs.entries()) {
@@ -329,12 +354,18 @@ function showFinding(target, finding, obs) {
   appendLink(evidence, obs.ref, "Audit record");
   const source = toolTargets.get(obs.ref);
   if (source) appendLink(evidence, source, "Triggering tool result");
-  wrapDetails(target, "Evidence", evidence);
+  wrapDetails(target, "Criterion and evidence", evidence);
   related(target, source || obs.ref);
 }
 function showObservation(target, obs) {
   target.append(el("h2", obsLabel(obs)));
-  if (obs.monitor_outcome === "unavailable") paragraph(target, "Audit unavailable", "failed");
+  if (obs.monitor_outcome === "unavailable") {
+    paragraph(target, "Audit unavailable", "muted");
+    const reason = run && !run.project && run.mode !== "draft"
+      ? "No readable protocol at launch."
+      : "The audit did not complete. The trace has no failure reason.";
+    paragraph(target, reason, "muted");
+  }
   for (const finding of findingsAt(obs.ref)) appendLink(target, finding.ref, statusName(finding.status), finding.status);
   const source = toolTargets.get(obs.ref);
   if (source) appendLink(target, source, "Triggering tool result");
@@ -377,6 +408,7 @@ function select() {
     target.append(el("h2", workerName(requestedWorker)));
     const health = workerHealth(requestedWorker);
     paragraph(target, health.text, health.style);
+    if (!sessions.has(requestedWorker)) paragraph(target, "The stage records this worker. Its Pi session was not included.", "muted");
     const worker = workers.get(requestedWorker);
     if (worker) appendLink(target, entryRef(worker.parent), "Recorded parent event");
     const handoffs = index.handoffs.filter(h => [h.sender.session_id, h.receiver.session_id].includes(requestedWorker));

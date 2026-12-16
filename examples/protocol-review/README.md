@@ -19,9 +19,15 @@ Install Kestrel and Pi, then run the commands from the project workspace. The ma
    The run receipt captures the approved digests and records manifest drift at exit when possible.
 4. Generate a private local review with
    `kestrel run review ../confirmation.html --run ../confirmation/run.json`. Open the HTML in a
-   browser. Select a finding to inspect the verifier, evidence paths and hashes, and any linked
-   tool result. The stage view expands one worker at a time and shows the recorded Pi branches
-   and a record index.
+   browser. Expand **Protocol criteria** for the recorded obligations and findings. Select a
+   finding to inspect its verifier, evidence, and linked tool result. The stage view expands
+   one worker at a time. Use the breadcrumb to return to the stage.
+
+Within a Pi session, the tree shows tool results, failed events, and audit or monitor records
+without a matching tool result. Matching checks appear on the tool result. When there are no
+such events, the tree shows recorded user and assistant messages. Edges follow the recorded
+parent IDs through intervening entries. **Full trace** exposes the saved messages and runtime
+records that establish that context.
 
 Keep the approval, run receipts and held-out data outside the Pi workspace. The launcher enforces
 that directory separation and delays path disclosure. An OS or harness policy must enforce
