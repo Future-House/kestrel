@@ -14,15 +14,15 @@
 </header>
 <main>
   <section id="protocol" aria-label="Run and protocol"></section>
-  <div class="columns">
-    <div>
-      <section aria-labelledby="stages-title"><h2 id="stages-title">Stages</h2><div id="stages"></div></section>
-      <section aria-labelledby="handoffs-title"><h2 id="handoffs-title">Handoffs</h2><div id="handoffs"></div></section>
-    </div>
-    <div>
-      <section aria-labelledby="findings-title"><h2 id="findings-title">Protocol findings</h2><div id="findings"></div></section>
-      <section aria-labelledby="selection-title"><h2 id="selection-title">Selected evidence</h2><div id="selection"></div></section>
-    </div>
+  <div id="stages"></div>
+  <div class="workspace">
+    <section aria-label="Recorded trajectory" class="canvas" id="canvas"></section>
+    <aside class="inspector" aria-label="Inspector">
+      <section id="selection" aria-live="polite"></section>
+      <details id="finding-index"><summary>Protocol findings</summary><div id="findings"></div></details>
+      <details id="handoff-index"><summary>Handoffs and submissions</summary><div id="handoffs"></div></details>
+      <details id="record-index"><summary>Session records</summary><div id="records"></div></details>
+    </aside>
   </div>
 </main>
 <script id="payload" type="application/json">@@DATA@@</script>

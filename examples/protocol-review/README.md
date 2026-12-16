@@ -31,21 +31,25 @@ that access policy. Kestrel does not authenticate the operator or block writes t
 
 The review embeds saved Pi records, including prompts and tool payloads. Keep the HTML private.
 For multiple workers, supply each saved Pi session with `--session` and pass a trusted harness
-index with `--layout`. The demo shows the index format. Stage rows list explicit session IDs.
-Worker relationships name a parent session and observation and an expected child session ID.
-Handoffs reference both saved endpoints and name an artifact. The reviewer can inspect those
+index with `--layout`. The index uses `stages` entries with `name` and `sessions`.
+`workers` entries carry `parent` and `child_session_id`. A `parent` identifies a
+`session_id` and `observation_id`. `handoffs` entries carry `sender` and `receiver` references
+in that form, plus the shared `artifact`. The reviewer can inspect those
 assertions and their underlying records. Pi's native entry IDs and parent IDs supply the
 within-session tree. Independent Kestrel findings and submitted measurements appear separately.
 
-## Offline demo
+## Live verification
 
-From a source checkout with Kestrel on `PATH`, run
-`python examples/protocol-review/demo.py /tmp/kestrel-protocol-demo` with a new output directory.
-The demo exercises Pi's real write tools and Kestrel audit hook using the scripted test provider.
-`linear.html` shows the failed split and the repaired pass. `explore.html` shows successful writes
-with audit unavailability. `workers.html` uses simulated multi-agent records to show a failed
-branch, a handoff and an expected worker whose trace is missing. The demo uses a simulated
-scientist approval and synthetic held-out input to exercise launch behavior.
+Use a configured Pi provider. Add `--print` to any launch to run a single live turn in the terminal.
+For a small verification, copy the example manifest into a fresh workspace. Ask Pi to write a
+`splits.json` with one overlapping test ID. Ask it to run `kestrel audit` and repair the split
+with a second write. The two write events should show a failed and then passed check under the same
+protocol digest. Run `kestrel audit` to check the final file independently.
+
+Try confirmation before recording approval, and again after changing the approved protocol
+version. Both attempts should exit before creating the run directory or exposing a held-out path.
+With no manifest, an exploratory Pi launch should still complete a native write and record
+audit unavailability. Use separate workspaces for these checks.
 
 The Pi hook observes successful native `write` and `edit` calls inside the project. Other write
 routes and uncollected workers require additional harness coverage. The cohort verifier checks

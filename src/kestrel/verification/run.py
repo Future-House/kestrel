@@ -156,7 +156,9 @@ def start(
     held_out: Annotated[
         Path | None, typer.Option(help="External input path disclosed only to confirmation.")
     ] = None,
-    offline: Annotated[bool, typer.Option(help="Run Pi in offline mode.")] = False,
+    print_mode: Annotated[
+        bool, typer.Option("--print", help="Run a single live Pi turn without the interactive UI.")
+    ] = False,
 ) -> None:
     """Launch Pi with the project audit hook and save a run receipt."""
     try:
@@ -212,8 +214,8 @@ def start(
             project.name,
             "--kestrel-live-audit",
         ]
-        if offline:
-            command.extend(["--offline", "--mode", "json"])
+        if print_mode:
+            command.append("--print")
         if mode == "confirm" and project_version(project)[1] != version:
             raise ValueError("Protocol drift detected immediately before launch.")
         out.mkdir(mode=0o700)
@@ -264,9 +266,7 @@ def review(
     layout: Annotated[
         Path | None, typer.Option(help="Recorded stage, worker and handoff index JSON.")
     ] = None,
-    label: Annotated[
-        str | None, typer.Option(help="Evidence label, e.g. Offline scripted replay.")
-    ] = None,
+    label: Annotated[str | None, typer.Option(help="Label for the evidence source.")] = None,
 ) -> None:
     """Open protocol findings, recorded branches and underlying records in a browser."""
     from kestrel.reports.protocol_review import write_review

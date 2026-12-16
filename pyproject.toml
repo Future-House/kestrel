@@ -65,7 +65,6 @@ only-include = [
     "docs/pipelines.md",
     "examples/verification",
     "examples/protocol-review",
-    "tests/fixtures/runtime_pi_provider.ts",
     "examples/scientific_verification",
     "examples/provenance",
     "examples/pipelines/table-profile",
