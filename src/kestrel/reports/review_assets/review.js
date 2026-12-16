@@ -8,6 +8,9 @@ const sessions = new Map(record.summaries.map(summary => [
   summary.session_id, summary.observation_refs.map(ref => observations.get(ref))
 ]));
 const sessionByRef = new Map([...sessions].flatMap(([id, entries]) => entries.map(entry => [entry.ref, id])));
+const sessionsByNative = new Map([...sessions].map(([id, entries]) => [
+  id, new Map(entries.map(entry => [entry.id, entry]))
+]));
 const stageBySession = new Map(index.stages.flatMap((stage, i) => stage.sessions.map(id => [id, i])));
 const workers = new Map(index.workers.map(worker => [worker.child_session_id, worker]));
 const entryRef = entry => sessions.get(entry.session_id)?.find(obs => obs.id === entry.observation_id)?.ref;
@@ -72,13 +75,24 @@ function obsLabel(obs) {
 function findingsAt(ref) {
   return findingsByEvent.get(ref) || [];
 }
+function checkCounts(entries) {
+  let failures = entries.filter(obs => obs.failed).length;
+  let rechecks = 0;
+  for (const obs of entries) {
+    for (const [i, finding] of (obs.audit?.findings || []).entries()) {
+      if (finding.status !== "failed") continue;
+      if (laterPass.has(obs.ref + "/finding/" + i)) rechecks++;
+      else failures++;
+    }
+  }
+  return {failures, rechecks};
+}
 function workerHealth(id) {
   const trace = sessions.get(id);
   if (!trace) return {text: "Trace not supplied", style: "muted"};
-  const errors = trace.filter(obs => obs.failed).length;
-  const failed = trace.flatMap(obs => obs.audit?.findings || []).filter(f => f.status === "failed").length;
-  const failures = errors + failed;
+  const {failures, rechecks} = checkCounts(trace);
   if (failures) return {text: failures + (failures === 1 ? " failure" : " failures"), style: "failed"};
+  if (rechecks) return {text: rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"), style: "passed"};
   return {text: trace.filter(obs => obs.kind === "tool_result").length + " tool results"};
 }
 
@@ -102,21 +116,64 @@ function renderProtocol() {
   }
 }
 
+function nativeMessage(obs) {
+  return JSON.parse(raw[sessionByRef.get(obs.ref)][obs.id]).message;
+}
+function textFrom(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  return (message.content || []).filter(block => block.type === "text")
+    .map(block => block.text).join("\n");
+}
+function callFor(obs) {
+  if (!obs.tool_call_id) return undefined;
+  const byNative = sessionsByNative.get(sessionByRef.get(obs.ref));
+  for (let parent = byNative.get(obs.parent_id); parent; parent = byNative.get(parent.parent_id)) {
+    if (!parent.tool_calls?.some(call => call.id === obs.tool_call_id)) continue;
+    return nativeMessage(parent)?.content?.find(block =>
+      block.type === "toolCall" && block.id === obs.tool_call_id);
+  }
+}
+function sameCheck(a, b) {
+  return a.protocol.sha256 === b.protocol.sha256 && a.subject_id === b.subject_id &&
+    a.requirement.id === b.requirement.id;
+}
+const earlierFailure = new Map();
+const laterPass = new Map();
+
+function relateRechecks() {
+  for (const finding of findings.values()) {
+    if (finding.status !== "passed") continue;
+    const audit = observations.get(finding.observation_ref);
+    const target = observations.get(toolTargets.get(audit.ref));
+    const path = audit.audit?.changed_path;
+    if (!path || !["write", "edit"].includes(target?.tool_name)) continue;
+    const byNative = sessionsByNative.get(sessionByRef.get(audit.ref));
+    for (let candidate = byNative.get(target.parent_id); candidate; candidate = byNative.get(candidate.parent_id)) {
+      const prior = findingsAt(candidate.ref).find(item => sameCheck(finding, item));
+      if (!prior) continue;
+      const priorAudit = observations.get(prior.observation_ref);
+      if (priorAudit.audit?.changed_path !== path) continue;
+      if (prior.status === "failed" && ["write", "edit"].includes(candidate.tool_name)) {
+        earlierFailure.set(finding.ref, prior.ref);
+        if (!laterPass.has(prior.ref)) laterPass.set(prior.ref, finding.ref);
+      }
+      break;
+    }
+  }
+}
+relateRechecks();
+
 function runNodes(id) {
   const entries = sessions.get(id) || [];
-  const byNative = new Map(entries.map(obs => [obs.id, obs]));
+  const byNative = sessionsByNative.get(id);
   let visible = entries.filter(obs => obs.kind === "tool_result" || obs.failed ||
     (obs.kind === "verification" && !toolTargets.has(obs.ref)));
   if (!visible.length) visible = entries.filter(obs => ["user", "assistant"].includes(obs.kind));
   const visibleIds = new Set(visible.map(obs => obs.id));
   const attached = new Map();
-  const calls = new Map();
   for (const obs of entries) {
     if (obs.tool_result_id && (obs.monitor_outcome || obs.audit)) attached.set(obs.tool_result_id, obs);
-    if (obs.tool_calls?.length) {
-      const chunks = JSON.parse(raw[id][obs.id]).message?.content || [];
-      for (const block of chunks) if (block.type === "toolCall") calls.set(block.id, block.arguments);
-    }
   }
   return visible.map(obs => {
     let parent = obs.parent_id;
@@ -125,9 +182,9 @@ function runNodes(id) {
     const check = checks.find(f => f.status === "failed") || checks.find(f => f.status !== "passed") || checks[0];
     const audit = attached.get(obs.id);
     const monitor = audit?.monitor_outcome || obs.monitor_outcome;
-    const args = calls.get(obs.tool_call_id);
+    const args = callFor(obs)?.arguments;
     const path = audit?.audit?.changed_path || (typeof args?.path === "string" ? args.path : "");
-    const text = check ? statusName(check.status) : obs.failed ? "Failed" :
+    const text = check ? checkStatus(check) : obs.failed ? "Failed" :
       monitor === "unavailable" ? "Audit unavailable" : "";
     return {
       key: obs.id, parent, ref: check?.ref || (monitor === "unavailable" && audit ? audit.ref : obs.ref),
@@ -211,8 +268,7 @@ function renderStageControls() {
   if (!stage) return;
   const absent = stage.sessions.filter(id => !sessions.has(id)).length;
   const entries = stage.sessions.flatMap(id => sessions.get(id) || []);
-  const failures = entries.filter(obs => obs.failed).length + entries
-    .flatMap(obs => obs.audit?.findings || []).filter(f => f.status === "failed").length;
+  const {failures, rechecks} = checkCounts(entries);
   const unavailable = entries.filter(obs => obs.monitor_outcome === "unavailable").length;
   if (index.stages.length > 1) {
     for (const [i, item] of index.stages.entries()) {
@@ -237,13 +293,21 @@ function renderStageControls() {
   const counts = [];
   if (stage.sessions.length > 1) counts.push(stage.sessions.length + " sessions");
   if (absent) counts.push(absent + (absent === 1 ? " trace not supplied" : " traces not supplied"));
-  if (failures || stage.sessions.length > 1) counts.push(failures + (failures === 1 ? " failure" : " failures"));
+  if (failures) counts.push(failures + (failures === 1 ? " failure" : " failures"));
+  if (rechecks) counts.push(rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"));
   if (unavailable) counts.push(unavailable + (unavailable === 1 ? " audit unavailable" : " audits unavailable"));
   if (counts.length) target.append(el("small", counts.join(", "), "stage-count"));
 }
 
-function indexFindings() {
+function checkStatus(finding) {
+  if (earlierFailure.has(finding.ref)) return "Passed on recheck";
+  if (laterPass.has(finding.ref)) return "Failed, later passed";
+  return statusName(finding.status);
+}
+
+function indexFindings(selected) {
   const target = byId("findings");
+  target.replaceChildren();
   const protocols = new Map();
   function version(digest, id, version) {
     if (!protocols.has(digest)) protocols.set(digest, {id, version, requirements: new Map()});
@@ -261,33 +325,36 @@ function indexFindings() {
         group(requirements, subject.id, requirement);
       }
     }
-    paragraph(target, run.project.objective);
-    if (run.approval) paragraph(target, "Approval attested by " + run.approval.approved_by, "muted");
+
   }
   for (const finding of findings.values()) {
     const protocol = finding.protocol;
     group(version(protocol.sha256, protocol.id, protocol.version),
       finding.subject_id, finding.requirement).events.push(finding);
   }
-  byId("finding-index").hidden = !protocols.size;
+  const details = byId("finding-index");
+  details.querySelector("summary").textContent = selected ? "Other protocol checks" : "Protocol checks";
   for (const [digest, protocol] of protocols) {
+    const requirements = [...protocol.requirements.values()].filter(({subject, requirement}) =>
+      !(selected?.protocol.sha256 === digest && selected.subject_id === subject &&
+        selected.requirement.id === requirement.id));
+    if (!requirements.length) continue;
     const heading = el("div", undefined, "finding-group");
     heading.append(el("h3", protocol.id + " v" + protocol.version));
-    paragraph(heading, "SHA-256 " + digest, "muted");
     target.append(heading);
-    for (const {subject, requirement, events} of protocol.requirements.values()) {
+    for (const {subject, requirement, events} of requirements) {
       const criteria = el("div", undefined, "finding-group");
       criteria.append(el("h3", requirement.id));
       paragraph(criteria, requirement.obligation);
       paragraph(criteria, subject + " / " + requirement.verifier, "muted");
       if (!events.length) paragraph(criteria, "No finding recorded", "muted");
       for (const finding of events) {
-        appendLink(criteria, finding.ref, statusName(finding.status) + " (line " +
-          observations.get(finding.observation_ref).record.line + ")", finding.status);
+        appendLink(criteria, finding.ref, checkStatus(finding), finding.status);
       }
       target.append(criteria);
     }
   }
+  details.hidden = !target.childElementCount;
 }
 
 function indexHandoffs() {
@@ -295,33 +362,21 @@ function indexHandoffs() {
   const details = byId("handoff-index");
   details.hidden = !index.handoffs.length && !index.submissions.length;
   details.open = index.handoffs.length > 0;
-  details.querySelector("summary").textContent = index.handoffs.length ? "Handoffs" : "Submitted measurements";
+  details.querySelector("summary").textContent = index.handoffs.length ? "Handoffs" : "Agent-reported results";
   for (const [i, handoff] of index.handoffs.entries()) {
     appendLink(target, "handoff/" + i, handoff.artifact + " (" +
       workerName(handoff.sender.session_id) + " → " + workerName(handoff.receiver.session_id) + ")");
   }
   if (index.handoffs.length && index.submissions.length) {
-    target.append(el("h3", "Submitted measurements", "finding-group"));
+    target.append(el("h3", "Agent-reported results", "finding-group"));
   }
   for (const submission of index.submissions) {
-    appendLink(target, entryRef(submission.source), submission.measurement);
+    paragraph(target, submission.measurement);
+    const source = observations.get(entryRef(submission.source));
+    const path = callFor(source)?.arguments?.path;
+    if (!findingsAt(source.ref).length) paragraph(target, "No check linked to this report.", "muted");
+    appendLink(target, source.ref, path ? "View " + path.split("/").at(-1) : "View source");
   }
-}
-function indexRecords() {
-  const details = byId("record-index");
-  const entries = sessions.get(sessionId);
-  details.hidden = !entries?.length;
-  details.querySelector("summary").textContent = entries?.length ? "Full trace (" + entries.length + ")" : "Full trace";
-  const target = byId("records");
-  target.replaceChildren();
-  const populate = () => {
-    if (!details.open || !entries || target.childNodes.length) return;
-    for (const obs of entries) {
-      appendLink(target, obs.ref, "Line " + obs.record.line + ": " + obsLabel(obs));
-    }
-  };
-  details.ontoggle = populate;
-  populate();
 }
 function related(target, ref) {
   for (const [i, handoff] of index.handoffs.entries()) {
@@ -333,32 +388,48 @@ function related(target, ref) {
     if (entryRef(worker.parent) === ref) appendLink(target, "worker/" + worker.child_session_id, workerName(worker.child_session_id));
   }
   for (const submission of index.submissions.filter(item => entryRef(item.source) === ref)) {
-    paragraph(target, "Submitted: " + submission.measurement);
+    paragraph(target, "Agent reported " + submission.measurement);
   }
+}
+function artifactPreview(target, title, text) {
+  if (!text) return;
+  const max = 8000;
+  const preview = el("div");
+  preview.append(el("pre", text.slice(0, max)));
+  if (text.length > max) paragraph(preview, "Preview truncated.", "muted");
+  wrapDetails(target, title, preview);
+  target.lastElementChild.open = true;
 }
 function showFinding(target, finding, obs) {
   target.append(el("h2", finding.requirement.id));
-  paragraph(target, statusName(finding.status), finding.status);
+  paragraph(target, checkStatus(finding), finding.status);
+  paragraph(target, finding.requirement.obligation);
   paragraph(target, finding.detail);
-  if (finding.next_action) paragraph(target, finding.next_action);
-  const evidence = el("div");
-  paragraph(evidence, finding.requirement.obligation);
-  paragraph(evidence, statusName(finding.verifier_method) + ": " + finding.limitation);
-  paragraph(evidence, finding.protocol.id + " v" + finding.protocol.version);
-  paragraph(evidence, finding.protocol.sha256, "muted");
-  for (const [role, item] of Object.entries(finding.evidence)) {
-    paragraph(evidence, role + ": " + (item.path || "No path") + " (" + item.state + ")");
-    if (item.sha256) paragraph(evidence, item.sha256, "muted");
-    if (item.detail) paragraph(evidence, item.detail, "muted");
+  if (run?.protocol && finding.protocol.sha256 !== run.protocol.protocol_sha256) {
+    paragraph(target, "Checked against a different protocol from the one at launch.", "failed");
   }
-  appendLink(evidence, obs.ref, "Audit record");
   const source = toolTargets.get(obs.ref);
-  if (source) appendLink(evidence, source, "Triggering tool result");
-  wrapDetails(target, "Criterion and evidence", evidence);
+  for (const item of Object.values(finding.evidence)) {
+    if (!item.path) continue;
+    if (source && obs.audit?.changed_path === item.path) {
+      appendLink(target, source, "View recorded " + item.path);
+    } else {
+      paragraph(target, item.path + (item.state === "read" ? "" : " (" + item.state + ")"), "muted");
+    }
+  }
+  const before = earlierFailure.get(finding.ref);
+  const after = laterPass.get(finding.ref);
+  if (before) appendLink(target, before, "Inspect earlier failure");
+  if (after) appendLink(target, after, "Inspect passing recheck");
+  if (finding.next_action && !after) paragraph(target, finding.next_action);
+  paragraph(target, finding.limitation, "muted");
   related(target, source || obs.ref);
 }
 function showObservation(target, obs) {
-  target.append(el("h2", obsLabel(obs)));
+  const call = callFor(obs);
+  const args = call?.arguments;
+  const file = typeof args?.path === "string" ? args.path : "";
+  target.append(el("h2", file ? obsLabel(obs) + " " + file.split("/").at(-1) : obsLabel(obs)));
   if (obs.monitor_outcome === "unavailable") {
     paragraph(target, "Audit unavailable", "muted");
     const reason = run && !run.project && run.mode !== "draft"
@@ -366,14 +437,29 @@ function showObservation(target, obs) {
       : "The audit did not complete. The trace has no failure reason.";
     paragraph(target, reason, "muted");
   }
-  for (const finding of findingsAt(obs.ref)) appendLink(target, finding.ref, statusName(finding.status), finding.status);
+  if (obs.failed) paragraph(target, "Failed", "failed");
+  const checks = findingsAt(obs.ref);
+  for (const finding of checks) appendLink(target, finding.ref, checkStatus(finding), finding.status);
   const source = toolTargets.get(obs.ref);
-  if (source) appendLink(target, source, "Triggering tool result");
+  if (source) appendLink(target, source, "View recorded tool action");
   related(target, obs.ref);
-  const block = el("div");
-  paragraph(block, "Line " + obs.record.line + " / SHA-256 " + obs.record.sha256, "muted");
-  block.append(el("pre", raw[sessionId][obs.id]));
-  wrapDetails(target, "Raw record", block);
+
+  if (typeof args?.content === "string") {
+    artifactPreview(target, "Written content", args.content);
+  } else if (typeof args?.oldText === "string" && typeof args?.newText === "string") {
+    artifactPreview(target, "Text replaced", args.oldText);
+    artifactPreview(target, "Replacement text", args.newText);
+  } else {
+    if (typeof args?.command === "string") artifactPreview(target, "Command", args.command);
+    const output = textFrom(nativeMessage(obs));
+    if (output) artifactPreview(target, obs.kind === "tool_result" ? "Tool output" : "Message text", output);
+  }
+  for (const call of obs.tool_calls || []) {
+    const results = sessions.get(sessionByRef.get(obs.ref))
+      .filter(item => item.kind === "tool_result" && item.tool_call_id === call.id);
+    if (results.length === 1) appendLink(target, results[0].ref, "View " + call.name + " result");
+  }
+  if (!target.querySelector("p, details")) paragraph(target, "No content recorded for this event.", "muted");
 }
 
 function select() {
@@ -385,7 +471,8 @@ function select() {
   let stageInfo = index.stages[stageIndex];
   if (!ref && stageInfo?.sessions.length === 1) {
     const steps = runNodes(stageInfo.sessions[0]);
-    ref = (steps.find(step => step.style === "failed") || steps[0])?.ref || "";
+    ref = ([...steps].reverse().find(step => earlierFailure.has(step.ref)) ||
+      steps.find(step => step.style === "failed") || steps[0])?.ref || "";
   }
   const target = byId("selection");
   target.replaceChildren();
@@ -419,11 +506,10 @@ function select() {
   renderStageControls();
   const source = obs && (toolTargets.get(obs.ref) || obs.ref);
   drawTree(sessionId && sessions.has(sessionId) ? runNodes(sessionId) : stageInfo ? workerNodes(stageInfo) : [], ref, source);
-  indexRecords();
+  indexFindings(finding);
 }
 
 renderProtocol();
-indexFindings();
 indexHandoffs();
 window.addEventListener("hashchange", select);
 select();

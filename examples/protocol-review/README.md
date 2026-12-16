@@ -19,15 +19,15 @@ Install Kestrel and Pi, then run the commands from the project workspace. The ma
    The run receipt captures the approved digests and records manifest drift at exit when possible.
 4. Generate a private local review with
    `kestrel run review ../confirmation.html --run ../confirmation/run.json`. Open the HTML in a
-   browser. Expand **Protocol criteria** for the recorded obligations and findings. Select a
-   finding to inspect its verifier, evidence, and linked tool result. The stage view expands
-   one worker at a time. Use the breadcrumb to return to the stage.
+   browser. Select a check to see its criterion, finding, evidence file, and scope. A passing
+   recheck links to the earlier failure when both check the same requirement on the same
+   recorded branch. Use **Protocol checks** to inspect other requirements.
 
 Within a Pi session, the tree shows tool results, failed events, and audit or monitor records
 without a matching tool result. Matching checks appear on the tool result. When there are no
 such events, the tree shows recorded user and assistant messages. Edges follow the recorded
-parent IDs through intervening entries. **Full trace** exposes the saved messages and runtime
-records that establish that context.
+parent IDs through intervening entries. For a technical export with linked records, use
+`kestrel report --private --trajectory-html --out DIRECTORY SESSION`.
 
 Keep the approval, run receipts and held-out data outside the Pi workspace. The launcher enforces
 that directory separation and delays path disclosure. An OS or harness policy must enforce
@@ -42,7 +42,7 @@ index with `--layout`. The index uses `stages` entries with `name` and `sessions
 `session_id` and `observation_id`. `handoffs` entries carry `sender` and `receiver` references
 in that form, plus the shared `artifact`. The reviewer can inspect those
 assertions and their underlying records. Pi's native entry IDs and parent IDs supply the
-within-session tree. Independent Kestrel findings and submitted measurements appear separately.
+within-session tree. Kestrel findings and results reported by the agent appear separately.
 
 ## Live verification
 
