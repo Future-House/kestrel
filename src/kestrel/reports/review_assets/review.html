@@ -14,10 +14,13 @@
 </header>
 <main>
   <section id="protocol" aria-label="Run and protocol"></section>
-  <div id="stages"></div>
+  <div class="trajectory-toolbar">
+    <div id="stages"></div>
+    <button type="button" id="inspector-toggle" aria-controls="inspector" aria-expanded="true">Hide details</button>
+  </div>
   <div class="workspace">
     <section aria-label="Recorded trajectory" class="canvas" id="canvas"></section>
-    <aside class="inspector" aria-label="Inspector">
+    <aside class="inspector" id="inspector" aria-label="Details">
       <section id="selection" aria-live="polite"></section>
       <details id="finding-index"><summary>Other protocol checks</summary><div id="findings"></div></details>
       <details id="handoff-index"><summary>Handoffs and submissions</summary><div id="handoffs"></div></details>

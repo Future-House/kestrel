@@ -553,6 +553,14 @@ function select() {
   indexFindings(finding);
 }
 
+const inspectorToggle = byId("inspector-toggle");
+inspectorToggle.addEventListener("click", () => {
+  const inspector = byId("inspector");
+  inspector.hidden = !inspector.hidden;
+  inspectorToggle.setAttribute("aria-expanded", String(!inspector.hidden));
+  inspectorToggle.textContent = inspector.hidden ? "Show details" : "Hide details";
+});
+
 renderProtocol();
 indexHandoffs();
 window.addEventListener("hashchange", select);
