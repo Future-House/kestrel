@@ -100,13 +100,13 @@ function workerHealth(id) {
 
 function renderProtocol() {
   const target = byId("protocol");
-  const line = el("div", undefined, "protocol-line");
+  const line = target.querySelector(".protocol-line");
   const protocol = run?.protocol || record.findings[0]?.protocol;
   const mode = run && {confirm: "Confirmation", explore: "Exploration", draft: "Protocol draft"}[run.mode];
-  line.append(el("h1", protocol ? protocol.id + " v" + protocol.version : "Trajectory"));
-  if (mode) line.append(el("small", mode));
-  if (label) line.append(el("small", label));
-  target.append(line);
+  const heading = [el("h1", protocol ? protocol.id + " v" + protocol.version : "Trajectory")];
+  if (mode) heading.push(el("small", mode));
+  if (label) heading.push(el("small", label));
+  line.prepend(...heading);
   if (run?.exit_code) paragraph(target, "Pi exited with code " + run.exit_code + ".", "failed");
   if (missingRoot) paragraph(target, "Primary Pi trace missing.", "failed");
   if (run?.project_drift_at_exit || (run?.protocol &&
@@ -312,8 +312,13 @@ function drawTree(nodes, {ref, source, worker}) {
 function renderStageControls() {
   const target = byId("stages");
   target.replaceChildren();
+  target.hidden = index.stages.length < 2;
+  const countsLabel = byId("stage-count");
   const stage = index.stages[stageIndex];
-  if (!stage) return;
+  if (!stage) {
+    countsLabel.textContent = "";
+    return;
+  }
   const absent = stage.sessions.filter(id => !sessions.has(id)).length;
   const entries = stage.sessions.flatMap(id => sessions.get(id) || []);
   const {failures, rechecks} = checkCounts(entries);
@@ -326,17 +331,14 @@ function renderStageControls() {
       target.append(button);
     }
   }
-  if (stage.sessions.length > 1 && index.stages.length === 1) {
-    target.append(el("strong", stage.name));
-  }
   const counts = [];
   const available = stage.sessions.length - absent;
-  if (stage.sessions.length > 1) counts.push(available + (available === 1 ? " trace" : " traces"));
+  if (available) counts.push(available + (available === 1 ? " trace" : " traces"));
   if (absent) counts.push(absent + (absent === 1 ? " worker listed without a trace" : " workers listed without traces"));
   if (failures) counts.push(failures + (failures === 1 ? " failure" : " failures"));
   if (rechecks) counts.push(rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"));
   if (unavailable) counts.push(unavailable + (unavailable === 1 ? " audit unavailable" : " audits unavailable"));
-  if (counts.length) target.append(el("small", counts.join(", "), "stage-count"));
+  countsLabel.textContent = counts.join(", ");
 }
 
 function checkStatus(finding) {
