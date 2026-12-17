@@ -1,6 +1,7 @@
 """Bounded scientific checks over captured artifacts; no execution or source lookup."""
 
 import hashlib
+import json
 import math
 from collections.abc import Mapping
 from typing import Annotated
@@ -11,7 +12,7 @@ from kestrel.models.common import StrictModel
 from kestrel.models.evidence import EvaluationEvidence, EvidenceRef, EvidenceStatus
 from kestrel.variants.detection import VariantDetection, VariantOutcome, classify
 from kestrel.variants.models import Direction
-from kestrel.verification import Result, Status, Text, Verifier
+from kestrel.verification import NumericComparison, Result, Status, Text, Verifier
 
 
 class ReportedMeasurement(StrictModel):
@@ -141,8 +142,7 @@ def _controls(inputs: Mapping[str, bytes]) -> Result:
             next_action="Inspect grader, intervention and threshold; retain unexpected responses.",
         )
     if missing or no_data:
-        return Result(
-            status=Status.UNVERIFIED,
+        return Result.missing_evidence(
             detail=f"Missing control results or paired data: {', '.join(missing + no_data)}.",
             next_action="Supply all planned control results with paired graded observations.",
         )
@@ -158,7 +158,75 @@ def _controls(inputs: Mapping[str, bytes]) -> Result:
     )
 
 
+class ReproductionMetric(StrictModel):
+    name: Text
+    path: Annotated[list[Text], Field(min_length=1)]
+    absolute_tolerance: Annotated[FiniteFloat, Field(ge=0)]
+
+
+def _numeric_reproduction(inputs: Mapping[str, bytes]) -> Result:
+    metrics = TypeAdapter(Annotated[list[ReproductionMetric], Field(min_length=1)]).validate_json(
+        inputs["metrics"]
+    )
+    names = {metric.name for metric in metrics}
+    if len(names) != len(metrics):
+        raise ValueError("Metric names must be unique.")
+    reported = json.loads(inputs["reported"])
+    reproduced = json.loads(inputs["reproduced"])
+    mismatches = []
+    missing = []
+    comparisons = []
+    for metric in metrics:
+        try:
+            values = []
+            for source in (reported, reproduced):
+                value = source
+                for field in metric.path:
+                    value = value[field]
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError("Expected finite numeric metric.")
+                values.append(value)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            missing.append(metric.name)
+            continue
+        reported_value, reproduced_value = values
+        within_tolerance = abs(reported_value - reproduced_value) <= metric.absolute_tolerance
+        comparisons.append(
+            NumericComparison(
+                name=metric.name,
+                reported=reported_value,
+                reproduced=reproduced_value,
+                absolute_tolerance=metric.absolute_tolerance,
+                within_tolerance=within_tolerance,
+            )
+        )
+        if not within_tolerance:
+            mismatches.append(metric.name)
+    if mismatches:
+        detail = f"Outside tolerance: {', '.join(mismatches)}."
+        if missing:
+            detail += f" Missing numeric evidence: {', '.join(missing)}."
+        return Result(status=Status.FAILED, detail=detail, comparisons=comparisons)
+    if missing:
+        return Result.missing_evidence(
+            detail=f"Missing numeric evidence: {', '.join(missing)}.",
+            comparisons=comparisons,
+        )
+    return Result(
+        status=Status.PASSED,
+        detail="All listed metrics reproduced within tolerance.",
+        comparisons=comparisons,
+    )
+
+
 SCIENTIFIC: Mapping[str, Verifier] = {
+    "numeric_reproduction/v1": Verifier(
+        "deterministic",
+        ("reported", "reproduced", "metrics"),
+        "Compares named numeric values within stated tolerances. Independence of the rerun "
+        "and validity of the analysis require separate review.",
+        _numeric_reproduction,
+    ),
     "artifact_identity/v1": Verifier(
         "deterministic",
         ("identity", "artifact"),

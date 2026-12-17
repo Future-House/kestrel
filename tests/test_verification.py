@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from kestrel.cli import app
-from kestrel.verification import Project, Result, Status, Verifier, audit
+from kestrel.verification import Audit, Project, Result, Status, Verifier, audit
 from kestrel.verification.builtins import BUILTINS
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "verification"
@@ -49,9 +49,20 @@ def test_audit_records_defects_missing_evidence_and_recovery(tmp_path):
     (missing,) = partial["findings"]
     assert missing["status"] == "unverified"
     assert missing["evidence"]["source"]["state"] == "missing"
+    assert missing["outcome"] == {"verdict": "undetermined", "assessment": "missing_evidence"}
+    missing.pop("outcome")
+    assert Audit.model_validate(partial).findings[0].outcome.assessment == "missing_evidence"
+    source.touch()
+    inconclusive = _run(project, "--changed", "citation.json")
+    (empty,) = inconclusive["findings"]
+    assert empty["outcome"] == {"verdict": "undetermined", "assessment": "inconclusive"}
+    empty.pop("outcome")
+    assert Audit.model_validate(inconclusive).findings[0].outcome.assessment == "unspecified"
+    source.unlink()
     source.mkdir()
     (unreadable,) = _run(project, "--changed", "source.txt")["findings"]
     assert unreadable["status"] == "error"
+    assert unreadable["outcome"] == {"verdict": "undetermined", "assessment": "technical_error"}
     assert unreadable["evidence"]["source"]["state"] == "unavailable"
     source.rmdir()
     for path in (source, citation, splits):
@@ -124,6 +135,7 @@ def test_custom_verifier_and_model_assurance_are_explicit():
     )
     results = audit(project, EXAMPLE, dict(BUILTINS, **{"context-review/v1": check})).findings
     assert results[0].status is Status.REQUIRES_REVIEW
+    assert results[0].outcome.assessment == "human_review"
     assert results[0].verifier_method == "model_assisted"
     overclaim = Verifier(
         check.method,

@@ -212,6 +212,40 @@ def feedback_hook(
     return observation, {"hookSpecificOutput": specific}
 
 
+def protocol_draft_hook(raw: bytes, project: Path) -> dict:
+    """Ask Claude to draft a protocol only in its explicitly configured project."""
+    event = json.loads(raw)
+    if (
+        not isinstance(event, dict)
+        or event.get("hook_event_name") != "SessionStart"
+        or event.get("source") != "startup"
+        or event.get("cwd") != str(project.parent)
+        or project.exists()
+        or project.is_symlink()
+    ):
+        return {}
+    instruction = (
+        "Kestrel protocol draft requested. For the research request in this session, first "
+        "write kestrel.verify.json using the native file tool. Use "
+        "schema_version kestrel.verification_project/v1, objective, protocol (id, integer version "
+        "starting at 1, and requirements), outputs (primary artifacts verified by requirements), "
+        "and subjects (id, kind, evidence). For each requirement use id, obligation, applies_to "
+        "(matching the subject kind), verifier, and level (required or recommended). Evidence "
+        "must be an object mapping the verifier's role names to workspace-relative file strings. "
+        "Outputs is a list of workspace-relative file strings. Use only registered verifiers "
+        "and no extra schema fields. Available verifier IDs: " + ", ".join(sorted(BUILTINS)) +
+        ". For numeric_reproduction/v1 use evidence roles reported, reproduced and metrics. "
+        "Keep manual review obligations in your response, outside the executable manifest. "
+        "Fix the scope and tolerances before "
+        "analysis. After writing the manifest, stop and ask the scientist to approve the draft. "
+        "Do not run the analysis, create results, or claim approval in this drafting session."
+    )
+    return {
+        "kestrel.protocol_start/v1": "draft_requested",
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": instruction},
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -219,6 +253,7 @@ def main() -> None:
     )
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--require-project-cwd", action="store_true")
+    parser.add_argument("--draft-protocol", action="store_true")
     parser.add_argument(
         "--mode",
         choices=("record", "advisory"),
@@ -231,6 +266,10 @@ def main() -> None:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
             raise ValueError("hook input exceeds limit")
+        if args.draft_protocol:
+            draft = protocol_draft_hook(raw, args.project) if args.harness == "claude-code" else {}
+            print(json.dumps(draft))
+            return
         if args.harness == "gemini" and (
             not advisory or os.environ.get("KESTREL_GEMINI_LOCAL") != "1"
         ):

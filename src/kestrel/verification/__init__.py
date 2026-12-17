@@ -8,12 +8,13 @@ import stat
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, FiniteFloat, model_validator
 
 from kestrel.models.common import StrictModel
 
@@ -22,6 +23,8 @@ _MAX_EVIDENCE_BYTES = 1_048_576
 
 
 class Status(StrEnum):
+    """Original finding labels retained for saved records and existing callers."""
+
     PASSED = "passed"
     FAILED = "failed"
     UNVERIFIED = "unverified"
@@ -29,6 +32,65 @@ class Status(StrEnum):
     NOT_APPLICABLE = "not_applicable"
     REQUIRES_REVIEW = "requires_review"
     ERROR = "error"
+
+    @property
+    def resolves_requirement(self) -> bool:
+        """A required check is settled by a pass or a supported inapplicability finding."""
+        return self in (Status.PASSED, Status.NOT_APPLICABLE)
+
+
+class Verdict(StrEnum):
+    MEETS = "meets"
+    VIOLATES = "violates"
+    INAPPLICABLE = "inapplicable"
+    UNDETERMINED = "undetermined"
+
+
+class AssessmentState(StrEnum):
+    DETERMINED = "determined"
+    MISSING_EVIDENCE = "missing_evidence"
+    INCONCLUSIVE = "inconclusive"
+    OUTSTANDING = "outstanding"
+    HUMAN_REVIEW = "human_review"
+    TECHNICAL_ERROR = "technical_error"
+    UNSPECIFIED = "unspecified"
+
+
+class Outcome(StrictModel):
+    verdict: Verdict
+    assessment: AssessmentState
+
+
+def _project_status(status: Status, unverified: AssessmentState) -> Outcome:
+    verdict = {
+        Status.PASSED: Verdict.MEETS,
+        Status.FAILED: Verdict.VIOLATES,
+        Status.NOT_APPLICABLE: Verdict.INAPPLICABLE,
+    }.get(status, Verdict.UNDETERMINED)
+    assessment = {
+        Status.UNVERIFIED: unverified,
+        Status.PENDING: AssessmentState.OUTSTANDING,
+        Status.REQUIRES_REVIEW: AssessmentState.HUMAN_REVIEW,
+        Status.ERROR: AssessmentState.TECHNICAL_ERROR,
+    }.get(status, AssessmentState.DETERMINED)
+    return Outcome(verdict=verdict, assessment=assessment)
+
+
+class Amendment(StrictModel):
+    version: Annotated[int, Field(strict=True, ge=1)]
+    change: Text
+
+
+class Disposition(StrictModel):
+    """A recorded scientific decision on a retained protocol violation."""
+
+    impact: Text
+    rationale: Text
+    decision: Literal["pending", "accepted", "rejected"]
+    reviewer: Text
+    decided_at: datetime
+    source_run_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    amendment: Amendment | None = None
 
 
 class Requirement(StrictModel):
@@ -43,6 +105,9 @@ class Protocol(StrictModel):
     id: Text
     version: Annotated[int, Field(strict=True, ge=1)]
     requirements: Annotated[list[Requirement], Field(min_length=1)]
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
 
     @model_validator(mode="after")
     def unique_requirements(self) -> Protocol:
@@ -62,6 +127,10 @@ class Project(StrictModel):
     objective: Text
     protocol: Protocol
     subjects: Annotated[list[Subject], Field(min_length=1)]
+    outputs: list[Text] | None = Field(
+        default=None,
+        description="Workspace-relative scientific deliverables declared before confirmation.",
+    )
 
     @model_validator(mode="after")
     def consistent_scope(self) -> Project:
@@ -79,10 +148,41 @@ class Evidence(StrictModel):
     detail: str | None = None
 
 
+class NumericComparison(StrictModel):
+    name: Text
+    reported: FiniteFloat
+    reproduced: FiniteFloat
+    absolute_tolerance: Annotated[FiniteFloat, Field(ge=0)]
+    within_tolerance: bool
+
+
 class Result(StrictModel):
     status: Status
     detail: Text
     next_action: Text | None = None
+    comparisons: list[NumericComparison] | None = None
+    outcome: Outcome | None = None
+
+    @model_validator(mode="after")
+    def consistent_outcome(self) -> Result:
+        if self.outcome is not None:
+            unresolved = (
+                AssessmentState.MISSING_EVIDENCE,
+                AssessmentState.INCONCLUSIVE,
+                AssessmentState.UNSPECIFIED,
+            )
+            if not any(self.outcome == _project_status(self.status, state) for state in unresolved):
+                raise ValueError("Outcome conflicts with the original finding status.")
+        return self
+
+    @classmethod
+    def missing_evidence(cls, detail: str, **kwargs) -> Result:
+        return cls(
+            status=Status.UNVERIFIED,
+            outcome=_project_status(Status.UNVERIFIED, AssessmentState.MISSING_EVIDENCE),
+            detail=detail,
+            **kwargs,
+        )
 
 
 Method = Literal["deterministic", "statistical", "model_assisted", "human_reviewed"]
@@ -104,6 +204,27 @@ class Finding(Result):
     verifier_method: Method
     limitation: str
     evidence: dict[str, Evidence]
+    disposition: Disposition | None = None
+
+    @model_validator(mode="after")
+    def project_legacy_outcome(self) -> Finding:
+        if self.outcome is None:
+            state = (
+                AssessmentState.MISSING_EVIDENCE
+                if any(e.state == "missing" for e in self.evidence.values())
+                else AssessmentState.UNSPECIFIED
+            )
+            self.outcome = _project_status(self.status, state)
+        if self.disposition is not None and self.outcome.verdict != Verdict.VIOLATES:
+            raise ValueError("A scientific disposition requires a recorded protocol violation.")
+        return self
+
+    @property
+    def settles_requirement(self) -> bool:
+        assert self.outcome is not None
+        return self.outcome.verdict in (Verdict.MEETS, Verdict.INAPPLICABLE) or (
+            self.disposition is not None and self.disposition.decision == "accepted"
+        )
 
 
 class Audit(StrictModel):
@@ -115,6 +236,18 @@ class Audit(StrictModel):
     changed_path: str | None
     findings: list[Finding]
     elapsed_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+    @model_validator(mode="after")
+    def later_amendment_version(self) -> Audit:
+        for finding in self.findings:
+            disposition = finding.disposition
+            if (
+                disposition
+                and disposition.amendment
+                and disposition.amendment.version <= self.protocol_version
+            ):
+                raise ValueError("An amendment must identify a later protocol version.")
+        return self
 
 
 def _capture(root: Path, name: str) -> tuple[Evidence, bytes]:
@@ -188,9 +321,7 @@ def audit(
                     status=Status.ERROR, detail=f"Unavailable evidence: {', '.join(unavailable)}."
                 )
             elif missing:
-                result = Result(
-                    status=Status.UNVERIFIED, detail=f"Missing evidence: {', '.join(missing)}."
-                )
+                result = Result.missing_evidence(f"Missing evidence: {', '.join(missing)}.")
             else:
                 try:
                     result = verifier.check(MappingProxyType(inputs))
@@ -209,7 +340,9 @@ def audit(
                     )
             findings.append(
                 Finding(
-                    **result.model_dump(),
+                    **result.model_dump(exclude={"outcome"}),
+                    outcome=result.outcome
+                    or _project_status(result.status, AssessmentState.INCONCLUSIVE),
                     requirement=req,
                     subject_id=subject.id,
                     verifier_method=verifier.method,
@@ -221,7 +354,7 @@ def audit(
         objective=project.objective,
         protocol_id=project.protocol.id,
         protocol_version=project.protocol.version,
-        protocol_sha256=hashlib.sha256(project.protocol.model_dump_json().encode()).hexdigest(),
+        protocol_sha256=project.protocol.digest(),
         changed_path=changed.relative_to(root).as_posix() if changed is not None else None,
         findings=findings,
         elapsed_seconds=time.perf_counter() - start,
