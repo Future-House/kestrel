@@ -1,66 +1,87 @@
 # Kestrel
 
-Kestrel checks scientific artifacts, accounts for recorded agent resources, and links findings to the records that support them. It uses existing agents and their native sessions. You can audit artifacts and analyze saved sessions without installing a runtime adapter.
+**Runtime verification for research agents.** Declare the checks your workflow needs, run your agent as usual, and review each finding against the artifact version Kestrel checked.
 
-## Install and run an audit
+[![Checks](https://github.com/Future-House/kestrel/actions/workflows/checks.yml/badge.svg)](https://github.com/Future-House/kestrel/actions/workflows/checks.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](pyproject.toml)
+[![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-2563EB)](LICENSE)
 
-Kestrel requires Python 3.11 or later. The `fhkestrel` distribution is not yet published. From the repository root, install it with `uv` and audit a writable copy of the [synthetic verification example](examples/verification):
+[Quickstart](#quickstart) &nbsp; [Review a run](#review-a-run) &nbsp; [Agent support](#agent-support) &nbsp; [Documentation](#documentation)
 
-```sh
-uv tool install .
-example_dir=$(mktemp -d)
-cp -R examples/verification/. "$example_dir/"
-cd "$example_dir"
-kestrel audit
-```
+| Use Kestrel to | What you get |
+| --- | --- |
+| **Monitor an agent as it works** | Checks triggered by supported writes to declared evidence, with the finding retained alongside the tool event. |
+| **Review a run** | A local HTML review that connects failures and rechecks to criteria, artifacts, and recorded tool actions. |
+| **Check an artifact on its own** | A deterministic audit of local evidence such as quoted text, evaluation splits, or approved file digests. |
 
-The audit checks the quotation and the declared evaluation split. Change `32` to `33` inside the quotation in `citation.json` and rerun the audit to see a failed finding. Restoring `32` makes it pass. Neither result establishes that the source supports a scientific conclusion. Projects can supply their own versioned verifiers.
+## Quickstart
 
-### Run a first check on your own files
-
-From your current project, choose one criterion and use the corresponding files. Replace the example paths and values with yours.
+Install from source with [uv](https://docs.astral.sh/uv/). Kestrel supports Python 3.11 and later.
 
 ```sh
-kestrel verify first-check metric reported.json rerun.json --key results.mae --tolerance 0.0005
-kestrel verify first-check split development.txt confirmation.txt
-kestrel verify first-check quote excerpt.txt source.txt
-kestrel verify first-check identity received.csv --expected "$APPROVED_SHA256"
+git clone https://github.com/Future-House/kestrel.git
+cd kestrel
+uv tool install --python 3.12 .
 ```
 
-- Choose the metric's inclusive absolute tolerance in advance, in the metric's units. Both JSON files use the same dotted object key.
-- Put one stable ID per line in each UTF-8 split file. Exact matching is the default. Add `--normalize-ascii-hyphen-case` only if your protocol treats differences in ASCII letter case and ASCII hyphens as equivalent. Use authoritative canonical IDs for other aliases. Check that the declared rule keeps distinct entities separate.
-- Save the literal excerpt and source as UTF-8. Kestrel removes one final LF or CRLF from the excerpt file and looks for the remaining text verbatim in the source.
-- Set `APPROVED_SHA256` to the full digest saved when the intended version was approved. The check compares bytes, including line endings.
+### Watch a check run in Pi
 
-These checks run locally with the installed Kestrel CLI and accept evidence files up to 1 MiB each. The exit codes are `0` for a pass, `1` for a verified violation, `2` for a tooling or input error, and `3` for an unverified result such as missing evidence. Add `--json` for the audit record. For recurring checks with a saved evidence mapping, use `kestrel verify audit kestrel.verify.json`.
-
-## Analyze existing sessions
+This example uses [Pi](https://pi.dev/) with a configured model provider. Pi uses your provider credentials and billing. From the Kestrel checkout, start a session on a disposable copy of the synthetic verification project.
 
 ```sh
-kestrel usage /path/to/pi-session.jsonl
-kestrel findings /path/to/pi-session.jsonl
-kestrel report --out .kestrel/exports/revision-1 /path/to/pi-session.jsonl
+run_dir=$(mktemp -d)
+cp -R examples/verification "$run_dir/study"
+cd "$run_dir/study"
+
+pi -e "$(kestrel verify pi-extension)" \
+  --kestrel-project kestrel.verify.json \
+  --kestrel-live-audit \
+  --session "$run_dir/session.jsonl"
 ```
 
-Usage separates captured token counts, missing measurements, and cost estimates. Reports include per-session summaries, a checksummed manifest, and a draft methods disclosure. `findings` reads audits retained during a session; use `kestrel audit` for a retrospective check of local artifacts. `report --private` also includes linked observations and individual findings. Add `--trajectory-html` for a [local activity, evidence, and approach view](docs/usage.md#inspect-a-private-trajectory). Use controlled storage and review exports before sharing.
+Ask Pi to use its `edit` tool to change `32` to `33` in `citation.json`, then restore `32` in a separate edit. Keep `source.txt` as the reference. Kestrel records a failed quotation check and then a passing recheck. The edits proceed, and Kestrel keeps its findings in the session record.
 
-| Harness | Saved sessions | Optional runtime coverage |
-| --- | --- | --- |
-| Pi | CLI and ACP | Lifecycle entries; opt-in checks on native `write` and `edit` |
-| Claude Code | CLI and ACP | Managed live audit on native writes and edits |
-| Gemini CLI | CLI and ACP | Local `write_file` audit with explicit advisory feedback only |
-| Codex | Local paginated rollouts | Scoped native `apply_patch` audit with locality and matching completion (`0.176.0-alpha.11`) |
-| OpenCode | CLI and ACP exports | Native `write` audit linked through unsanitized tool metadata |
+## Review a run
 
-No adapter is required or installed by default. When enabled, Pi records lifecycle events for approved projects without automatically auditing writes. Live audits in Pi, Claude Code, Codex, and OpenCode can record findings without intentionally adding model-facing advice; the [usage guide](docs/usage.md) lists mode-specific validation, upgrade steps, and coverage limits. Live audits still add work to the tool path. Advice is an explicit experimental treatment and may disclose evidence to the provider.
+After exiting Pi, list the recorded findings and build a standalone HTML review.
 
-## Compare changes to a workflow
+```sh
+kestrel findings "$run_dir/session.jsonl"
+kestrel run review "$run_dir/review.html" --session "$run_dir/session.jsonl"
+```
 
-Use [pipeline packages](docs/pipelines.md) to version stages and ordinary input files, freeze intermediate handoffs, compare instruction variants, and run the existing agent interface. [Evaluation and review](docs/usage.md#reproduce-and-review-an-evaluation) cover reproducible recipes, saved outcome evidence, and review against project-defined criteria. Confirm promising changes on independent inputs, and keep improvements in ordinary prompts, skills, scripts, or configurations so they can run without Kestrel.
+Open `review.html` locally. Select a check to inspect its criterion, captured evidence, and related tool action. Each finding applies to the bytes and criterion recorded for that check. Review session data before sharing an export.
 
-See [scientific verification examples](examples/scientific_verification), [provenance exports](examples/provenance), and [measurement limits](docs/usage.md#measurement-coverage-and-limits).
+### Run a standalone check
 
-Kestrel is distributed under the [Apache 2.0 license](LICENSE).
+From the Kestrel checkout, this example needs only the Kestrel CLI and the files in the repository.
 
-For project startup, scientist approval, Pi confirmation, and private browser review,
-see the [protocol review workflow](examples/protocol-review/README.md).
+```sh
+kestrel audit examples/verification/kestrel.verify.json
+```
+
+The supplied quotation and split checks both pass. See [scientific verification examples](examples/scientific_verification) for custom verifiers and additional evidence types.
+
+## Agent support
+
+| Agent | Supported runtime checks |
+| --- | --- |
+| [Pi](docs/usage.md#record-pi-activity) | Opt-in audits of native writes and edits. |
+| [Claude Code](docs/usage.md#monitor-claude-code-writes) | Project-local hook for native writes and edits. |
+| [Codex](docs/usage.md#codex-local-patch-audits-and-rollout-import) | Scoped audits of native patches. |
+| [OpenCode](docs/usage.md#opencode-writes-and-saved-sessions) | Native write audits linked through tool metadata. |
+| [Gemini CLI](docs/usage.md#monitor-gemini-cli-writes) | Local write audits with explicit model-facing advice. |
+
+See the [usage guide](docs/usage.md) for configuration, saved-session imports, and coverage by adapter.
+
+## Documentation
+
+- [Protocol review](examples/protocol-review) covers scientist approval, confirmation runs, and evidence review.
+- [Pipeline packages](docs/pipelines.md) cover stage definitions, handoffs, and workflow variants.
+- [Inventory split review](examples/inventory-review) compares a checked artifact with a delivered version.
+- [Provenance exports](examples/provenance) explain how to retain and share research records.
+- [Issues](https://github.com/Future-House/kestrel/issues) is the place to report a bug or propose a change.
+
+**Citation.** If you use Kestrel in research, cite [this repository](https://github.com/Future-House/kestrel) and record the commit SHA you ran.
+
+**License.** [Apache 2.0](LICENSE).
