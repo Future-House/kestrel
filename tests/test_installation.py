@@ -284,3 +284,37 @@ def test_pi_auto_discovers_and_unloads_managed_extension(tmp_path, monkeypatch):
     assert "--kestrel-project" in help_text()
     invoke("uninstall", "--apply")
     assert "--kestrel-project" not in help_text()
+
+
+def test_claude_startup_draft_and_live_audit_are_separate_modes(pi, tmp_path, monkeypatch):
+    from kestrel.integrations.command_hooks import protocol_draft_hook
+
+    (Path(os.environ["PATH"]) / "claude").touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    manifest = tmp_path / "kestrel.verify.json"
+    local = tmp_path / ".claude" / "settings.local.json"
+    local.parent.mkdir()
+    user_hook = {"matcher": "startup", "hooks": [{"type": "command", "command": "echo user"}]}
+    local.write_text(json.dumps({"hooks": {"SessionStart": [user_hook]}}))
+    agent = ("--agent", "claude-code")
+
+    invoke("init", *agent, "--draft-protocol", "--apply")
+    hooks = json.loads(local.read_bytes())["hooks"]
+    assert hooks["SessionStart"][0] == user_hook and "PostToolUse" not in hooks
+    assert "--draft-protocol" in hooks["SessionStart"][1]["hooks"][0]["command"]
+    assert "protocol drafting" in invoke("status", *agent)
+
+    event = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(tmp_path)}
+    result = protocol_draft_hook(json.dumps(event).encode(), manifest)
+    assert result["kestrel.protocol_start/v1"] == "draft_requested"
+    assert "ask the scientist to approve" in result["hookSpecificOutput"]["additionalContext"]
+    assert not manifest.exists()
+    assert protocol_draft_hook(json.dumps({**event, "cwd": "/outside"}).encode(), manifest) == {}
+
+    manifest.write_text("{}")
+    assert protocol_draft_hook(json.dumps(event).encode(), manifest) == {}
+    invoke("init", *agent, "--project", "--apply")
+    hooks = json.loads(local.read_bytes())["hooks"]
+    assert hooks["SessionStart"] == [user_hook] and len(hooks["PostToolUse"]) == 1
+    invoke("uninstall", *agent, "--apply")
+    assert json.loads(local.read_bytes())["hooks"] == {"SessionStart": [user_hook]}

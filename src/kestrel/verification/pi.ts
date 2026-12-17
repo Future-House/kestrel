@@ -1,6 +1,7 @@
 const kestrelApprovedProjects = [];
-import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { open, readFile, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -55,14 +56,18 @@ export default function (pi: ExtensionAPI) {
     const start = performance.now();
     const observation = () => ({
       toolCallId,
+      changedPath: changed,
       probeElapsedSeconds: (performance.now() - start) / 1000,
     });
     let audit;
+    let reason = "manifest_unreadable";
     try {
+      const manifestText = await readFile(project, "utf8");
       if (changed !== undefined) {
         // This is only a negative routing filter, not project validation. Read on
         // each change so edits to requirements/evidence declarations take effect.
-        const manifest = JSON.parse(await readFile(project, "utf8"));
+        reason = "manifest_invalid";
+        const manifest = JSON.parse(manifestText);
         if (manifest.schema_version === "kestrel.verification_project/v1" &&
             Array.isArray(manifest.subjects) && manifest.subjects.every(
               (s: any) => s && typeof s.evidence === "object" && s.evidence !== null &&
@@ -70,30 +75,34 @@ export default function (pi: ExtensionAPI) {
             ) && !manifest.subjects.some((s: any) => Object.values(s.evidence).some(
               (p: any) => resolve(dirname(project), p) === resolve(dirname(project), changed),
             ))) {
-          pi.appendEntry("kestrel.monitor/v1", { ...observation(), outcome: "no_matching_subject" });
+          pi.appendEntry("kestrel.monitor/v1", { ...observation(), outcome: "no_matching_subject", reason: "path_undeclared" });
           return;
         }
       }
       const args = ["verify", "audit", project, "--json"];
       if (changed !== undefined) args.push("--changed", changed);
+      reason = "audit_launch_failed";
       const result = await pi.exec("kestrel", args, {
         cwd: ctx.cwd,
         signal: ctx.signal,
         timeout: 5000,
         maxBuffer: 1_048_576,
       });
+      reason = result.truncated ? "audit_output_truncated" : result.killed ? "audit_interrupted" :
+        "audit_nonzero_exit";
       if (result.code !== 0 || result.killed || result.truncated) throw new Error("Audit unavailable");
+      reason = "invalid_audit_record";
       audit = JSON.parse(result.stdout);
       if (audit.schema_version !== "kestrel.scientific_audit/v1" || !Array.isArray(audit.findings)) {
         throw new Error("Unknown audit schema");
       }
     } catch {
-      pi.appendEntry("kestrel.monitor/v1", { ...observation(), outcome: "unavailable" });
+      pi.appendEntry("kestrel.monitor/v1", { ...observation(), outcome: "unavailable", reason });
       if (ctx.signal?.aborted) return;
       return "Kestrel audit unavailable. Run `kestrel verify audit` on the configured project to diagnose.";
     }
     if (!audit.findings.length) {
-      pi.appendEntry("kestrel.monitor/v1", { ...observation(), outcome: "no_matching_subject" });
+      pi.appendEntry("kestrel.monitor/v1", { ...observation(), outcome: "no_matching_subject", reason: "no_applicable_check" });
       return;
     }
     pi.appendEntry("kestrel.audit/v1", { ...observation(), audit });
@@ -109,11 +118,47 @@ export default function (pi: ExtensionAPI) {
     return message;
   };
 
+  // A read fingerprint describes the bytes delivered to the model. Require an
+  // exact, full text result before equating that result to the file on disk.
+  const capture = async (root: string, absolute: string, delivered?: string) => {
+    const limit = 1_048_576;
+    try {
+      const resolvedRoot = await realpath(root);
+      const resolvedFile = await realpath(absolute);
+      const inside = relative(resolvedRoot, resolvedFile);
+      if (inside === ".." || inside.startsWith("../") || isAbsolute(inside)) return;
+      const file = await open(resolvedFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const before = await file.stat();
+        if (!before.isFile() || before.size > limit) return;
+        const bytes = Buffer.alloc(before.size + 1);
+        let length = 0;
+        while (length < bytes.length) {
+          const { bytesRead } = await file.read(bytes, length, bytes.length - length, null);
+          if (!bytesRead) break;
+          length += bytesRead;
+        }
+        const after = await file.stat();
+        if (length !== before.size || after.mtimeMs !== before.mtimeMs ||
+            after.ctimeMs !== before.ctimeMs || after.size !== before.size) return;
+        const snapshot = bytes.subarray(0, length);
+        if (delivered !== undefined && !snapshot.equals(Buffer.from(delivered, "utf8"))) return;
+        return createHash("sha256").update(snapshot).digest("hex");
+      } finally {
+        await file.close();
+      }
+    } catch {
+      // The tool result remains usable even when a complete version is unknown.
+      return;
+    }
+  };
+
   pi.on("tool_result", async (event, ctx) => {
     const advisory = pi.getFlag("kestrel-advisory") === true || process.env.KESTREL_ADVISORY === "1";
     if (!advisory && pi.getFlag("kestrel-live-audit") !== true && process.env.KESTREL_LIVE_AUDIT !== "1") return;
     const project = projectPath(ctx);
-    if (!project || event.isError || (event.toolName !== "write" && event.toolName !== "edit")) return;
+    if (!project || event.isError ||
+        (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit")) return;
     const path = event.input.path;
     if (typeof path !== "string") return;
     // Pi's built-in file tools accept a leading @ as a file reference.
@@ -126,6 +171,21 @@ export default function (pi: ExtensionAPI) {
     const absolute = resolve(ctx.cwd, normalized);
     const changed = relative(dirname(project), absolute);
     if (changed === ".." || changed.startsWith("../") || isAbsolute(changed)) return;
+    const isRead = event.toolName === "read";
+    if (!isRead || (event.content.length === 1 && event.content[0].type === "text")) {
+      const first = event.content[0];
+      const delivered = isRead && first?.type === "text" ? first.text : undefined;
+      const expected = event.toolName === "write" && typeof event.input.content === "string"
+        ? event.input.content : delivered;
+      const sha256 = await capture(dirname(project), absolute, expected);
+      if (sha256) {
+        pi.appendEntry("kestrel.artifact/v1", {
+          toolCallId: event.toolCallId,
+          version: { path: changed, sha256, operation: event.toolName },
+        });
+      }
+    }
+    if (isRead) return;
     // A requirements change invalidates routing and requires a full audit.
     const message = await check(ctx, absolute === project ? undefined : changed, event.toolCallId);
     if (!advisory || !message) return;

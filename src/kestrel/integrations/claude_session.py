@@ -6,8 +6,19 @@ import os
 import re
 from pathlib import Path
 
-from kestrel.models.observation import Observation, ObservedSession, RecordRef
-from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
+from kestrel.models.observation import (
+    Observation,
+    ObservedSession,
+    RecordedAdvisory,
+    RecordRef,
+)
+from kestrel.models.usage import (
+    Completeness,
+    TokenCounts,
+    UsageScope,
+    UsageSnapshot,
+    UsageSource,
+)
 from kestrel.verification import Audit
 
 
@@ -55,7 +66,10 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     assistants: dict[str, Observation] = {}
     observations: list[Observation] = []
     tools: dict[str, set[str]] = {}
-    audits: dict[str, tuple[Audit, RecordRef]] = {}
+    tool_paths: dict[str, str] = {}
+    draft_requests: dict[str, Observation] = {}
+    audits: dict[str, tuple[Audit, RecordRef, str | None]] = {}
+    deliveries: dict[str, list[RecordedAdvisory]] = {}
     count = 0
     tail = False
     session = None
@@ -75,14 +89,60 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
             kind = row.get("type")
             if row.get("isSidechain") is not False:
                 continue
+            startup = row.get("attachment") if kind == "attachment" else None
+            if (
+                isinstance(startup, dict)
+                and startup.get("type") == "hook_success"
+                and startup.get("hookEvent") == "SessionStart"
+                and startup.get("exitCode") == 0
+                and (startup_session := _text(row.get("sessionId")))
+            ):
+                try:
+                    receipt = json.loads(startup.get("stdout") or "{}")
+                except (TypeError, ValueError):
+                    receipt = {}
+                if (
+                    isinstance(receipt, dict)
+                    and receipt.get("kestrel.protocol_start/v1") == "draft_requested"
+                ):
+                    draft_requests.setdefault(
+                        startup_session,
+                        Observation(
+                            id="protocol-draft-requested",
+                            kind="protocol_draft_requested",
+                            parent_id=None,
+                            origin="kestrel_reported",
+                            record=RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                            recorded_at=_text(row.get("timestamp")),
+                        ),
+                    )
             if kind == "attachment" and session is not None and row.get("sessionId") == session:
                 attachment = row.get("attachment")
-                if (
-                    isinstance(attachment, dict)
-                    and attachment.get("type") == "hook_success"
-                    and attachment.get("hookEvent") == "PostToolUse"
+                if not isinstance(attachment, dict) or attachment.get("hookEvent") != "PostToolUse":
+                    continue
+                call = _text(attachment.get("toolUseID"))
+                if call is None:
+                    continue
+                if attachment.get("type") == "hook_additional_context":
+                    content = attachment.get("content")
+                    # Keep only candidate Kestrel advice, then verify it against the audit output.
+                    if (
+                        isinstance(content, list)
+                        and len(content) == 1
+                        and isinstance(content[0], str)
+                        and len(content[0]) <= 4096
+                        and content[0].startswith("Kestrel verification (advisory):\n")
+                    ):
+                        deliveries.setdefault(call, []).append(
+                            RecordedAdvisory(
+                                message=content[0],
+                                record=RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                                recorded_at=_text(row.get("timestamp")),
+                            )
+                        )
+                elif (
+                    attachment.get("type") == "hook_success"
                     and attachment.get("exitCode") == 0
-                    and (call := _text(attachment.get("toolUseID")))
                     and (stdout := _text(attachment.get("stdout")))
                 ):
                     try:
@@ -91,13 +151,26 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         continue  # Other successful hooks need not return JSON.
                     if isinstance(payload, dict) and "kestrel.audit/v1" in payload:
                         audit = Audit.model_validate(payload["kestrel.audit/v1"])
-                        if call in audits and audits[call][0] != audit:
+                        context = payload.get("hookSpecificOutput")
+                        advice = (
+                            _text(context.get("additionalContext"))
+                            if isinstance(context, dict)
+                            else None
+                        )
+                        if call in audits and (audits[call][0], audits[call][2]) != (
+                            audit,
+                            advice,
+                        ):
                             raise ValueError(
                                 f"conflicting Claude audit for one tool call at line {line}"
                             )
                         audits.setdefault(
                             call,
-                            (audit, RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest())),
+                            (
+                                audit,
+                                RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                                advice,
+                            ),
                         )
             if kind not in ("user", "assistant"):
                 continue
@@ -160,6 +233,16 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     if call is None or name is None:
                         continue
                     tools.setdefault(call, set()).add(name)
+                    args = block.get("input")
+                    if (
+                        name in {"Write", "Edit", "MultiEdit"}
+                        and isinstance(args, dict)
+                        and (file_path := _text(args.get("file_path")))
+                        and (cwd := _text(row.get("cwd")))
+                    ):
+                        local = Path(os.path.abspath(Path(cwd) / file_path))
+                        if local.is_relative_to(cwd) and local != Path(cwd):
+                            tool_paths.setdefault(call, local.relative_to(cwd).as_posix())
                     event, failed = "tool_call", None
                 elif kind == "user" and shape == "tool_result":
                     call = _text(block.get("tool_use_id"))
@@ -181,6 +264,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         recorded_at=timestamp,
                         tool_call_id=call,
                         tool_name=name,
+                        workspace_path=tool_paths.get(call),
                         failed=failed,
                     )
                 )
@@ -198,7 +282,15 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
             else None
         )
         if saved is not None:
-            audit, ref = saved
+            audit, ref, advice = saved
+            delivery = next(
+                (
+                    item
+                    for item in deliveries.get(result.tool_call_id, [])
+                    if item.message == advice and item.record.line > ref.line
+                ),
+                None,
+            )
             checks.append(
                 Observation(
                     id=f"{result.id}:verification",
@@ -210,9 +302,12 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     tool_call_id=result.tool_call_id,
                     tool_result_id=result.id,
                     audit=audit,
+                    advisory=delivery,
                     monitor_outcome="checked",
                 )
             )
+    if session in draft_requests:
+        observations.append(draft_requests[session])
     observations.extend((*assistants.values(), *checks))
     observations.sort(key=lambda o: (o.record.line, o.id))
     return ObservedSession(

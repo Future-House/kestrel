@@ -13,6 +13,7 @@
       }
     ]
   },
+  "outputs": ["splits.json"],
   "subjects": [
     {"id": "calibration-cohorts", "kind": "evaluation", "evidence": {"splits": "splits.json"}}
   ]

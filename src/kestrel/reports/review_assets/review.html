@@ -8,29 +8,14 @@
 <style>@@CSS@@</style>
 </head>
 <body>
-<header aria-label="FutureHouse / Kestrel">
+<header class="brand" aria-label="FutureHouse / Kestrel">
   <img src="data:image/svg+xml;base64,@@WORDMARK@@" alt="FutureHouse" width="163" height="24">
   <span>/</span><span>Kestrel</span>
 </header>
-<main>
-  <div class="run-bar">
-    <section id="protocol" aria-label="Run and protocol">
-      <div class="protocol-line"><small id="stage-count"></small></div>
-    </section>
-    <button type="button" id="inspector-toggle" aria-controls="inspector" aria-expanded="true">Hide details</button>
-  </div>
-  <div id="stages" hidden></div>
-  <div class="workspace">
-    <section aria-label="Recorded trajectory" class="canvas" id="canvas"></section>
-    <aside class="inspector" id="inspector" aria-label="Details">
-      <section id="selection" aria-live="polite"></section>
-      <details id="finding-index"><summary>Other protocol checks</summary><div id="findings"></div></details>
-      <details id="handoff-index"><summary>Handoffs and submissions</summary><div id="handoffs"></div></details>
-    </aside>
-  </div>
-</main>
+<div id="review"></div>
 <script id="payload" type="application/json">@@DATA@@</script>
-<script>@@D3@@</script>
+<script>/* @@D3LICENSE@@ */
+@@D3@@</script>
 <script>@@JS@@</script>
 </body>
 </html>

@@ -153,7 +153,9 @@ def _sealed_claude_group(group: dict) -> dict:
     return {**group, "hooks": [{**hook, "command": hook["command"] + _CLAUDE_MARKER + digest}]}
 
 
-def _claude_group(manifest: Path, *, advisory: bool = False) -> dict:
+def _claude_group(
+    manifest: Path, *, advisory: bool = False, draft_protocol: bool = False
+) -> dict:
     command = shlex.join(
         [
             sys.executable,
@@ -164,13 +166,16 @@ def _claude_group(manifest: Path, *, advisory: bool = False) -> dict:
             "--project",
             str(manifest),
             "--require-project-cwd",
-            "--mode",
-            "advisory" if advisory else "record",
+            *(
+                ["--draft-protocol"]
+                if draft_protocol
+                else ["--mode", "advisory" if advisory else "record"]
+            ),
         ]
     )
     return _sealed_claude_group(
         {
-            "matcher": "Write|Edit|MultiEdit",
+            "matcher": "startup" if draft_protocol else "Write|Edit|MultiEdit",
             "hooks": [{"type": "command", "command": command, "timeout": 5}],
         }
     )
@@ -183,8 +188,31 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _managed_claude_hook(hooks: dict, target: Path) -> tuple[str, int] | None:
+    owned = None
+    for event in ("PostToolUse", "SessionStart"):
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"Expected a Claude hook list at {target}.")
+        for index, group in enumerate(groups):
+            entries = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(entries, list):
+                continue
+            for hook in entries:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if not isinstance(command, str) or _CLAUDE_MARKER not in command:
+                    continue
+                original, _, _ = command.rpartition(_CLAUDE_MARKER)
+                unsigned = {**group, "hooks": [{**hook, "command": original}]}
+                if owned is not None or group != _sealed_claude_group(unsigned):
+                    raise ValueError(f"Modified or duplicate Kestrel hook at {target}.")
+                owned = event, index
+    return owned
+
+
 def _claude_settings(
-    action: str, manifest: Path, *, apply: bool = False, advisory: bool = False
+    action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
+    draft_protocol: bool = False,
 ) -> None:
     target = manifest.parent / ".claude" / "settings.local.json"
     if target.parent.is_symlink():
@@ -194,31 +222,19 @@ def _claude_settings(
         json.loads(before, object_pairs_hook=_unique_json_object) if before is not None else {}
     )
     hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
-    groups = hooks.get("PostToolUse", []) if isinstance(hooks, dict) else None
-    if not isinstance(groups, list):
+    if not isinstance(hooks, dict):
         raise ValueError(f"Expected a Claude settings object with a hook list at {target}.")
-    owned = None
-    for index, group in enumerate(groups):
-        entries = group.get("hooks") if isinstance(group, dict) else None
-        if not isinstance(entries, list):
-            continue
-        for hook in entries:
-            command = hook.get("command") if isinstance(hook, dict) else None
-            if not isinstance(command, str) or _CLAUDE_MARKER not in command:
-                continue
-            original, _, _ = command.rpartition(_CLAUDE_MARKER)
-            unsigned = {**group, "hooks": [{**hook, "command": original}]}
-            if owned is not None or group != _sealed_claude_group(unsigned):
-                raise ValueError(
-                    f"Modified or duplicate Kestrel hook at {target}. Inspect it first."
-                )
-            owned = index
-    desired = _claude_group(manifest, advisory=advisory)
-    current = groups[owned] if owned is not None else None
+    owned = _managed_claude_hook(hooks, target)
+    current = hooks[owned[0]][owned[1]] if owned else None
+    event = "SessionStart" if draft_protocol else "PostToolUse"
+    desired = _claude_group(manifest, advisory=advisory, draft_protocol=draft_protocol)
+    unchanged = bool(owned and owned[0] == event and current == desired)
     if action == "status":
         if current is None:
             state = "not installed"
-        elif current == desired:
+        elif owned[0] == "SessionStart" and current == _claude_group(manifest, draft_protocol=True):
+            state = "up to date (protocol drafting at session start)"
+        elif unchanged:
             state = "up to date (record-only live audit)"
         elif current == _claude_group(manifest, advisory=True):
             state = "up to date (model-facing advice enabled)"
@@ -226,28 +242,35 @@ def _claude_settings(
             state = "update available; existing hook may send advice until updated and restarted"
         typer.echo(f"Claude Code hook: {state} ({target})")
         return
+    if action == "remove" and not owned:
+        typer.echo(f"Claude Code hook is not installed: {target}")
+        return
+    if action == "init" and unchanged:
+        typer.echo(f"Claude Code hook is up to date: {target}")
+        return
+    if owned and (action == "remove" or owned[0] != event):
+        previous_event, index = owned
+        hooks[previous_event].pop(index)
+        if not hooks[previous_event]:
+            del hooks[previous_event]
     if action == "remove":
-        if owned is None:
-            typer.echo(f"Claude Code hook is not installed: {target}")
-            return
-        groups.pop(owned)
-        if not groups:
-            hooks.pop("PostToolUse")
         if not hooks:
             settings.pop("hooks")
         verb = "Remove"
     else:
-        if current == desired:
-            typer.echo(f"Claude Code hook is up to date: {target}")
-            return
-        verb = "Install" if owned is None else "Update"
-        if owned is None:
-            groups.append(desired)
+        verb = "Update" if owned else "Install"
+        if owned and owned[0] == event:
+            hooks[event][owned[1]] = desired
         else:
-            groups[owned] = desired
-        settings.setdefault("hooks", {})["PostToolUse"] = groups
-        mode = "model-facing advice enabled" if advisory else "record-only; no model-facing advice"
-        typer.echo(f"Authorize live audits for {manifest} ({mode}).")
+            hooks.setdefault(event, []).append(desired)
+        settings["hooks"] = hooks
+        if draft_protocol:
+            typer.echo(f"Request a protocol draft at Claude Code startup in {manifest.parent}.")
+        else:
+            mode = (
+                "model-facing advice enabled" if advisory else "record-only; no model-facing advice"
+            )
+            typer.echo(f"Authorize live audits for {manifest} ({mode}).")
     typer.echo(f"{verb} the Claude Code hook at {target}.")
     if not apply:
         typer.echo("Preview only. Repeat with --apply to authorize this change.")
@@ -268,20 +291,31 @@ def init(
     advisory: Annotated[
         bool, typer.Option(help="Enable model-facing advice in the Claude Code hook.")
     ] = False,
+    draft_protocol: Annotated[
+        bool, typer.Option(help="Ask Claude Code to draft a protocol before starting research.")
+    ] = False,
 ) -> None:
     """Preview or install the selected agent's adapter."""
+    if draft_protocol and (agent != Agent.claude or project or advisory):
+        _abort(ValueError("--draft-protocol is a separate Claude Code setup mode."))
     if advisory and agent != Agent.claude:
         _abort(ValueError("Use Pi's --kestrel-advisory launch flag for model-facing advice."))
     if agent == Agent.claude:
         try:
-            manifest = discover_project(Path.cwd())
-            if not project or manifest is None or manifest.is_symlink():
+            manifest = (
+                Path.cwd().resolve() / PROJECT_MANIFEST
+                if draft_protocol
+                else discover_project(Path.cwd())
+            )
+            if (not project and not draft_protocol) or manifest is None or manifest.is_symlink():
                 raise ValueError(
                     "Claude Code setup requires --project and a regular kestrel.verify.json."
                 )
             if not shutil.which("claude"):
                 raise ValueError("Claude Code was not found on PATH.")
-            _claude_settings("init", manifest, apply=apply, advisory=advisory)
+            _claude_settings(
+                "init", manifest, apply=apply, advisory=advisory, draft_protocol=draft_protocol
+            )
         except (OSError, ValueError) as error:
             _abort(error)
         return
@@ -324,8 +358,7 @@ def status(agent: AgentOption = Agent.pi) -> None:
         try:
             manifest = discover_project(Path.cwd())
             typer.echo(f"Verification manifest: {manifest or 'none found'}")
-            if manifest:
-                _claude_settings("status", manifest)
+            _claude_settings("status", manifest or Path.cwd().resolve() / PROJECT_MANIFEST)
         except (OSError, ValueError) as error:
             _abort(error)
         return

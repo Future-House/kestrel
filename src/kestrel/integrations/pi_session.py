@@ -8,12 +8,19 @@ import math
 import os
 import stat
 from collections.abc import Collection, Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import BinaryIO
 
 from pydantic import ValidationError
 
-from kestrel.models.observation import Observation, ObservedSession, RecordedToolCall, RecordRef
+from kestrel.models.observation import (
+    ArtifactVersion,
+    Observation,
+    ObservedSession,
+    RecordedToolCall,
+    RecordRef,
+)
 from kestrel.models.usage import (
     Completeness,
     CostAmount,
@@ -174,18 +181,28 @@ def _observe(entry: dict, ref: RecordRef, kind: str, session_id: str) -> Observa
             obs.origin = "kestrel_reported"
             failed = data.get("failed")
             obs.failed = failed if isinstance(failed, bool) else None
+    elif kind == "custom" and entry.get("customType") == "kestrel.artifact/v1":
+        data = _object(entry.get("data"))
+        obs.origin = "kestrel_reported"
+        obs.kind = "artifact_version"
+        obs.tool_call_id = _text(data.get("toolCallId"))
+        with suppress(ValidationError):
+            obs.artifact = ArtifactVersion.model_validate(data.get("version"))
     elif kind == "custom" and entry.get("customType") in ("kestrel.audit/v1", "kestrel.monitor/v1"):
         data = _object(entry.get("data"))
         obs.origin = "kestrel_reported"
         obs.kind = "verification"
         obs.tool_call_id = _text(data.get("toolCallId"))
         obs.probe_elapsed_seconds = _number(data.get("probeElapsedSeconds"))
+        obs.monitor_reason = _text(data.get("reason"))
+        obs.monitor_path = _text(data.get("changedPath"))
         if entry["customType"] == "kestrel.audit/v1":
             try:
                 obs.audit = Audit.model_validate(data.get("audit"))
                 obs.monitor_outcome = "checked"
             except ValidationError:
                 obs.monitor_outcome = "unavailable"
+                obs.monitor_reason = "invalid_audit_record"
         else:
             outcome = _text(data.get("outcome"))
             obs.monitor_outcome = outcome if outcome in _MONITOR_OUTCOMES else "unavailable"
@@ -305,11 +322,22 @@ def _read_pi_session(
     for obs in observations:
         if obs.kind == "tool_result" and obs.tool_call_id:
             tool_links.setdefault(obs.tool_call_id, []).append(obs.id)
+    by_id = {obs.id: obs for obs in observations}
+
+    def descends(leaf: Observation, ancestor: str) -> bool:
+        parent = leaf.parent_id
+        while parent is not None:
+            if parent == ancestor:
+                return True
+            parent = by_id[parent].parent_id
+        return False
+
     for obs in observations:
-        if obs.kind == "verification" and obs.tool_call_id:
-            ids = tool_links.get(obs.tool_call_id, [])
-            if len(ids) == 1:
-                obs.tool_result_id = ids[0]
+        if obs.kind not in ("verification", "artifact_version") or not obs.tool_call_id:
+            continue
+        ids = tool_links.get(obs.tool_call_id, [])
+        if len(ids) == 1 and (descends(by_id[ids[0]], obs.id) or descends(obs, ids[0])):
+            obs.tool_result_id = ids[0]
     return ObservedSession(
         source_format="pi_session/v3",
         session_id=session_id,

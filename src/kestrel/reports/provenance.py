@@ -136,7 +136,11 @@ def build_research_record(
                 {
                     "ref": ref,
                     **obs.model_dump(
-                        mode="json", exclude={"tool_calls"} if obs.tool_calls is None else None
+                        mode="json",
+                        exclude={
+                            key for key in ("tool_calls", "advisory", "workspace_path")
+                            if getattr(obs, key) is None
+                        },
                     ),
                 }
             )

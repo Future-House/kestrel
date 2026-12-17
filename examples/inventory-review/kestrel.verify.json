@@ -1,0 +1,27 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Split the synthetic inventory into two cohorts of three records.",
+  "protocol": {
+    "id": "inventory-split",
+    "version": 2,
+    "requirements": [
+      {
+        "id": "inventory-assignment",
+        "obligation": "The split must contain exactly the IDs in inventory.csv. Assign each ID exactly once across both cohorts. Put exactly three IDs in development and three in confirmation.",
+        "applies_to": "split",
+        "verifier": "inventory_split_three/v1"
+      }
+    ]
+  },
+  "outputs": ["splits.json"],
+  "subjects": [
+    {
+      "id": "inventory",
+      "kind": "split",
+      "evidence": {
+        "inventory": "inventory.csv",
+        "splits": "splits.json"
+      }
+    }
+  ]
+}

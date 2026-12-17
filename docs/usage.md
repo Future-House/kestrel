@@ -77,6 +77,28 @@ Complete totals require explicit token counts for all captured assistant message
 
 The reader covers all branches saved in a Pi v3 file. By default, even `--private` includes paths, findings, and recorded model and tool labels without copying raw messages or tool payloads. Observations link to source line numbers and digests, and the source-prefix digest covers complete lines only. Re-run after an unterminated final line finishes; a malformed complete line is rejected. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
 
+### Draft a protocol at Claude Code startup
+
+Run `kestrel init --agent claude-code --draft-protocol --apply` from the study
+directory, then start a fresh Claude session and give it the research task. The
+project-local SessionStart hook requests a manifest draft and a stop for scientist
+review. It sends guidance and cannot gate the agent's tools. It never writes or
+approves a manifest. After reviewing the proposed manifest and evidence paths,
+run `kestrel init --agent claude-code --project --apply` to replace drafting
+mode with live auditing for a new session.
+
+### Review Claude Code in the tree dashboard
+
+```sh
+kestrel run review review.html --claude-session /path/to/session.jsonl
+```
+
+The tree follows the saved order of Claude Code main-thread tool results. Select a
+write to review its criterion, checked evidence and linked recheck. The dashboard
+shows advisory text when Claude records matching model-facing context for the
+Kestrel audit. The managed hook audits writes against a manifest supplied before
+launch. A recheck shows a later verdict for the same requirement and evidence path.
+
 ### Inspect a private trajectory
 
 ```sh

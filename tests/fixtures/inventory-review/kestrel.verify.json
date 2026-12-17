@@ -1,0 +1,25 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Create a disjoint synthetic inventory split.",
+  "protocol": {
+    "id": "inventory-split",
+    "version": 1,
+    "requirements": [
+      {
+        "id": "no-overlapping-ids",
+        "obligation": "Development and confirmation have no common inventory ID.",
+        "applies_to": "split",
+        "verifier": "split_disjoint/v1"
+      }
+    ]
+  },
+  "subjects": [
+    {
+      "id": "inventory",
+      "kind": "split",
+      "evidence": {
+        "splits": "splits.json"
+      }
+    }
+  ]
+}
