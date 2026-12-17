@@ -6,7 +6,7 @@ import hashlib
 import os
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -258,6 +258,15 @@ def _capture(root: Path, name: str) -> tuple[Evidence, bytes]:
         path = (root / path).resolve()
         if not path.is_relative_to(root):
             raise ValueError("evidence resolves outside the project")
+    except FileNotFoundError:
+        return Evidence(path=name, state="missing"), b""
+    except (OSError, RuntimeError, ValueError) as exc:
+        return Evidence(path=name, state="unavailable", detail=str(exc)), b""
+    return _capture_file(path, name)
+
+
+def _capture_file(path: Path, name: str) -> tuple[Evidence, bytes]:
+    try:
         if not stat.S_ISREG(path.stat().st_mode):
             raise ValueError("evidence must be a regular file")
         with path.open("rb") as stream:
@@ -283,21 +292,40 @@ def audit(
     A changed path selects subjects that directly declare that file; sibling evidence for
     each selected subject is still read. A full audit does not require change observations.
     """
-    start = time.perf_counter()
     root = root.resolve()
     changed = Path(os.path.abspath(root / changed_path)) if changed_path is not None else None
     if changed is not None and not changed.is_relative_to(root):
         raise ValueError("changed path must be inside the project")
+    subjects = (
+        subject
+        for subject in project.subjects
+        if changed is None
+        or any(Path(os.path.abspath(root / path)) == changed for path in subject.evidence.values())
+    )
+    return _audit(
+        project,
+        subjects,
+        registry,
+        lambda name: _capture(root, name),
+        changed_path=changed.relative_to(root).as_posix() if changed is not None else None,
+    )
+
+
+def _audit(
+    project: Project,
+    subjects: Iterable[Subject],
+    registry: Mapping[str, Verifier],
+    capture: Callable[[str], tuple[Evidence, bytes]],
+    *,
+    changed_path: str | None = None,
+) -> Audit:
+    start = time.perf_counter()
     unknown = sorted({r.verifier for r in project.protocol.requirements} - registry.keys())
     if unknown:
         raise ValueError(f"unknown verifiers: {', '.join(unknown)}")
     findings = []
     captures: dict[str, tuple[Evidence, bytes]] = {}
-    for subject in project.subjects:
-        if changed is not None and not any(
-            Path(os.path.abspath(root / path)) == changed for path in subject.evidence.values()
-        ):
-            continue
+    for subject in subjects:
         for req in project.protocol.requirements:
             if req.applies_to != subject.kind:
                 continue
@@ -310,7 +338,7 @@ def audit(
                     evidence[role] = Evidence(path=None, state="missing")
                     continue
                 if path not in captures:
-                    captures[path] = _capture(root, path)
+                    captures[path] = capture(path)
                 evidence[role], data = captures[path]
                 if evidence[role].state == "read":
                     inputs[role] = data
@@ -355,7 +383,7 @@ def audit(
         protocol_id=project.protocol.id,
         protocol_version=project.protocol.version,
         protocol_sha256=project.protocol.digest(),
-        changed_path=changed.relative_to(root).as_posix() if changed is not None else None,
+        changed_path=changed_path,
         findings=findings,
         elapsed_seconds=time.perf_counter() - start,
     )

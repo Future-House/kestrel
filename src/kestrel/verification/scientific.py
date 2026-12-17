@@ -4,9 +4,10 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, Context, Decimal
 from typing import Annotated
 
-from pydantic import Field, FiniteFloat, TypeAdapter, model_validator
+from pydantic import Field, FiniteFloat, TypeAdapter, field_validator, model_validator
 
 from kestrel.models.common import StrictModel
 from kestrel.models.evidence import EvaluationEvidence, EvidenceRef, EvidenceStatus
@@ -161,18 +162,38 @@ def _controls(inputs: Mapping[str, bytes]) -> Result:
 class ReproductionMetric(StrictModel):
     name: Text
     path: Annotated[list[Text], Field(min_length=1)]
-    absolute_tolerance: Annotated[FiniteFloat, Field(ge=0)]
+    absolute_tolerance: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+
+    @field_validator("absolute_tolerance")
+    @classmethod
+    def within_audit_range(cls, value: Decimal) -> Decimal:
+        if not math.isfinite(value):
+            raise ValueError("Tolerance exceeds the finite range of the audit record.")
+        return value
+
+
+def _decimal_json(data: bytes) -> object:
+    return json.loads(data, parse_float=Decimal, parse_int=Decimal, parse_constant=Decimal)
+
+
+def _within_tolerance(left: Decimal, right: Decimal, tolerance: Decimal) -> bool:
+    # The tolerance is representable in this context. Rounding the nonnegative difference
+    # upward preserves the inclusive comparison without allocating digits for exponent gaps.
+    context = Context(
+        prec=len(tolerance.as_tuple().digits), rounding=ROUND_CEILING, Emin=MIN_EMIN, Emax=MAX_EMAX
+    )
+    return context.subtract(max(left, right), min(left, right)) <= tolerance
 
 
 def _numeric_reproduction(inputs: Mapping[str, bytes]) -> Result:
-    metrics = TypeAdapter(Annotated[list[ReproductionMetric], Field(min_length=1)]).validate_json(
-        inputs["metrics"]
+    metrics = TypeAdapter(Annotated[list[ReproductionMetric], Field(min_length=1)]).validate_python(
+        _decimal_json(inputs["metrics"])
     )
     names = {metric.name for metric in metrics}
     if len(names) != len(metrics):
         raise ValueError("Metric names must be unique.")
-    reported = json.loads(inputs["reported"])
-    reproduced = json.loads(inputs["reproduced"])
+    reported = _decimal_json(inputs["reported"])
+    reproduced = _decimal_json(inputs["reproduced"])
     mismatches = []
     missing = []
     comparisons = []
@@ -183,20 +204,23 @@ def _numeric_reproduction(inputs: Mapping[str, bytes]) -> Result:
                 value = source
                 for field in metric.path:
                     value = value[field]
-                if type(value) not in (int, float) or not math.isfinite(value):
+                if not isinstance(value, Decimal) or not math.isfinite(value):
                     raise ValueError("Expected finite numeric metric.")
                 values.append(value)
         except (KeyError, TypeError, ValueError, OverflowError):
             missing.append(metric.name)
             continue
         reported_value, reproduced_value = values
-        within_tolerance = abs(reported_value - reproduced_value) <= metric.absolute_tolerance
+        within_tolerance = _within_tolerance(
+            reported_value, reproduced_value, metric.absolute_tolerance
+        )
+        # NumericComparison retains its legacy JSON number fields for saved audit consumers.
         comparisons.append(
             NumericComparison(
                 name=metric.name,
-                reported=reported_value,
-                reproduced=reproduced_value,
-                absolute_tolerance=metric.absolute_tolerance,
+                reported=float(reported_value),
+                reproduced=float(reproduced_value),
+                absolute_tolerance=float(metric.absolute_tolerance),
                 within_tolerance=within_tolerance,
             )
         )

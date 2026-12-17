@@ -114,6 +114,50 @@ def check(tmp_path, verifier, inputs):
     return audit(project, tmp_path, BUILTINS).findings[0]
 
 
+@pytest.mark.parametrize(
+    ("reported_value", "rerun_value", "tolerance", "status"),
+    [
+        ("0.3999999999999999999", "0.3", "0.1", Status.PASSED),
+        ("0.4", "0.3", "0.1", Status.PASSED),
+        ("0.4000000000000000001", "0.3", "0.1", Status.FAILED),
+        ("0.4", "0.3", "0.0999999999999999999", Status.FAILED),
+        ("0.40", "0.4", "0", Status.PASSED),
+        ("0.4000000000000000001", "0.4", "0", Status.FAILED),
+        ("1e-1000000", "0", "0", Status.FAILED),
+        ("1", "1e-1000000", "1", Status.PASSED),
+        ("1", "-1e-1000000", "1", Status.FAILED),
+        (None, "0.3", "0.1", Status.UNVERIFIED),
+        ('"0.4"', "0.3", "0.1", Status.UNVERIFIED),
+        ("true", "0.3", "0.1", Status.UNVERIFIED),
+        ("NaN", "0.3", "0.1", Status.UNVERIFIED),
+        ("Infinity", "0.3", "0.1", Status.UNVERIFIED),
+        ("bad JSON", "0.3", "0.1", Status.ERROR),
+        ("0.4", "0.3", "-0.1", Status.ERROR),
+    ],
+)
+def test_numeric_reproduction_decimal_tolerance(
+    tmp_path, reported_value, rerun_value, tolerance, status
+):
+    reported_json = "{}" if reported_value is None else f'{{"value":{reported_value}}}'
+    metric_json = f'[{{"name":"value","path":["value"],"absolute_tolerance":{tolerance}}}]'
+    finding = check(
+        tmp_path,
+        "numeric_reproduction/v1",
+        {
+            "reported": reported_json.encode(),
+            "reproduced": f'{{"value":{rerun_value}}}'.encode(),
+            "metrics": metric_json.encode(),
+        },
+    )
+    assert finding.status == status
+    if status in (Status.PASSED, Status.FAILED):
+        (comparison,) = json.loads(finding.model_dump_json())["comparisons"]
+        assert comparison["within_tolerance"] is (status == Status.PASSED)
+        assert comparison["reported"] == float(reported_value)
+        assert comparison["reproduced"] == float(rerun_value)
+        assert comparison["absolute_tolerance"] == float(tolerance)
+
+
 def test_identity_exact_bytes_and_recovery(tmp_path):
     inputs = {"identity": ref(), "artifact": b"result"}
     assert check(tmp_path, "artifact_identity/v1", inputs).status == Status.PASSED

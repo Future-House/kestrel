@@ -15,6 +15,8 @@ from kestrel.verification import Result, Status, Text, Verifier
 from kestrel.verification.scientific import SCIENTIFIC
 
 _ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "-")
+EXACT_ID_RULE = "exact matching with case and hyphens significant"
+ASCII_ID_RULE = "matching after removing ASCII hyphens and uppercasing ASCII letters"
 
 
 class Quotation(StrictModel):
@@ -48,30 +50,29 @@ def _quote(inputs: Mapping[str, bytes]) -> Result:
     )
 
 
-def _split_overlap(splits: Splits, normalize: Callable[[str], str], label: str) -> Result:
+def _split_overlap(splits: Splits, normalize: Callable[[str], str], rule: str) -> Result:
     count = len(
         {normalize(item) for item in splits.development}
         & {normalize(item) for item in splits.confirmation}
     )
     if count:
-        matched = "IDs" if label == "exact" else "normalized IDs"
         return Result(
             status=Status.FAILED,
-            detail=f"{count} distinct {matched} occur in both declared splits.",
+            detail=f"Found {count} distinct overlapping IDs using {rule}.",
             next_action="Resolve the overlap before interpreting confirmation results.",
         )
-    return Result(status=Status.PASSED, detail=f"No {label} IDs occur in both declared splits.")
+    return Result(status=Status.PASSED, detail=f"No IDs overlap using {rule}.")
 
 
 def _splits(inputs: Mapping[str, bytes]) -> Result:
-    return _split_overlap(Splits.model_validate_json(inputs["splits"]), str, "exact")
+    return _split_overlap(Splits.model_validate_json(inputs["splits"]), str, EXACT_ID_RULE)
 
 
 def _normalized_splits(inputs: Mapping[str, bytes]) -> Result:
     return _split_overlap(
         Splits.model_validate_json(inputs["splits"]),
         lambda item: item.translate(_ASCII_UPPER),
-        "normalized",
+        ASCII_ID_RULE,
     )
 
 
@@ -132,8 +133,8 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
         "split_disjoint_ascii_hyphen_case/v1": Verifier(
             "deterministic",
             ("splits",),
-            "Compares supplied IDs after removing ASCII hyphens and uppercasing ASCII letters. "
-            "Covers only this normalization rule and the declared splits.",
+            f"Uses {ASCII_ID_RULE} on the supplied IDs only. "
+            "Use authoritative canonical IDs for other aliases.",
             _normalized_splits,
         ),
         "inventory_split_three/v1": Verifier(
@@ -145,7 +146,8 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
         "split_disjoint/v1": Verifier(
             "deterministic",
             ("splits",),
-            "Checks supplied IDs only; excludes aliases, near duplicates, exposure and access.",
+            f"Uses {EXACT_ID_RULE} on the supplied IDs only. "
+            "Use authoritative canonical IDs for aliases.",
             _splits,
         ),
     }
