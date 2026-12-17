@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 from kestrel.cli import app
 from kestrel.integrations.kosmos import ARIES_JOB_NAME, KosmosAgentUnderTest
-from kestrel.integrations.kosmos_monitor import KosmosMonitor, read_monitor_state
+from kestrel.integrations.kosmos_monitor import MONITOR_SCHEMA, KosmosMonitor, read_monitor_state
 from kestrel.models.handoff import load_handoff
 from kestrel.pipelines import (
     PIPELINE_RUN_SCHEMA_VERSION,
@@ -567,6 +567,165 @@ def test_single_turn_pipeline_recovers_late_handoff(tmp_path, monkeypatch, nudge
     (frozen / "stage1_out.json").write_text("corrupt")
     result = cli.invoke(app, args)
     assert result.exit_code == 1 and "checksum" in result.output
+
+
+@pytest.fixture(params=["inline", "signed"])
+def competing_handoffs(tmp_path, monkeypatch, request):
+    from kestrel.integrations import kosmos_logs
+
+    entry_names = ("stage1_out.json", "stage_handoff.json", "second-version")
+    class VersionedClient(_FakeKosmosStageClient):
+        def search_data_storage(self, **kwargs):
+            result = super().search_data_storage(**kwargs)
+            for row in result["results"]:
+                if row["data_storage"]["name"] == "second-version":
+                    row["data_storage"]["name"] = "stage_handoff.json"
+            return result
+
+        def get_data_storage_entry(self, entry_id):
+            result = super().get_data_storage_entry(entry_id)
+            storage = result["data_storage"]
+            if storage["name"] == "second-version":
+                storage["name"] = "stage_handoff.json"
+            if request.param == "signed":
+                storage.pop("content")
+                result["storage_locations"] = [{"storage_config": {
+                    "storage_type": "gcs", "signed_url": f"https://storage.example/{entry_id}",
+                }}]
+                storage["version"] = int(str(entry_id).rsplit("-", 1)[1])
+            return result
+
+    client = VersionedClient(entries=_stage1_entries())
+    handoff = json.loads(client.entries["stage_handoff.json"])
+    handoff.update(session_id=client.session_id, project_id=client.project_id)
+    handoff["counts"] = {"coverage_gene_keys": 10}
+    client.entries["stage_handoff.json"] = json.dumps(handoff).encode()
+    handoff["counts"]["coverage_gene_keys"] = 11
+    client.entries["second-version"] = json.dumps(handoff).encode()
+
+    def download(url, path, **kwargs):
+        index = int(url.rsplit("-", 1)[1]) - 1
+        body = client.entries[entry_names[index]]
+        path.write_bytes(body)
+        return 200, len(body), None, None
+
+    monkeypatch.setattr(kosmos_logs, "_download_signed_url", download)
+    original = tmp_path / "original"
+    original.mkdir()
+    state = original / "monitor.json"
+    deployment = {"api_stage": "dev", "api_base_url": client.base_url}
+    binding = {"stage_id": "extract", "handoff_source_name": "stage_handoff.json",
+               "required_outputs": ["stage1_out.json"]}
+    state.write_text(json.dumps({
+        "schema_version": MONITOR_SCHEMA, "session_id": client.session_id,
+        "project_id": client.project_id, "deployment_provenance": deployment,
+        "stage_binding": binding,
+    }))
+
+    def connect(**kwargs):
+        assert kwargs["session_id"] == client.session_id
+        assert kwargs["project_id"] == client.project_id
+        assert kwargs["deployment_provenance"] == deployment
+        return types.SimpleNamespace(client=client)
+
+    monkeypatch.setattr(KosmosMonitor, "from_env", connect)
+    return client, state, tmp_path / "collected"
+
+
+def test_collect_rejects_competing_handoffs(competing_handoffs):
+    client, state, dest = competing_handoffs
+    result = CliRunner().invoke(app, [
+        "kosmos", "collect", "--state", str(state), "--dest", str(dest), "--allow-paid-api",
+    ])
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert json.loads(result.output)["handoff_status"] == "ambiguous"
+    assert [v["storage_entry_id"] for v in json.loads(result.output)["competing_handoffs"]] == [
+        "entry-2", "entry-3",
+    ]
+    assert not dest.exists()
+    assert client.send_kwargs == []
+
+
+def test_collect_explicitly_recovers_the_pinned_version(competing_handoffs, monkeypatch):
+    client, state, dest = competing_handoffs
+    original = state.read_bytes()
+    chosen = client.entries["stage_handoff.json"]
+    digest = _sha256_hex(chosen)
+    args = [
+        "kosmos", "collect", "--state", str(state), "--dest", str(dest), "--allow-paid-api",
+        "--storage-entry-id", "entry-2", "--expected-sha256", digest,
+    ]
+    cli = CliRunner()
+    result = cli.invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    receipt = json.loads((dest / "collection.json").read_bytes())
+    assert receipt["selected_handoff"] == {
+        "storage_entry_id": "entry-2", "sha256": f"sha256:{digest}",
+    }
+    assert receipt["competing_handoffs"] == [{
+        "storage_entry_id": "entry-3",
+        "sha256": "sha256:" + _sha256_hex(client.entries["second-version"]),
+    }]
+    for key in ("deployment_provenance", "project_id", "session_id", "stage_binding"):
+        assert receipt[key] == json.loads(original)[key]
+    frozen = dest / "handoff"
+    assert (frozen / "stage_handoff.json").read_bytes() == chosen
+    for item in load_handoff(frozen / "handoff.json").outputs:
+        assert sha256_file(frozen / item.name) == item.sha256
+    assert state.read_bytes() == original
+    assert client.send_kwargs == []
+
+    def unexpected(**kwargs):
+        pytest.fail("Retry must not contact Edison")
+
+    monkeypatch.setattr(KosmosMonitor, "from_env", unexpected)
+    assert cli.invoke(app, args).exit_code == 0
+    assert cli.invoke(app, args[:-4]).exit_code == 1
+    assert cli.invoke(app, [*args[:-1], "0" * 64]).exit_code == 1
+    (frozen / "stage_handoff.json").write_text("corrupt")
+    assert cli.invoke(app, args).exit_code == 1
+
+
+@pytest.mark.parametrize("failure", [
+    "unknown_id", "companion_id", "digest", "companion", "stage", "session", "project", "route",
+    "missing_session",
+])
+def test_failed_handoff_selection_publishes_nothing(competing_handoffs, monkeypatch, failure):
+    client, state, dest = competing_handoffs
+    original = state.read_bytes()
+    entry_id = "entry-2"
+    if failure in {"stage", "session", "project", "companion", "missing_session"}:
+        handoff = json.loads(client.entries["stage_handoff.json"])
+        if failure == "companion":
+            handoff["outputs"][0]["sha256"] = "0" * 64
+        elif failure == "missing_session":
+            handoff.pop("session_id")
+        else:
+            handoff[f"{failure}_id"] = "foreign"
+        client.entries["stage_handoff.json"] = json.dumps(handoff).encode()
+    digest = _sha256_hex(client.entries["stage_handoff.json"])
+    if failure == "unknown_id":
+        entry_id = "entry-99"
+    if failure == "companion_id":
+        entry_id = "entry-1"  # Exists, but is a companion, not a handoff.
+    if failure == "digest":
+        digest = _sha256_hex(client.entries["second-version"])
+    if failure == "route":
+        monkeypatch.setattr(client, "get_session", lambda *a: {"project_id": "foreign"})
+    result = CliRunner().invoke(app, [
+        "kosmos", "collect", "--state", str(state), "--dest", str(dest), "--allow-paid-api",
+        "--storage-entry-id", entry_id, "--expected-sha256", digest,
+    ])
+    assert result.exit_code == 1, (result.output, result.exception)
+    expected = {
+        "unknown_id": "unavailable", "companion_id": "unavailable",
+        "digest": "checksum", "route": "recorded project",
+    }.get(failure, '"handoff_status": "incomplete"')
+    assert expected in result.output
+    assert not dest.exists()
+    assert not list(dest.parent.glob(".kestrel-collect-*"))
+    assert state.read_bytes() == original
+    assert client.send_kwargs == []
 
 
 def test_fresh_stage_cli_does_not_replay_ambiguous_dispatch(recoverable_stage, monkeypatch):

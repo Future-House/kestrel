@@ -2233,6 +2233,12 @@ def kosmos_migrate(
 def kosmos_collect(
     state: Annotated[Path, typer.Option(help="Saved Kosmos launch or monitor receipt.")],
     dest: Annotated[Path, typer.Option(help="Fresh destination outside the original log.")],
+    storage_entry_id: Annotated[
+        str | None, typer.Option(help="Select this project storage entry, with --expected-sha256.")
+    ] = None,
+    expected_sha256: Annotated[
+        str | None, typer.Option(help="Pin the selected source manifest to this SHA-256 digest.")
+    ] = None,
     allow_paid_api: Annotated[
         bool, typer.Option(help="Authorize live, read-only Edison requests.")
     ] = False,
@@ -2243,10 +2249,14 @@ def kosmos_collect(
     if not allow_paid_api:
         _pipeline_fail(ValueError("kosmos collect needs --allow-paid-api for live reads"))
     try:
-        result = collect_kosmos_handoff(state, dest)
+        result = collect_kosmos_handoff(
+            state, dest, storage_entry_id=storage_entry_id, expected_sha256=expected_sha256,
+        )
     except (ValueError, OSError, ImportError) as exc:
         _pipeline_fail(exc)
-    typer.echo(json.dumps({k: v for k, v in result.items() if k != "stage_binding"}))
+    typer.echo(json.dumps({
+        k: v for k, v in result.items() if k not in {"stage_binding", "deployment_provenance"}
+    }))
     if result["handoff_status"] != "verified":
         raise typer.Exit(1)
 

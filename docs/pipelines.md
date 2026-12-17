@@ -488,6 +488,24 @@ row is complete. It makes no requests, so `missing_child_session_ids` still need
 usage reads before their spend can be reported. It covers child chat sessions only; trajectory
 children come from project tasks.
 
+When more than one distinct handoff passes validation, default collection reports `ambiguous`
+with the observed storage entry IDs and SHA-256 digests and publishes nothing. After reviewing the
+versions, select one explicitly into a fresh destination:
+
+```bash
+kestrel kosmos collect --state RUN/extract/log/monitor.json \
+  --dest RECOVERY --allow-paid-api \
+  --storage-entry-id "$ENTRY_ID" --expected-sha256 "$SOURCE_SHA256"
+```
+
+`SOURCE_SHA256` is the digest of the source manifest bytes, not of the derived `handoff.json`.
+The entry must appear under the bound handoff name in the recorded project's storage search and
+its manifest must identify the recorded session, project, and stage. The source and its companions
+still have to pass normal validation; collection never falls back to another version. The receipt
+records `selected_handoff` and `competing_handoffs` (other entries under the same name, with a null
+digest if a body was unavailable). To reuse the same successful destination, supply the same
+selection and bound receipt.
+
 `observer_exit_reason` records the original local observer outcome. A `verified` handoff does
 not establish that the provider turn ended, so `provider_completion` remains `unknown`.
 `cost_usd.session_and_this_project` is a lower bound. The receipt lists unresolved child-session
