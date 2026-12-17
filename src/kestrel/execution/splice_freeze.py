@@ -99,6 +99,14 @@ def iter_named_sources(log_dir: Path, name: str) -> Iterator[Path | bytes]:
     for path in (direct, mirror):
         if path.is_file():
             yield path
+    for _, src in _named_storage_sources(entries, name):
+        if src is not None:
+            yield src
+
+
+def _named_storage_sources(
+    entries: Sequence[Path], name: str
+) -> Iterator[tuple[str, Path | bytes | None]]:
     for path in entries:
         try:
             payload = json.loads(path.read_bytes())
@@ -107,15 +115,21 @@ def iter_named_sources(log_dir: Path, name: str) -> Iterator[Path | bytes]:
         if _entry_name(payload) != name:
             continue
         if text := _entry_text(payload):
-            yield text.encode("utf-8")
+            yield path.stem, text.encode("utf-8")
             continue
         sidecar = path.with_suffix(".content")
-        if sidecar.is_file():
-            try:
-                if sidecar.stat().st_size > 0:
-                    yield sidecar
-            except OSError:
-                continue
+        try:
+            src = sidecar if sidecar.stat().st_size > 0 else None
+        except OSError:
+            src = None
+        yield path.stem, src
+
+
+def named_storage_bodies(log_dir: Path, name: str) -> Iterator[tuple[str, bytes | None]]:
+    """Yield harvested storage entry IDs and bodies, without filename mirrors."""
+    _, _, *entries = named_record_paths(log_dir, [name])
+    for entry_id, src in _named_storage_sources(entries, name):
+        yield entry_id, src.read_bytes() if isinstance(src, Path) else src
 
 
 def _source_sha256(src: Path | bytes) -> str:
@@ -400,13 +414,16 @@ def verify_stage_handoff(
     *,
     stage_binding: Mapping[str, Any],
     expected_session_id: str | None = None,
+    expected_project_id: str | None = None,
+    source_body: bytes | None = None,
 ) -> tuple[str, tuple[bytes, HandoffManifest] | None]:
     """Verify a stage's completed handoff manifest and companions against ``stage_binding``.
 
     Excludes any candidate handoff whose SHA-256 matches ``stage_binding['input_checksums']``,
     matches ``stage_binding['stage_id']`` against ``stage_id``/``splice_id``, requires
     ``pending == []`` (``n_pending == 0``), and verifies every declared/required companion
-    file's SHA-256 across all harvested project entries.
+    file's SHA-256 across all harvested project entries. When ``source_body`` pins a
+    specific revision, its session and project IDs must match the supplied IDs exactly.
     """
     source_name = stage_binding.get("handoff_source_name")
     if (
@@ -449,7 +466,8 @@ def verify_stage_handoff(
     seen: set[bytes] = set()
     excluded_source_sha = excluded_input_shas.get(source_name)
 
-    for body in named_bytes(log_dir, source_name):
+    bodies = named_bytes(log_dir, source_name) if source_body is None else (source_body,)
+    for body in bodies:
         if body in seen:
             continue
         seen.add(body)
@@ -468,8 +486,13 @@ def verify_stage_handoff(
         cand_stage = source.get("stage_id") or source.get("splice_id")
         if expected_stage_id is not None and cand_stage != expected_stage_id:
             continue
-        cand_session = source.get("session_id")
-        if expected_session_id is not None and cand_session not in (None, expected_session_id):
+        if any(
+            expected is not None and source.get(field) != expected
+            and (source_body is not None or source.get(field) is not None)
+            for field, expected in (
+                ("session_id", expected_session_id), ("project_id", expected_project_id),
+            )
+        ):
             continue
         raw_outputs = source.get("outputs")
         if not isinstance(raw_outputs, list):
@@ -575,6 +598,8 @@ def freeze_verified_stage_handoff(
     *,
     stage_binding: Mapping[str, Any],
     expected_session_id: str | None = None,
+    expected_project_id: str | None = None,
+    source_body: bytes | None = None,
 ) -> dict[str, Any]:
     """Materialize a verified stage handoff + companions and ``handoff.json`` into ``freeze_dir``.
 
@@ -591,6 +616,8 @@ def freeze_verified_stage_handoff(
         log_dir,
         stage_binding=stage_binding,
         expected_session_id=expected_session_id,
+        expected_project_id=expected_project_id,
+        source_body=source_body,
     )
     if status != "available" or selected is None:
         return {

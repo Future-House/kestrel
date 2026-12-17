@@ -1787,14 +1787,17 @@ def _select_signed_url_candidates(
     candidates: Sequence[_SignedUrlCandidate],
     *,
     signed_url_names: Collection[str] | None,
+    all_signed_url_revisions: bool = False,
 ) -> list[_SignedUrlCandidate]:
-    """Filter non-inlined entries to requested names and latest revisions per filename."""
+    """Filter non-inlined entries by name and, by default, prefer latest revisions."""
     wanted = {str(n) for n in signed_url_names} if signed_url_names is not None else None
     filtered = [
         item
         for item in candidates
         if wanted is None or (item[2] is not None and item[2] in wanted)
     ]
+    if all_signed_url_revisions:
+        return filtered
     by_name: dict[str, list[_SignedUrlCandidate]] = {}
     ordered_names: list[str] = []
     unnamed: list[_SignedUrlCandidate] = []
@@ -2250,6 +2253,7 @@ def harvest_kosmos_session(
     max_signed_url_bytes: int | None = DEFAULT_MAX_SIGNED_URL_BYTES,
     max_total_signed_url_bytes: int | None = DEFAULT_MAX_TOTAL_SIGNED_URL_BYTES,
     signed_url_names: Collection[str] | None = None,
+    all_signed_url_revisions: bool = False,
     signed_url_opener: Any = None,
     include_trajectories: bool = True,
     harvest_mode: str = "full",
@@ -2768,6 +2772,7 @@ def harvest_kosmos_session(
             selected_signed = _select_signed_url_candidates(
                 non_inlined,
                 signed_url_names=signed_url_names,
+                all_signed_url_revisions=all_signed_url_revisions,
             )
 
             # Pre-download uncached signed_url targets concurrently (bounded) when safe,

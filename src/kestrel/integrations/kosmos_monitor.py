@@ -13,6 +13,8 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import shutil
 import signal
 import time
 from collections.abc import Mapping
@@ -25,7 +27,7 @@ from typing import Any
 from kestrel.api.files import atomic_write_text
 from kestrel.execution.splice_freeze import (
     freeze_verified_stage_handoff,
-    named_bytes,
+    named_storage_bodies,
     verify_stage_handoff,
 )
 from kestrel.integrations.edison import _status
@@ -40,7 +42,10 @@ from kestrel.integrations.kosmos_logs import (
     _payload_project_id,
     _row_session_id,
     _row_task_id,
+    _search_entry_id,
+    _search_entry_name,
     _session_created_at,
+    _session_project_id,
     dump_jsonable,
     extract_child_session_ids,
     extract_linked_child_session_ids,
@@ -926,8 +931,21 @@ class KosmosMonitor:
             self._child_session_usage_errors.pop(cid, None)
 
 
-def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
-    """Collect a bound handoff once, without running the observer or mutating Edison."""
+def collect_kosmos_handoff(
+    state_path: Path,
+    dest: Path,
+    *,
+    storage_entry_id: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Collect a bound handoff once, optionally pinning its storage entry and bytes."""
+    selection = None
+    if storage_entry_id is not None or expected_sha256 is not None:
+        digest = (expected_sha256 or "").lower().removeprefix("sha256:")
+        if not (storage_entry_id and storage_entry_id.strip()
+                and re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("Supply both --storage-entry-id and a valid --expected-sha256")
+        selection = {"storage_entry_id": storage_entry_id, "sha256": f"sha256:{digest}"}
     saved = read_monitor_state(state_path)
     binding = saved.get("stage_binding")
     source = binding.get("handoff_source_name") if isinstance(binding, dict) else None
@@ -937,6 +955,8 @@ def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
     if not isinstance(deployment, dict) or not (deployment.get("api_stage")
                                                  or deployment.get("api_base_url")):
         raise ValueError("Kosmos receipt is missing deployment provenance")
+    if selection and not (isinstance(binding.get("stage_id"), str) and binding["stage_id"].strip()):
+        raise ValueError("Explicit selection requires a recorded stage ID")
     required = (saved.get("required_outputs") or binding.get("required_outputs")
                 or binding.get("handoff_files") or [])
     if not isinstance(required, list) or any(not isinstance(n, str) for n in required):
@@ -959,9 +979,13 @@ def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
         if (
             not isinstance(prior, dict) or prior.get("stage_binding") != binding
             or any(prior.get(k) != v for k, v in identity.items())
+            or prior.get("deployment_provenance", None if selection else deployment) != deployment
+            or prior.get("selected_handoff") != selection
         ):
-            raise ValueError("Existing collection belongs to a different session or stage")
+            raise ValueError("Existing collection does not match the bound receipt and selection")
         path = dest / "handoff" / "handoff.json"
+        if selection and sha256_file(path.parent / source) != selection["sha256"]:
+            raise ValueError("Selected source checksum failed verification")
         if sha256_file(path) != prior.get("handoff_sha256") or any(
             out.name != Path(out.name).name or out.path != out.name
             or sha256_file(path.parent / out.name) != out.sha256
@@ -985,6 +1009,7 @@ def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
                 monitor.client, log, **identity,
                 persona_id=saved.get("persona_id"), job_name=saved.get("job_name"),
                 run_id=binding.get("run_id"), harvest_mode="slim", signed_url_names=names,
+                all_signed_url_revisions=True,
                 linked_child_session_ids={
                     *(saved.get("linked_child_session_ids") or ()), *unresolved,
                     *(cid for cid, reason in previous_rejections.items()
@@ -998,14 +1023,42 @@ def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
                 exclude_project_ids=saved.get("upstream_project_ids"),
             )
 
+        def source_versions() -> dict[str, bytes | None]:
+            # Use the project-scoped search as the index, even if an entry body fetch failed.
+            index = log / "files" / "project_search.json"
+            rows = json.loads(index.read_bytes()) if index.is_file() else []
+            bodies = dict(named_storage_bodies(log, source))
+            return {
+                eid: bodies.get(eid) for row in rows
+                if _search_entry_name(row) == source and (eid := _search_entry_id(row))
+            }
+
+        def selected_body(versions: dict[str, bytes | None]) -> bytes | None:
+            if selection is None:
+                return None
+            session_path = log / "session.json"
+            session = json.loads(session_path.read_bytes()) if session_path.is_file() else None
+            if (_session_project_id(session) != identity["project_id"]
+                    or _row_session_id(session) not in (None, identity["session_id"])):
+                raise ValueError("Cannot verify the recorded session in the recorded project")
+            body = versions.get(selection["storage_entry_id"])
+            if body is None:
+                raise ValueError("Selected entry is unavailable under the bound handoff name")
+            if f"sha256:{hashlib.sha256(body).hexdigest()}" != selection["sha256"]:
+                raise ValueError("Selected storage entry checksum does not match --expected-sha256")
+            return body
+
         manifest = harvest()
+        versions = source_versions()
+        body = selected_body(versions)
         initial_names = names.copy()
-        # Legacy receipts have only the source name. Fetch additional declared companions
-        # and let the normal validator select a unique revision by checksum.
-        for body in named_bytes(log, source):
+        # Legacy receipts may omit declared companions. Discover names from the source bytes.
+        for body_candidate in ((body,) if body is not None else versions.values()):
+            if body_candidate is None:
+                continue
             try:
-                candidate = json.loads(body)
-            except ValueError:
+                candidate = json.loads(body_candidate)
+            except (UnicodeDecodeError, ValueError):
                 continue
             outputs = candidate.get("outputs") if isinstance(candidate, dict) else None
             if isinstance(outputs, list):
@@ -1017,13 +1070,27 @@ def collect_kosmos_handoff(state_path: Path, dest: Path) -> dict[str, Any]:
                     ):
                         names.add(name)
         if names != initial_names:
+            shutil.rmtree(log)
             manifest = harvest()
+            versions = source_versions()
+            body = selected_body(versions)
+        if selection is None and any(candidate is None for candidate in versions.values()):
+            raise ValueError("Cannot establish a unique handoff: a storage entry is unreadable")
         frozen = freeze_verified_stage_handoff(
             log, staged / "handoff", stage_binding=binding, expected_session_id=saved["session_id"],
+            expected_project_id=saved["project_id"], source_body=body,
         )
         result = {
             **identity,
+            "deployment_provenance": deployment,
             "stage_binding": binding,
+            "selected_handoff": selection,
+            "competing_handoffs": [
+                {"storage_entry_id": eid,
+                 "sha256": f"sha256:{hashlib.sha256(candidate).hexdigest()}" if candidate else None}
+                for eid, candidate in sorted(versions.items())
+                if selection is None or eid != selection["storage_entry_id"]
+            ] if selection or frozen["status"] == "ambiguous" else [],
             "observer_exit_reason": saved.get("observation_exit_reason"),
             "provider_completion": "unknown",
             "handoff_status": "verified" if frozen["frozen"] else frozen["status"],
