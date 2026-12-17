@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID
 
+from kestrel import __version__
 from kestrel.integrations.edison_usage import execution_type_arg
 from kestrel.usage.spans import unique_executions, unique_known_usd
 
@@ -1231,6 +1232,44 @@ def _extract_session_ids_from_value(
                 walk(item)
 
     walk(value)
+
+
+# Bump when harvested manifest fields change, so readers can tell which ledgers a capture has.
+# v2: ``linked_child_session_ids`` is always derived from the parent conversation.
+CAPTURE_SCHEMA = "kestrel.kosmos_capture/v2"
+
+
+def audit_child_session_ledger(log_dir: Path) -> dict[str, Any]:
+    """Compare a saved capture's child-session ledger with handles in its saved conversation.
+
+    Reads ``manifest.json`` and ``conversation.json`` from ``log_dir`` and makes no requests.
+    ``status`` is ``complete`` when every discovered handle is in the ledger or was rejected
+    for scope, ``incomplete`` when some are missing, and ``ledger_not_captured`` when the
+    manifest predates the ``linked_child_session_ids`` field. Missing IDs still need their
+    own usage reads; this check does not establish their spend.
+    """
+    manifest = json.loads((log_dir / "manifest.json").read_text(encoding="utf-8"))
+    conv = json.loads((log_dir / "conversation.json").read_text(encoding="utf-8"))
+    session_id = manifest.get("session_id")
+    found = extract_linked_child_session_ids(
+        conv, parent_session_id=session_id, project_id=manifest.get("project_id")
+    )
+    captured = "linked_child_session_ids" in manifest
+    ledger = {_norm_session_id(x) for x in manifest.get("linked_child_session_ids") or ()}
+    excluded = {_norm_session_id(x) for x in manifest.get("excluded_child_session_ids") or ()}
+    missing = [x for x in found if x not in ledger and x not in excluded]
+    status = "ledger_not_captured" if not captured else "incomplete" if missing else "complete"
+    return {
+        "log_dir": str(log_dir),
+        "session_id": session_id,
+        "capture_schema": manifest.get("capture_schema"),
+        "kestrel_version": manifest.get("kestrel_version"),
+        "status": status,
+        "n_conversation_handles": len(found),
+        "n_ledger": len(ledger) if captured else None,
+        "n_excluded": len(excluded),
+        "missing_child_session_ids": missing,
+    }
 
 
 def extract_linked_child_session_ids(
@@ -3131,6 +3170,8 @@ def harvest_kosmos_session(
     )
 
     manifest = {
+        "capture_schema": CAPTURE_SCHEMA,
+        "kestrel_version": __version__,
         "run_id": run_id,
         "session_id": session_id,
         "project_id": project_id,

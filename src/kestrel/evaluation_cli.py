@@ -2251,6 +2251,27 @@ def kosmos_collect(
         raise typer.Exit(1)
 
 
+@kosmos_app.command("audit-children")
+def kosmos_audit_children(
+    log_dirs: Annotated[
+        list[Path], typer.Argument(help="Saved capture log directories with manifest.json.")
+    ],
+) -> None:
+    """Check saved child-session ledgers against handles in each saved conversation; offline."""
+    from kestrel.integrations.kosmos_logs import audit_child_session_ledger
+
+    rows = []
+    for log_dir in log_dirs:
+        try:
+            rows.append(audit_child_session_ledger(log_dir))
+        except (OSError, ValueError) as exc:
+            rows.append({"log_dir": str(log_dir), "status": "error", "error": str(exc)})
+    for row in rows:
+        typer.echo(json.dumps(row))
+    if any(row["status"] != "complete" for row in rows):
+        raise typer.Exit(1)
+
+
 @kosmos_app.command("monitor")
 def kosmos_monitor(
     session_id: Annotated[

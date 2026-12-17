@@ -471,6 +471,23 @@ with the same destination; no result is published. If it succeeds, retrying with
 receipt and destination rechecks the frozen checksums and returns the saved result without
 making new Edison requests.
 
+Each harvested `manifest.json` records `capture_schema` and `kestrel_version`. Captures from
+before `kestrel.kosmos_capture/v2` may lack the child-session ledger, so an empty or absent
+`linked_child_session_ids` there does not mean the parent launched no child sessions. Check
+saved captures offline:
+
+```bash
+kestrel kosmos audit-children RUN/extract/log [MORE_LOG_DIRS ...]
+```
+
+The command re-runs child-session discovery on each saved `conversation.json` and prints one
+JSON row per log directory. `status` is `complete` when every `chat:<id>` or subagent handle
+is in the ledger or was rejected for scope, `incomplete` when handles are missing, and
+`ledger_not_captured` when the manifest has no ledger field. It exits nonzero unless every
+row is complete. It makes no requests, so `missing_child_session_ids` still need scoped
+usage reads before their spend can be reported. It covers child chat sessions only; trajectory
+children come from project tasks.
+
 `observer_exit_reason` records the original local observer outcome. A `verified` handoff does
 not establish that the provider turn ended, so `provider_completion` remains `unknown`.
 `cost_usd.session_and_this_project` is a lower bound. The receipt lists unresolved child-session

@@ -11,6 +11,8 @@ import pytest
 from kestrel.execution.runner import AgentIncomplete
 from kestrel.integrations.kosmos import KosmosAgentUnderTest
 from kestrel.integrations.kosmos_logs import (
+    CAPTURE_SCHEMA,
+    audit_child_session_ledger,
     child_session_activity_state,
     extract_linked_child_session_ids,
     harvest_kosmos_session,
@@ -538,3 +540,56 @@ def test_passive_monitor_and_harvest_roll_child_session_usage(tmp_path: Path) ->
     assert manifest["linked_child_session_ids"] == [CHILD_A]
     assert manifest["cost_usd"]["this_project_child_sessions"] == pytest.approx(0.25)
     assert manifest["cost_usd"]["session_and_this_project"] == pytest.approx(1.75)
+    assert manifest["capture_schema"] == CAPTURE_SCHEMA
+    assert manifest["kestrel_version"]
+    assert audit_child_session_ledger(tmp_path / "harvest")["status"] == "complete"
+
+
+def _saved_capture(log_dir: Path, manifest: dict[str, Any], child_ids: list[str]) -> Path:
+    log_dir.mkdir(parents=True)
+    (log_dir / "manifest.json").write_text(json.dumps(manifest))
+    (log_dir / "conversation.json").write_text(json.dumps(_conv_with_child_handles(child_ids)))
+    return log_dir
+
+
+@pytest.mark.parametrize(
+    ("ledger", "excluded", "status", "missing"),
+    [
+        (None, [], "ledger_not_captured", [CHILD_A, CHILD_B]),
+        ([CHILD_A], [], "incomplete", [CHILD_B]),
+        ([CHILD_A], [CHILD_B], "complete", []),
+        ([CHILD_A, CHILD_B], [], "complete", []),
+    ],
+)
+def test_audit_child_session_ledger_flags_uncaptured_and_missing_handles(
+    tmp_path: Path, ledger: list[str] | None, excluded: list[str], status: str, missing: list[str]
+) -> None:
+    manifest: dict[str, Any] = {"session_id": PARENT_ID, "project_id": PROJECT_ID,
+                                "child_execution_ids": [], "excluded_child_session_ids": excluded}
+    if ledger is not None:
+        manifest["linked_child_session_ids"] = ledger
+    log = _saved_capture(tmp_path / "log", manifest, [CHILD_A, CHILD_B])
+    row = audit_child_session_ledger(log)
+    assert row["status"] == status
+    assert row["missing_child_session_ids"] == missing
+    assert row["n_conversation_handles"] == 2
+    assert row["n_ledger"] == (None if ledger is None else len(ledger))
+
+
+def test_audit_children_cli_exits_nonzero_for_any_gap(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from kestrel.evaluation_cli import app
+
+    base = {"session_id": PARENT_ID, "project_id": PROJECT_ID}
+    good_manifest = {**base, "linked_child_session_ids": [CHILD_A]}
+    good = _saved_capture(tmp_path / "good", good_manifest, [CHILD_A])
+    old = _saved_capture(tmp_path / "old", base, [CHILD_A])
+    runner = CliRunner()
+    ok = runner.invoke(app, ["kosmos", "audit-children", str(good)])
+    assert ok.exit_code == 0, ok.output
+    absent = tmp_path / "absent"
+    bad = runner.invoke(app, ["kosmos", "audit-children", str(good), str(old), str(absent)])
+    assert bad.exit_code == 1
+    rows = [json.loads(line) for line in bad.output.splitlines()]
+    assert [r["status"] for r in rows] == ["complete", "ledger_not_captured", "error"]
