@@ -1,17 +1,19 @@
 """Bounded scientific checks over captured artifacts; no execution or source lookup."""
 
 import hashlib
+import json
 import math
 from collections.abc import Mapping
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, Context, Decimal
 from typing import Annotated
 
-from pydantic import Field, FiniteFloat, TypeAdapter, model_validator
+from pydantic import Field, FiniteFloat, TypeAdapter, field_validator, model_validator
 
 from kestrel.models.common import StrictModel
 from kestrel.models.evidence import EvaluationEvidence, EvidenceRef, EvidenceStatus
 from kestrel.variants.detection import VariantDetection, VariantOutcome, classify
 from kestrel.variants.models import Direction
-from kestrel.verification import Result, Status, Text, Verifier
+from kestrel.verification import NumericComparison, Result, Status, Text, Verifier
 
 
 class ReportedMeasurement(StrictModel):
@@ -141,8 +143,7 @@ def _controls(inputs: Mapping[str, bytes]) -> Result:
             next_action="Inspect grader, intervention and threshold; retain unexpected responses.",
         )
     if missing or no_data:
-        return Result(
-            status=Status.UNVERIFIED,
+        return Result.missing_evidence(
             detail=f"Missing control results or paired data: {', '.join(missing + no_data)}.",
             next_action="Supply all planned control results with paired graded observations.",
         )
@@ -158,7 +159,98 @@ def _controls(inputs: Mapping[str, bytes]) -> Result:
     )
 
 
+class ReproductionMetric(StrictModel):
+    name: Text
+    path: Annotated[list[Text], Field(min_length=1)]
+    absolute_tolerance: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+
+    @field_validator("absolute_tolerance")
+    @classmethod
+    def within_audit_range(cls, value: Decimal) -> Decimal:
+        if not math.isfinite(value):
+            raise ValueError("Tolerance exceeds the finite range of the audit record.")
+        return value
+
+
+def _decimal_json(data: bytes) -> object:
+    return json.loads(data, parse_float=Decimal, parse_int=Decimal, parse_constant=Decimal)
+
+
+def _within_tolerance(left: Decimal, right: Decimal, tolerance: Decimal) -> bool:
+    # The tolerance is representable in this context. Rounding the nonnegative difference
+    # upward preserves the inclusive comparison without allocating digits for exponent gaps.
+    context = Context(
+        prec=len(tolerance.as_tuple().digits), rounding=ROUND_CEILING, Emin=MIN_EMIN, Emax=MAX_EMAX
+    )
+    return context.subtract(max(left, right), min(left, right)) <= tolerance
+
+
+def _numeric_reproduction(inputs: Mapping[str, bytes]) -> Result:
+    metrics = TypeAdapter(Annotated[list[ReproductionMetric], Field(min_length=1)]).validate_python(
+        _decimal_json(inputs["metrics"])
+    )
+    names = {metric.name for metric in metrics}
+    if len(names) != len(metrics):
+        raise ValueError("Metric names must be unique.")
+    reported = _decimal_json(inputs["reported"])
+    reproduced = _decimal_json(inputs["reproduced"])
+    mismatches = []
+    missing = []
+    comparisons = []
+    for metric in metrics:
+        try:
+            values = []
+            for source in (reported, reproduced):
+                value = source
+                for field in metric.path:
+                    value = value[field]
+                if not isinstance(value, Decimal) or not math.isfinite(value):
+                    raise ValueError("Expected finite numeric metric.")
+                values.append(value)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            missing.append(metric.name)
+            continue
+        reported_value, reproduced_value = values
+        within_tolerance = _within_tolerance(
+            reported_value, reproduced_value, metric.absolute_tolerance
+        )
+        # NumericComparison retains its legacy JSON number fields for saved audit consumers.
+        comparisons.append(
+            NumericComparison(
+                name=metric.name,
+                reported=float(reported_value),
+                reproduced=float(reproduced_value),
+                absolute_tolerance=float(metric.absolute_tolerance),
+                within_tolerance=within_tolerance,
+            )
+        )
+        if not within_tolerance:
+            mismatches.append(metric.name)
+    if mismatches:
+        detail = f"Outside tolerance: {', '.join(mismatches)}."
+        if missing:
+            detail += f" Missing numeric evidence: {', '.join(missing)}."
+        return Result(status=Status.FAILED, detail=detail, comparisons=comparisons)
+    if missing:
+        return Result.missing_evidence(
+            detail=f"Missing numeric evidence: {', '.join(missing)}.",
+            comparisons=comparisons,
+        )
+    return Result(
+        status=Status.PASSED,
+        detail="All listed metrics reproduced within tolerance.",
+        comparisons=comparisons,
+    )
+
+
 SCIENTIFIC: Mapping[str, Verifier] = {
+    "numeric_reproduction/v1": Verifier(
+        "deterministic",
+        ("reported", "reproduced", "metrics"),
+        "Compares named numeric values within stated tolerances. Independence of the rerun "
+        "and validity of the analysis require separate review.",
+        _numeric_reproduction,
+    ),
     "artifact_identity/v1": Verifier(
         "deterministic",
         ("identity", "artifact"),

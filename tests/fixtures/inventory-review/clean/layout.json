@@ -1,0 +1,50 @@
+{
+  "stages": [
+    {
+      "name": "Inventory split",
+      "sessions": [
+        "lead",
+        "worker"
+      ]
+    }
+  ],
+  "workers": [
+    {
+      "parent": {
+        "session_id": "lead",
+        "observation_id": "dispatch"
+      },
+      "child_session_id": "worker",
+      "label": "Inventory worker"
+    }
+  ],
+  "handoffs": [
+    {
+      "sender": {
+        "session_id": "worker",
+        "observation_id": "worker-write"
+      },
+      "receiver": {
+        "session_id": "lead",
+        "observation_id": "lead-receive"
+      },
+      "artifact": "splits.json"
+    }
+  ],
+  "submissions": [
+    {
+      "measurement": "submission of splits.json with checklist complete",
+      "source": {
+        "session_id": "lead",
+        "observation_id": "lead-submit"
+      },
+      "artifact": "splits.json",
+      "protocol_sha256": "76ace5be3e4d49b58ec1cf77aa4dc22a77a626b43ea9bfebecbc9015e73ab8ef",
+      "check": {
+        "session_id": "worker",
+        "observation_id": "worker-write-audit",
+        "finding_index": 0
+      }
+    }
+  ]
+}

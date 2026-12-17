@@ -16,6 +16,24 @@ kestrel audit
 
 The audit checks the quotation and the declared evaluation split. Change `32` to `33` inside the quotation in `citation.json` and rerun the audit to see a failed finding. Restoring `32` makes it pass. Neither result establishes that the source supports a scientific conclusion. Projects can supply their own versioned verifiers.
 
+### Run a first check on your own files
+
+From your current project, choose one criterion and use the corresponding files. Replace the example paths and values with yours.
+
+```sh
+kestrel verify first-check metric reported.json rerun.json --key results.mae --tolerance 0.0005
+kestrel verify first-check split development.txt confirmation.txt
+kestrel verify first-check quote excerpt.txt source.txt
+kestrel verify first-check identity received.csv --expected "$APPROVED_SHA256"
+```
+
+- Choose the metric's inclusive absolute tolerance in advance, in the metric's units. Both JSON files use the same dotted object key.
+- Put one stable ID per line in each UTF-8 split file. Exact matching is the default. Add `--normalize-ascii-hyphen-case` only if your protocol treats differences in ASCII letter case and ASCII hyphens as equivalent. Use authoritative canonical IDs for other aliases. Check that the declared rule keeps distinct entities separate.
+- Save the literal excerpt and source as UTF-8. Kestrel removes one final LF or CRLF from the excerpt file and looks for the remaining text verbatim in the source.
+- Set `APPROVED_SHA256` to the full digest saved when the intended version was approved. The check compares bytes, including line endings.
+
+These checks run locally with the installed Kestrel CLI and accept evidence files up to 1 MiB each. The exit codes are `0` for a pass, `1` for a verified violation, `2` for a tooling or input error, and `3` for an unverified result such as missing evidence. Add `--json` for the audit record. For recurring checks with a saved evidence mapping, use `kestrel verify audit kestrel.verify.json`.
+
 ## Analyze existing sessions
 
 ```sh

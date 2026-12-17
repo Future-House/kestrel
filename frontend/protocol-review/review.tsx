@@ -1,0 +1,959 @@
+import {useEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
+import {createRoot} from "react-dom/client";
+import {Button} from "@future-house/feathers/components/button";
+import {Card, CardContent, CardHeader} from "@future-house/feathers/components/card";
+import {Collapsible, CollapsibleContent, CollapsibleTrigger} from "@future-house/feathers/components/collapsible";
+import {ChevronDown, ChevronRight, RightPanelClose, RightPanelOpen} from "@future-house/feathers/icons";
+import {
+  assessmentName, callFor, checkCounts, checkStatus, completionFindings,
+  earlierFailure, entryRef, findingGroups, findings,
+  compliance, deliveries, findingsAt, followUpChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
+  obsLabel, record, statusName, submissionAt, summaries, versions,
+  recordedText, run, runNodes, sessionByRef, sessions, stageBySession, toolTargets,
+  verdictName, workerHealth, workerName, workerNodes, workers, type Finding, type Observation,
+  type AuditFinding, type Entry, type Stage, type Step, type SubmissionVersion,
+} from "./record";
+
+type Point = {
+  data: Step | {key: null};
+  parent: Point | null;
+  x: number;
+  y: number;
+  descendants(): Point[];
+  links(): {source: Point; target: Point}[];
+};
+
+type TreeLayout = {
+  (root: Point): Point;
+  nodeSize(size: [number, number]): TreeLayout;
+  separation(distance: (left: Point, right: Point) => number): TreeLayout;
+};
+
+// The vendored d3-hierarchy script loads before this bundle.
+declare const d3: {
+  hierarchy(data: Point["data"], children: (data: Point["data"]) => Step[] | undefined): Point;
+  tree(): TreeLayout;
+};
+
+const hrefFor = (id: string) => "#" + encodeURIComponent(id);
+
+function RecordLink({id, children, className}: {id: string | undefined; children: ReactNode; className?: string}) {
+  return id ? <p><a href={hrefFor(id)} className={className}>{children}</a></p> : null;
+}
+
+function Disclosure({id, title, defaultOpen, children}: {
+  id?: string;
+  title: string;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <Collapsible id={id} defaultOpen={defaultOpen} className="disclosure">
+      <CollapsibleTrigger asChild>
+        <Button type="button" variant="ghost" size="sm" className="disclosure-trigger">
+          <ChevronRight aria-hidden="true" />
+          {title}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="disclosure-body">{children}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function RunTitle() {
+  const protocol = run?.protocol || record.findings[0]?.protocol;
+  const mode = run && {confirm: "confirmation", explore: "exploration", draft: "protocol draft"}[run.mode];
+  return (
+    <section id="protocol" aria-label="Run and protocol">
+      <div className="protocol-line">
+        <h1>
+          {protocol ? protocol.id + " v" + protocol.version : "Trajectory"}
+          {mode && <> <small className="font-normal">({mode})</small></>}
+        </h1>
+        {label && <small>{label}</small>}
+      </div>
+    </section>
+  );
+}
+
+function ProtocolCompliance() {
+  if (!compliance) return (
+    <section aria-label="Final protocol compliance" className="final-compliance">
+      <h2>Final protocol compliance</h2>
+      <p className="muted">No protocol receipt to score.</p>
+    </section>
+  );
+  const {passed, failed, unresolved, applicable, not_applicable, accepted_deviations,
+    percent, requirements} = compliance;
+  const displayPercent = percent == null ? "" : Math.floor(percent * 10) / 10 + "%";
+  const awaitingDelivery = !!run?.confirmation_checks && !deliveries.length;
+  return (
+    <section aria-label="Final protocol compliance" className="final-compliance">
+      <h2>Final protocol compliance</h2>
+      {percent == null ? <p>No applicable required checks to score.</p> :
+        <p><strong>{displayPercent}</strong> ({passed} of {applicable} applicable required checks passed)</p>}
+      {applicable > 0 && <p>
+        {[failed + " failed", unresolved + " unresolved",
+          accepted_deviations ? accepted_deviations + " accepted within failed" : null].filter(Boolean).join(", ")}
+      </p>}
+      {awaitingDelivery && <p>Delivered bytes await verification.</p>}
+      {requirements.length > 0 && <Disclosure title="Compliance evidence">
+        <p>Unresolved and failed checks stay in the denominator. Only bound passes earn credit.</p>
+        <p>Supported inapplicability is excluded ({not_applicable}). Recommended checks and coverage gaps fall outside the required checks.</p>
+        {index.submissions.length > 0 && <p>Recorded submissions identify versions within the run.
+          Delivery receipts identify bytes captured separately by the harness.</p>}
+        <EvidenceTable headings={["Required check", "Result and reason"]}
+          rows={requirements.map(row => ({
+            key: JSON.stringify([row.subject, row.requirement]),
+            cells: [
+              <>{row.requirement}<br /><small>{row.subject}</small></>,
+              <><strong>{statusName(row.status)}</strong>
+                {row.accepted_deviation && <small className="block">Accepted deviation</small>}
+                {row.reasons.map(reason => <small key={reason} className="block">{assessmentName(reason)}</small>)}
+                {row.bindings.includes("delivered") && <small className="block">Delivered bytes matched</small>}
+                {row.bindings.includes("recorded") && <small className="block">Recorded version matched</small>}
+                {row.checks.map((ref, i) =>
+                  <RecordLink key={ref} id={ref}>{row.checks.length === 1 ? "View check" : "View check " + (i + 1)}</RecordLink>
+                )}
+                {row.workspace_check && !row.checks.includes(row.workspace_check) &&
+                  <RecordLink id={row.workspace_check}>View workspace check</RecordLink>}
+              </>,
+            ],
+          }))} />
+      </Disclosure>}
+    </section>
+  );
+}
+
+function FindingOutcome({finding}: {finding: AuditFinding}) {
+  const outcome = finding.outcome;
+  return (
+    <>
+      <span className={finding.status}>{statusName(finding.status)}</span>
+      {outcome && outcome.assessment !== "determined" &&
+        <small className="block">{assessmentName(outcome.assessment)}</small>}
+    </>
+  );
+}
+
+function CompletionChecks() {
+  const completion = run?.confirmation_checks;
+  if (!completion) return null;
+  const findings = completionFindings.filter(item => item.requirement.level === "required");
+  const accepted = findings.filter(item => item.disposition?.decision === "accepted").length;
+  const title = completion.status === "complete" ?
+    (accepted ? "Workspace complete with accepted deviations" : "Workspace confirmation complete") :
+    "Workspace confirmation incomplete";
+  return (
+    <Disclosure title={title}>
+      {completion.assessment && <p>{assessmentName(completion.assessment)}</p>}
+      {completion.detail && <p>{completion.detail}</p>}
+      {findings.length > 0 && <EvidenceTable headings={["Workspace check", "Outcome"]}
+        rows={findings.map(item => ({
+          key: item.ref,
+          cells: [<>{item.requirement.id}<small className="block">{item.subject_id}</small></>,
+            <><a href={hrefFor(item.ref)}><FindingOutcome finding={item} /></a>
+              {item.disposition && <small className="block">{statusName(item.disposition.decision)} deviation</small>}</>],
+        }))} />}
+    </Disclosure>
+  );
+}
+
+function ReviewOutcomes({stage}: {stage?: Stage}) {
+  const ids = stage?.sessions ?? [];
+  const entries = ids.flatMap(id => sessions.get(id) ?? []);
+  const {executionErrors, failures, passes, rechecks} = checkCounts(entries);
+  const monitorLabels = entries.map(monitorLabel);
+  const unresolved = new Map<string, number>();
+  for (const item of record.findings.filter(f => f.observation_ref && ids.includes(sessionByRef.get(f.observation_ref) ?? ""))) {
+    const outcome = item.outcome;
+    if (outcome?.verdict === "undetermined") {
+      unresolved.set(outcome.assessment, (unresolved.get(outcome.assessment) ?? 0) + 1);
+    }
+  }
+  const counts = [
+    ["Passed checks", passes],
+    ["Failed checks", failures],
+    ["Passing rechecks", rechecks],
+    ["Execution errors", executionErrors],
+    ...[...unresolved].map(([state, count]) => [assessmentName(state), count] as const),
+    ["No check configured", monitorLabels.filter(label => label === "No check configured").length],
+    ["No applicable check", monitorLabels.filter(label => label === "No applicable check").length],
+    ["No matching check recorded", monitorLabels.filter(label => label === "No matching check recorded").length],
+    ["Audits unavailable", monitorLabels.filter(label => label === "Audit unavailable").length],
+    ["Worker traces missing", ids.filter(id => !sessions.has(id)).length],
+  ] as const;
+  const alerts = [
+    run?.exit_code ? "Pi exited with code " + run.exit_code + "." : "",
+    missingRoot ? "Primary Pi trace missing." : "",
+    run && !run.project?.outputs?.length ? "Output coverage was not declared at launch." : "",
+    run?.project_drift_at_exit || (run?.protocol &&
+      record.findings.some(f => f.protocol.sha256 !== run?.protocol?.protocol_sha256))
+      ? "Protocol drift recorded." : "",
+    record.sources.some(source => source.ignored_partial_tail)
+      ? "A Pi trace ends with an incomplete record." : "",
+  ].filter(Boolean);
+  const rows = counts.filter(([, count]) => count > 0)
+    .map(([label, count]) => ({key: label, cells: [label, count]}));
+  if (!rows.length && !alerts.length && run?.exit_code !== 0) return null;
+  return (
+    <section className="review-outcomes" aria-label="Recorded outcomes">
+      {run?.exit_code === 0 && <p>Pi exited with code 0.</p>}
+      {rows.length > 0 && <Disclosure title={index.stages.length > 1 ? "Stage outcomes" : "Recorded outcomes"} defaultOpen>
+        <EvidenceTable headings={["Outcome", "Count"]} rows={rows} />
+      </Disclosure>}
+      {alerts.map(alert => <p className="failed" key={alert}>{alert}</p>)}
+    </section>
+  );
+}
+
+function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onSelect}: {
+  nodes: Step[];
+  selectedRef: string;
+  source?: string;
+  worker?: string;
+  expanded: ReadonlySet<string>;
+  onToggle: (id: string) => void;
+  onSelect: (event: MouseEvent<HTMLAnchorElement>) => void;
+}) {
+  if (!nodes.length) return <p className="muted">No recorded steps.</p>;
+  const width = 174, height = 58, row = 90;
+  const children = new Map<string | null, Step[]>();
+  for (const step of nodes) {
+    if (!children.has(step.parent)) children.set(step.parent, []);
+    children.get(step.parent)!.push(step);
+  }
+  const root = d3.hierarchy({key: null}, data => children.get(data.key));
+  // Use the same minimum distance across branches as between siblings.
+  d3.tree().nodeSize([width + 22, row]).separation(() => 1)(root);
+  const points = root.descendants().slice(1) as (Point & {data: Step})[];
+  const min = Math.min(...points.map(point => point.x));
+  const max = Math.max(...points.map(point => point.x));
+  const y = (point: Point) => point.y - row + 12;
+  const x = (point: Point) => point.x - min + width / 2 + 8;
+  const selected = points.find(point => point.data.ref === selectedRef || point.data.source === source) ??
+    points.find(point => point.data.branch && point.data.branch === worker);
+  const active = new Set<string | null>();
+  for (let point: Point | null | undefined = selected; point?.parent; point = point.parent) {
+    active.add(point.data.key);
+  }
+  return (
+    <svg width={max - min + width + 16} height={Math.max(...points.map(y)) + height + 12}
+      aria-label="Recorded branches">
+      {root.links().filter(edge => edge.source !== root).map(({source, target}) => {
+        const top = y(source) + height, bottom = y(target), middle = (top + bottom) / 2;
+        return <path key={target.data.key}
+          d={`M${x(source)} ${top} V${middle} H${x(target)} V${bottom}`}
+          className={active.has(source.data.key) && active.has(target.data.key) ? "active" : undefined} />;
+      })}
+      {points.map(point => {
+        const {data} = point;
+        const branch = data.branch;
+        const open = branch ? expanded.has(branch) : false;
+        const props = {
+          className: active.has(data.key) ? "step active" : "step",
+          title: data.title,
+          "aria-current": point === selected ? true : undefined,
+        };
+        const text = <><strong>{data.title}</strong>{data.detail && <small className={data.style}>{data.detail}</small>}</>;
+        return (
+          <foreignObject key={data.key} x={x(point) - width / 2} y={y(point)} width={width} height={height}>
+            {branch ? (
+              <Button type="button" variant="outline" {...props} data-worker={branch}
+                aria-expanded={open} onClick={() => onToggle(branch)}>
+                {open ? <ChevronDown aria-hidden="true" className="branch-toggle" /> :
+                  <ChevronRight aria-hidden="true" className="branch-toggle" />}
+                {text}
+              </Button>
+            ) : (
+              <Button asChild variant="outline" {...props}>
+                <a href={hrefFor(data.ref)} onClick={onSelect}>
+                  {text}
+                </a>
+              </Button>
+            )}
+          </foreignObject>
+        );
+      })}
+    </svg>
+  );
+}
+
+function Related({id}: {id: string}) {
+  return (
+    <>
+      {index.handoffs.map((handoff, i) =>
+        [entryRef(handoff.sender), entryRef(handoff.receiver)].includes(id) &&
+          <RecordLink key={i} id={"handoff/" + i}>{handoff.artifact} handoff</RecordLink>
+      )}
+      {index.workers.filter(worker => entryRef(worker.parent) === id).map(worker =>
+        <RecordLink key={worker.child_session_id} id={"worker/" + worker.child_session_id}>
+          {workerName(worker.child_session_id)}
+        </RecordLink>
+      )}
+      {(submissionAt.get(id) ?? []).map(i => <SubmissionDetails key={i} number={i} />)}
+    </>
+  );
+}
+
+function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
+  const source = obs && toolTargets.get(obs.ref);
+  const before = earlierFailure.get(finding.ref);
+  const after = laterPass.get(finding.ref);
+  return (
+    <>
+      {!obs && <p className="muted">Workspace check at completion</p>}
+      <p><FindingOutcome finding={finding} /></p>
+      {verdictName(finding) && <p>{verdictName(finding)}</p>}
+      <p>{finding.requirement.obligation}</p>
+      <p>{finding.detail}</p>
+      {run?.protocol && finding.protocol.sha256 !== run.protocol.protocol_sha256 &&
+        <p className="failed">Checked against a different protocol from the one at launch.</p>}
+      {source && <RecordLink id={source}>View audited action</RecordLink>}
+      <ScientificDisposition finding={finding} />
+      <MetricComparison finding={finding} />
+      <CheckEvidence finding={finding} />
+      {obs && <EventRecord obs={obs} />}
+      {versions.submissions.map((result, i) => result.check === finding.ref &&
+        <RecordLink key={i} id={entryRef(index.submissions[i].source)}>View linked submission</RecordLink>)}
+      {before && <RecordLink id={before}>Inspect earlier failure</RecordLink>}
+      {after && <RecordLink id={after}>Inspect passing recheck</RecordLink>}
+      {finding.next_action && !after && <p>{finding.next_action}</p>}
+      {obs && <Related id={source ?? obs.ref} />}
+    </>
+  );
+}
+
+function ScientificDisposition({finding}: {finding: Finding}) {
+  const disposition = finding.disposition;
+  if (!disposition) return null;
+  return (
+    <EvidenceTable headings={["Scientific disposition", "Record"]} rows={[
+      {key: "decision", cells: ["Decision", statusName(disposition.decision)]},
+      {key: "impact", cells: ["Scientific impact", disposition.impact]},
+      {key: "rationale", cells: ["Rationale", disposition.rationale]},
+      {key: "reviewer", cells: ["Reviewer", disposition.reviewer]},
+      {key: "protocol", cells: ["Original protocol", finding.protocol.id + " v" + finding.protocol.version]},
+      ...(disposition.amendment ? [{key: "amendment", cells: ["Amendment",
+        <>v{disposition.amendment.version} {disposition.amendment.change}</>]}] : []),
+    ]} />
+  );
+}
+
+function MetricComparison({finding}: {finding: AuditFinding}) {
+  if (!finding.comparisons?.length) return null;
+  return (
+    <EvidenceTable headings={["Measure", "Reported", "Rerun", "Result"]} rows={finding.comparisons.map(row => ({
+      key: row.name,
+      cells: [row.name, row.reported.toPrecision(5), row.reproduced.toPrecision(5),
+        <span title={"Absolute tolerance " + row.absolute_tolerance}
+          className={row.within_tolerance ? "passed" : "failed"}>
+          {row.within_tolerance ? "Agrees" : "Differs"}
+        </span>],
+    }))} />
+  );
+}
+
+function CheckEvidence({finding}: {finding: AuditFinding}) {
+  return (
+    <Disclosure title="Evidence and limits">
+      <EvidenceTable headings={["Input", "File"]} rows={Object.entries(finding.evidence).map(([role, item]) => ({
+        key: role,
+        cells: [statusName(role), item.path ?
+          <>{item.path}{item.state !== "read" && <> ({statusName(item.state)})</>}
+            {item.detail && <small className="block">{item.detail}</small>}</> :
+          statusName(item.state)],
+      }))} />
+      <p className="muted">{finding.limitation}</p>
+    </Disclosure>
+  );
+}
+
+function FollowUpChecks() {
+  if (!followUpChecks.size) return null;
+  return (
+    <Disclosure title="Follow-up checks" defaultOpen>
+      <EvidenceTable headings={["Check added after the run", "Result"]} rows={[...followUpChecks].map(([ref, finding]) => ({
+        key: ref,
+        cells: [<a href={hrefFor(ref)}>{finding.requirement.obligation}</a>,
+          <span className={finding.status}>{statusName(finding.status)}</span>],
+      }))} />
+    </Disclosure>
+  );
+}
+
+function Preview({title, text}: {title: string; text: string}) {
+  if (!text) return null;
+  const max = 8000;
+  return (
+    <Disclosure title={title}>
+      <pre>{text.slice(0, max).replace(/\b[0-9a-f]{64}\b/gi, "[fingerprint omitted]")}</pre>
+      {text.length > max && <p className="muted">Preview truncated.</p>}
+    </Disclosure>
+  );
+}
+
+function ExecutionError({output}: {output: string}) {
+  const missingModule = output.match(/ModuleNotFoundError: No module named ['"]([\w.-]+)['"]/);
+  const exitCode = output.match(/Command exited with code (\d+)/);
+  if (missingModule) return <p>Python could not import <code>{missingModule[1]}</code>.</p>;
+  if (exitCode) return <p>The command exited with code {exitCode[1]}.</p>;
+  return null;
+}
+
+function ObservationDetails({obs, action}: {obs: Observation; action: Observation}) {
+  const args = callFor(action)?.arguments;
+  const output = recordedText(action);
+  const checks = findingsAt(obs.ref);
+  const results = (obs.tool_calls ?? []).flatMap(call => {
+    const entries = sessions.get(sessionByRef.get(obs.ref)!) ?? [];
+    const matching = entries.filter(item => item.kind === "tool_result" && item.tool_call_id === call.id);
+    return matching.length === 1 ? [{ref: matching[0].ref, name: call.name}] : [];
+  });
+  const path = typeof args?.path === "string" ? args.path : "";
+  const prose = /\.(md|txt)$/i.test(path);
+  const preview = prose && action.tool_name === "write" && typeof args?.content === "string"
+    ? args.content : (action.tool_name === "read" && prose) || ["assistant", "user"].includes(action.kind)
+      ? output : "";
+  const monitors = obs.monitor_outcome ? [obs] : monitorAt.get(action.ref) ?? [];
+  return (
+    <>
+      {monitors.map(monitor => monitorLabel(monitor) && (
+        <div key={monitor.ref}>
+          <p className={monitor.monitor_outcome === "unavailable" ? "failed" : "muted"}>{monitorLabel(monitor)}</p>
+          <p className="muted">{monitorReason(monitor)}</p>
+          {monitor.ref === obs.ref && action.ref !== obs.ref && <RecordLink id={action.ref}>View monitored action</RecordLink>}
+        </div>
+      ))}
+      {obs.failed && <p className="failed">Execution error</p>}
+      {obs.failed && action.kind === "tool_result" && <ExecutionError output={output} />}
+      {checks.map(finding => <RecordLink key={finding.ref} id={finding.ref} className={finding.status}>{checkStatus(finding)}</RecordLink>)}
+      <Related id={action.ref} />
+      <Preview title={prose ? "Document excerpt" : "Message"} text={preview} />
+      {obs.artifact && <p>Version captured after {obs.artifact.operation} of {obs.artifact.path}.</p>}
+      {obs.artifact && <RecordLink id={action.ref}>View tool result</RecordLink>}
+      <EventRecord obs={obs} />
+      {results.map(result => <RecordLink key={result.ref} id={result.ref}>View {result.name} result</RecordLink>)}
+
+    </>
+  );
+}
+
+function WorkerDetails({id}: {id: string}) {
+  const worker = workers.get(id);
+  const health = sessions.has(id) ? workerHealth(id) : undefined;
+  return (
+    <>
+      {health ? <p className={health.style}>{health.text}</p> :
+        <p className="muted">Listed in the stage index. This export contains no session record for this worker.</p>}
+      {worker && <RecordLink id={entryRef(worker.parent)}>Recorded parent event</RecordLink>}
+      <Coverage id={id} />
+      <SessionUsage id={id} />
+      {index.handoffs.map((handoff, i) =>
+        [handoff.sender.session_id, handoff.receiver.session_id].includes(id) &&
+          <RecordLink key={i} id={"handoff/" + i}>{handoff.artifact}</RecordLink>
+      )}
+    </>
+  );
+}
+
+function FindingIndex() {
+  const protocols = findingGroups();
+  if (!protocols.length) return null;
+  return (
+    <Disclosure id="finding-index" title="Protocol checks">
+      {protocols.map(({digest, id, version, groups}) => (
+        <div key={digest} className="finding-group">
+          <h3>{id} v{version}</h3>
+          {groups.map(({subject, requirement, events}) => (
+            <div key={JSON.stringify([subject, requirement.id])} className="finding-group">
+              <h3>{requirement.id}</h3>
+              <p>{requirement.obligation}</p>
+              <p className="muted">{subject} / {requirement.verifier}</p>
+              {!events.length && <p className="muted">No finding recorded</p>}
+              {events.map(finding => <RecordLink key={finding.ref} id={finding.ref} className={finding.status}>{checkStatus(finding)}</RecordLink>)}
+            </div>
+          ))}
+        </div>
+      ))}
+    </Disclosure>
+  );
+}
+
+const handoffStatus = {
+  match: "Captured endpoint versions match.",
+  mismatch: "Captured endpoint versions differ.",
+  unknown: "One or both endpoint captures are unavailable.",
+};
+
+function HandoffIndex() {
+  if (!index.handoffs.length) return null;
+  return (
+    <Disclosure id="handoff-index" title="Handoffs">
+      {index.handoffs.map(({artifact, sender, receiver}, i) =>
+        <RecordLink key={i} id={"handoff/" + i}>
+          {artifact} ({workerName(sender.session_id)} → {workerName(receiver.session_id)})
+          {" "}{handoffStatus[versions.handoffs[i].status]}
+        </RecordLink>
+      )}
+    </Disclosure>
+  );
+}
+
+function SubmissionIndex() {
+  if (!index.submissions.length && !deliveries.length) return null;
+  return (
+    <section aria-labelledby="submission-heading" className="submission-index">
+      <h3 id="submission-heading">Submissions</h3>
+      {index.submissions.map((_, i) => <Card key={i} className="submission-card">
+        <CardContent><SubmissionDetails number={i} /></CardContent>
+      </Card>)}
+      {deliveries.map((delivery, i) => <Card key={"delivery/" + i} className="submission-card">
+        <CardContent>
+          <h4>{delivery.artifact}</h4>
+          <p>Receipt recorded <time>{delivery.recorded_at}</time></p>
+          <SubmissionEvidence result={versions.deliveries[i]} />
+        </CardContent>
+      </Card>)}
+    </section>
+  );
+}
+
+const monitorReasons: Record<string, string> = {
+  manifest_unreadable: "The configured manifest could not be read at the time of the audit.",
+  manifest_invalid: "The configured manifest could not be parsed.",
+  path_undeclared: "The run protocol named no check for this file.",
+  no_applicable_check: "No declared criterion applied to this change.",
+  audit_launch_failed: "The audit process could not be launched or completed.",
+  audit_nonzero_exit: "The audit process exited with an error.",
+  audit_interrupted: "The audit process was interrupted or timed out.",
+  audit_output_truncated: "The audit output exceeded the capture limit.",
+  invalid_audit_record: "The audit returned an invalid record.",
+};
+
+function monitorReason(obs: Observation) {
+  return monitorReasons[obs.monitor_reason ?? ""] ?? (obs.monitor_outcome === "no_matching_subject"
+    ? "No matching protocol check was recorded."
+    : "The audit did not complete. This trace has no recorded reason.");
+}
+
+function EventRecord({obs}: {obs: Observation}) {
+  const usage = obs.usage;
+  if (!obs.recorded_at && !obs.audit && !usage) return null;
+  return (
+    <Disclosure title="Event record">
+      {obs.recorded_at && <p>Recorded <time>{obs.recorded_at}</time></p>}
+      {obs.probe_elapsed_seconds != null && <p>Audit probe {obs.probe_elapsed_seconds.toFixed(3)} s</p>}
+      {obs.audit && <p>Verifier run {obs.audit.elapsed_seconds.toFixed(3)} s</p>}
+      {usage && <p>{[usage.provider, usage.model].filter(Boolean).join(" / ")}
+        {usage.tokens.total != null && <>, {usage.tokens.total.toLocaleString()} tokens</>}
+        {usage.cost?.amount != null && <>, {usage.cost.currency} {usage.cost.amount}
+          {" "}({usage.cost.kind === "provider_observed" ? "provider-reported" : "estimated"})</>}
+      </p>}
+    </Disclosure>
+  );
+}
+
+function SubmissionDetails({number}: {number: number}) {
+  const item = index.submissions[number];
+  return (
+    <>
+      {item.artifact && <h4>{item.artifact}</h4>}
+      <p>Agent reported {item.measurement}</p>
+      <SubmissionEvidence result={versions.submissions[number]} />
+      <RecordLink id={entryRef(item.source)}>View indexed submission event</RecordLink>
+    </>
+  );
+}
+
+function SubmissionEvidence({result}: {result: SubmissionVersion}) {
+  const finding = result.check ? findings.get(result.check) : undefined;
+  const status = {
+    match: "Submitted version matches checked version",
+    mismatch: "Submitted version differs from checked version",
+    unknown: "Submission comparison unknown",
+  }[result.status];
+  return (
+    <>
+      <p className={result.status === "mismatch" ? "failed" : undefined}>{status}</p>
+      {result.reason && <p>{result.reason}</p>}
+      {finding && <p><FindingOutcome finding={finding} /> <small>{finding.requirement.id}</small></p>}
+      {result.check && <RecordLink id={result.check}>View designated check</RecordLink>}
+      {result.change && <RecordLink id={result.change}>View recorded content-changing action</RecordLink>}
+      {result.status === "mismatch" && !result.change && <p>Content-changing action unknown.</p>}
+      {result.handoffs?.map(i => <RecordLink key={i} id={"handoff/" + i}>
+        View {index.handoffs[i].artifact} handoff
+        {!!versions.handoffs[i].missing.length && " (trace unavailable)"}
+      </RecordLink>)}
+    </>
+  );
+}
+
+function EvidenceTable({headings, rows}: {
+  headings: string[];
+  rows: {key: string; cells: ReactNode[]}[];
+}) {
+  return (
+    <table className="evidence-table">
+      <thead><tr>{headings.map(heading => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
+      <tbody>{rows.map(({key, cells}) =>
+        <tr key={key}>{cells.map((cell, i) => <td key={headings[i]}>{cell}</td>)}</tr>
+      )}</tbody>
+    </table>
+  );
+}
+
+function Coverage({id}: {id: string}) {
+  const entries = sessions.get(id);
+  if (!entries) return null;
+  const rows = entries.flatMap(obs => {
+    const status = monitorLabel(obs);
+    if (!status && !obs.audit?.findings.length) return [];
+    const target = observations.get(toolTargets.get(obs.ref) ?? "");
+    const path = obs.audit?.changed_path ?? obs.monitor_path ??
+      (target && callFor(target)?.arguments?.path);
+    const artifact = typeof path === "string" ? path : "Project";
+    if (status) return [{key: obs.ref, cells: [artifact, <a href={hrefFor(obs.ref)}>{status}</a>]}];
+    return findingsAt(target?.ref ?? obs.ref).filter(f => f.observation_ref === obs.ref).map(f =>
+      ({key: f.ref, cells: [
+        artifact,
+        <a href={hrefFor(f.ref)} className={f.status}>{f.requirement.id} ({checkStatus(f)})</a>,
+      ]})
+    );
+  });
+  return (
+    <Disclosure title="Audit coverage">
+      {rows.length ? <EvidenceTable headings={["Artifact", "Coverage"]} rows={rows} /> :
+        <p>No audit record in this trace.</p>}
+    </Disclosure>
+  );
+}
+
+function SessionUsage({id}: {id: string}) {
+  const summary = summaries.get(id);
+  if (!summary) return null;
+  const entries = sessions.get(id) ?? [];
+  const models = [...new Set(entries.flatMap(obs => obs.usage?.model
+    ? [[obs.usage.provider, obs.usage.model].filter(Boolean).join(" / ")] : []))];
+  const times = entries.map(obs => Date.parse(obs.recorded_at ?? "")).filter(Number.isFinite);
+  const span = times.length > 1 ?
+    (times.reduce((a, b) => Math.max(a, b)) - times.reduce((a, b) => Math.min(a, b))) / 1000 : null;
+  const total = summary.assistant_tokens?.total;
+  const measured = summary.messages_with_token_total;
+  const messages = summary.assistant_messages;
+  const rows = [
+    ["Recorded span", span != null ? span.toFixed(2) + " s" : ""],
+    ["Model", models.join(", ")],
+    ["Assistant tokens", total != null ? total.toLocaleString() +
+      (measured < messages ? " (" + measured + " of " + messages + " messages)" : "") : ""],
+    ["Provider-reported cost", summary.provider_reported_usd_subtotal != null ?
+      "USD " + summary.provider_reported_usd_subtotal : ""],
+    ["Catalog estimate", summary.catalog_estimated_usd_subtotal != null ?
+      "USD " + summary.catalog_estimated_usd_subtotal.toPrecision(4) : ""],
+  ].filter(([, value]) => value);
+  if (!rows.length) return null;
+  return (
+    <Disclosure title="Timing and model usage">
+      <EvidenceTable headings={["Measure", "Recorded value"]}
+        rows={rows.map(cells => ({key: cells[0], cells}))} />
+      {summary.assistant_messages_without_cost > 0 && summary.assistant_messages_without_cost < messages &&
+        <p className="muted">Cost recorded for {messages - summary.assistant_messages_without_cost} of {messages} messages.</p>}
+    </Disclosure>
+  );
+}
+
+function StageEvidence({stage}: {stage?: Stage}) {
+  if (!stage) return null;
+  const relevant = new Set(stage.sessions);
+  const events = new Map<string, {ref: string; title: string; time: string | null}>();
+  function add(ref: string | undefined, title: string) {
+    if (!ref) return;
+    const obs = observations.get(ref);
+    if (obs) events.set(JSON.stringify([ref, title]), {ref, title, time: obs.recorded_at});
+  }
+  for (const worker of index.workers.filter(w => relevant.has(w.child_session_id))) {
+    add(entryRef(worker.parent), "Indexed dispatch to " + workerName(worker.child_session_id));
+  }
+  for (const handoff of index.handoffs.filter(h => relevant.has(h.sender.session_id) || relevant.has(h.receiver.session_id))) {
+    const sender = entryRef(handoff.sender);
+    const operation = sender ? observations.get(sender)?.tool_name : undefined;
+    add(sender, workerName(handoff.sender.session_id) +
+      (operation === "write" ? " wrote " : operation === "edit" ? " edited " : " provided ") +
+      (handoff.sender_path ?? handoff.artifact));
+    const receiver = entryRef(handoff.receiver);
+    add(receiver, workerName(handoff.receiver.session_id) +
+      (receiver && observations.get(receiver)?.tool_name === "read" ? " read " : " received ") +
+      (handoff.receiver_path ?? handoff.artifact));
+  }
+  for (const id of stage.sessions) {
+    for (const obs of sessions.get(id) ?? []) {
+      if (obs.kind === "agent_settled") add(obs.ref, workerName(id) + (obs.failed ? " ended unsuccessfully" : " agent settled"));
+    }
+  }
+  const timeline = [...events.values()].sort((a, b) =>
+    (Date.parse(a.time ?? "") || Infinity) - (Date.parse(b.time ?? "") || Infinity));
+  const multiDay = new Set(timeline.flatMap(event => event.time ? [event.time.slice(0, 10)] : [])).size > 1;
+  const reports = stage.sessions.flatMap(id => (sessions.get(id) ?? []).flatMap(obs => {
+    if (obs.kind !== "assistant" || obs.failed || obs.tool_calls?.length) return [];
+    const text = recordedText(obs).trim();
+    return text ? [{id, obs, text}] : [];
+  }).slice(-1));
+  return (
+    <>
+      {timeline.length > 0 && <Disclosure title="Recorded timeline">
+        <EvidenceTable headings={["Event", "Time (UTC)"]} rows={timeline.map(({ref, title, time}) => {
+          const date = Date.parse(time ?? "");
+          const utc = Number.isFinite(date) ? new Date(date).toISOString() : null;
+          return {key: JSON.stringify([ref, title]), cells: [
+            <a href={hrefFor(ref)}>{title}</a>,
+            utc && <time dateTime={utc} title={utc}>{utc.slice(multiDay ? 0 : 11, -1).replace("T", " ")}</time>,
+          ]};
+        })} />
+      </Disclosure>}
+      <Disclosure title="Worker coverage and usage">
+        {stage.sessions.map(id => <div className="finding-group" key={id}>
+          <h3>{workerName(id)}</h3>
+          {sessions.has(id) ? <><Coverage id={id} /><SessionUsage id={id} /></> :
+            <RecordLink id={"worker/" + id}>Worker trace missing</RecordLink>}
+        </div>)}
+      </Disclosure>
+      {reports.length > 0 && <Disclosure title="Agent summaries">
+        {reports.map(({id, obs, text}) => <div className="finding-group" key={obs.ref}>
+          <RecordLink id={obs.ref}>{workerName(id)} summary</RecordLink>
+          <Preview title="Agent-reported text" text={text} />
+        </div>)}
+      </Disclosure>}
+    </>
+  );
+}
+
+function selectionFor(hash: string, currentStage: number) {
+  let ref = hash;
+  const stageLink = /^stage\/(\d+)$/.exec(ref);
+  let stageIndex = stageLink && index.stages[Number(stageLink[1])] ? Number(stageLink[1]) : currentStage;
+  const stage = index.stages[stageIndex];
+  if (!ref && stage?.sessions.length === 1) {
+    const steps = runNodes(stage.sessions[0]);
+    ref = ([...steps].reverse().find(step => earlierFailure.has(step.ref)) ||
+      steps.find(step => step.style === "failed") || steps[0])?.ref ?? "";
+  }
+  const finding = findings.get(ref);
+  const handoff = /^handoff\/\d+$/.test(ref) ? index.handoffs[Number(ref.slice(8))] : undefined;
+  const worker = ref.startsWith("worker/") ? ref.slice(7) : undefined;
+  const eventRef = finding?.observation_ref ??
+    (handoff ? entryRef(handoff.sender) ?? entryRef(handoff.receiver) : ref);
+  const obs = eventRef ? observations.get(eventRef) : undefined;
+  const session = obs ? sessionByRef.get(obs.ref) : worker;
+  if (session) stageIndex = stageBySession.get(session) ?? stageIndex;
+  return {ref, stageIndex, finding, handoff, worker, obs, session};
+}
+
+function readHash() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+
+function openSelection(expanded: ReadonlySet<string>, selection: ReturnType<typeof selectionFor>) {
+  const next = new Set(expanded);
+  const first = selection.worker ? workers.get(selection.worker)?.parent.session_id : selection.session;
+  for (let id = first; id && stageBySession.get(id) === selection.stageIndex;
+    id = workers.get(id)?.parent.session_id) {
+    if (sessions.has(id)) next.add(id);
+  }
+  return next;
+}
+
+function showScrollbarWhileScrolling(target: EventTarget, scroller: HTMLElement) {
+  let timeout: number | undefined;
+  function show() {
+    scroller.classList.add("is-scrolling");
+    window.clearTimeout(timeout);
+    timeout = window.setTimeout(() => scroller.classList.remove("is-scrolling"), 650);
+  }
+  target.addEventListener("scroll", show, {passive: true});
+  return () => {
+    target.removeEventListener("scroll", show);
+    window.clearTimeout(timeout);
+    scroller.classList.remove("is-scrolling");
+  };
+}
+
+function Review() {
+  const [navigation, setNavigation] = useState(() => {
+    const selection = selectionFor(readHash(), 0);
+    return {selection, expanded: openSelection(new Set(), selection)};
+  });
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const inspectorBodyRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const stopPage = showScrollbarWhileScrolling(window, document.documentElement);
+    const canvas = canvasRef.current;
+    const stopCanvas = canvas && showScrollbarWhileScrolling(canvas, canvas);
+    return () => {
+      stopPage();
+      stopCanvas?.();
+    };
+  }, []);
+  useEffect(() => {
+    function select() {
+      const hash = readHash();
+      if (hash && !hash.startsWith("stage/")) setInspectorOpen(true);
+      setNavigation(previous => {
+        const selection = selectionFor(hash, previous.selection.stageIndex);
+        return {selection, expanded: openSelection(previous.expanded, selection)};
+      });
+    }
+    window.addEventListener("hashchange", select);
+    return () => window.removeEventListener("hashchange", select);
+  }, []);
+
+  function toggleWorker(id: string) {
+    setInspectorOpen(true);
+    setNavigation(previous => {
+      const expanded = new Set(previous.expanded);
+      if (expanded.has(id)) expanded.delete(id);
+      else expanded.add(id);
+      return {...previous, expanded};
+    });
+    location.hash = hrefFor("worker/" + id);
+  }
+
+  function selectTreeNode(event: MouseEvent<HTMLAnchorElement>) {
+    if (!event.defaultPrevented && event.button === 0 &&
+      !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+      setInspectorOpen(true);
+    }
+  }
+
+  const {selection, expanded} = navigation;
+  const {ref, stageIndex, finding, handoff, worker, obs, session} = selection;
+  const followUp = followUpChecks.get(ref);
+  useEffect(() => {
+    if (inspectorBodyRef.current) inspectorBodyRef.current.scrollTop = 0;
+  }, [ref]);
+  const stage = index.stages[stageIndex];
+  const team = !!stage && (stage.sessions.length > 1 || !sessions.has(stage.sessions[0]));
+  const nodes = team ? workerNodes(stage, expanded) : stage ? runNodes(stage.sessions[0]) : [];
+  const source = obs && (toolTargets.get(obs.ref) ?? obs.ref);
+  let title = "Selected node";
+  let details: ReactNode;
+  if (followUp) {
+    title = "Follow-up check";
+    details = <>
+      <p><FindingOutcome finding={followUp} /></p>
+      <p>{followUp.requirement.obligation}</p>
+      <p>{followUp.detail}</p>
+      <MetricComparison finding={followUp} />
+      <CheckEvidence finding={followUp} />
+    </>;
+  } else if (finding) {
+    title = finding.requirement.id;
+    details = <FindingDetails finding={finding} obs={obs} />;
+  } else if (handoff) {
+    const version = versions.handoffs[Number(ref.slice(8))];
+    title = handoff.artifact;
+    details = (
+      <>
+        <RecordLink id={entryRef(handoff.sender)}>Source from {workerName(handoff.sender.session_id)}</RecordLink>
+        <RecordLink id={entryRef(handoff.receiver)}>Destination for {workerName(handoff.receiver.session_id)}</RecordLink>
+        <p className={version.status === "mismatch" ? "failed" : undefined}>{handoffStatus[version.status]}</p>
+        {version.missing.map(side => {
+          const endpoint: Entry = handoff[side];
+          return <p key={side}>
+            {workerName(endpoint.session_id)} trace missing.
+          </p>;
+        })}
+        <Disclosure title="Handoff timing and versions">
+          {(["sender", "receiver"] as const).map(side => {
+            const event = entryRef(handoff[side]);
+            const path = handoff[`${side}_path`] ?? handoff.artifact;
+            const capture = version[side];
+            return <div key={side}>
+              <h4>{statusName(side)}</h4>
+              <p><code>{path}</code></p>
+              <p>{(event && observations.get(event)?.recorded_at) || "Time unavailable"}</p>
+              {capture ? <>
+                <RecordLink id={capture[0] ?? undefined}>View {side} version capture</RecordLink>
+              </> : <p>Version capture unavailable.</p>}
+            </div>;
+          })}
+        </Disclosure>
+      </>
+    );
+  } else if (obs) {
+    const action = observations.get(source ?? "") ?? obs;
+    const path = callFor(action)?.arguments?.path;
+    const file = typeof path === "string" ? path.split("/").at(-1) : undefined;
+    title = [obsLabel(action), file].filter(Boolean).join(" ");
+    details = <ObservationDetails obs={obs} action={action} />;
+  } else if (worker && stageBySession.has(worker)) {
+    title = workerName(worker);
+    details = <WorkerDetails id={worker} />;
+  }
+
+  return (
+    <main>
+      <div className="run-bar">
+        <RunTitle />
+      </div>
+      {index.stages.length > 1 && (
+        <nav id="stages" aria-label="Recorded stages">
+          {index.stages.map((stage, i) => (
+            <Button key={i} asChild variant="outline" size="sm">
+              <a href={"#stage/" + i} aria-current={stageIndex === i ? "true" : undefined}>{stage.name}</a>
+            </Button>
+          ))}
+        </nav>
+      )}
+      <div className="workspace" data-inspector={inspectorOpen ? "open" : "closed"}>
+        <section aria-label="Recorded trajectory" className="tree-pane">
+          <div className="canvas" id="canvas" ref={canvasRef}>
+            <Tree nodes={nodes} selectedRef={ref} source={source} worker={session}
+              expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode} />
+          </div>
+        </section>
+        <Collapsible asChild open={inspectorOpen} onOpenChange={setInspectorOpen}>
+          <aside className="inspector" aria-label="Review inspector">
+            <Card className="inspector-card">
+              <CardHeader className="inspector-header">
+                <div className="inspector-overview">
+                  <ProtocolCompliance />
+                  <CompletionChecks />
+                  <ReviewOutcomes stage={stage} />
+                </div>
+                <CollapsibleTrigger asChild>
+                  <Button id="inspector-toggle" type="button" variant="ghost" size="icon"
+                    aria-label={inspectorOpen ? "Collapse side panel" : "Expand side panel"}
+                    title={inspectorOpen ? "Collapse side panel" : "Expand side panel"}>
+                    {inspectorOpen ? <RightPanelClose aria-hidden="true" /> :
+                      <><RightPanelOpen aria-hidden="true" /> Open sidebar</>}
+                  </Button>
+                </CollapsibleTrigger>
+              </CardHeader>
+              <CollapsibleContent className="inspector-body" ref={inspectorBodyRef} forceMount>
+                <CardContent id="selection" aria-live="polite">
+                  {team && obs && session && !handoff && <small>{workerName(session)}</small>}
+                  <h2>{title}</h2>
+                  <div key={ref} className="selection-detail">
+                    {details ?? <p className="muted">Select a node to see its details.</p>}
+                  </div>
+                </CardContent>
+                <FollowUpChecks />
+                <SubmissionIndex />
+                <FindingIndex />
+                <HandoffIndex />
+                <StageEvidence stage={stage} />
+              </CollapsibleContent>
+            </Card>
+          </aside>
+        </Collapsible>
+      </div>
+    </main>
+  );
+}
+
+createRoot(document.getElementById("review")!).render(<Review />);

@@ -29,3 +29,6 @@ data/
 /tests/fixtures/hf_recorded/*/*/files/data/*
 !/tests/fixtures/hf_recorded/kestrel-fixtures__tiny-nc-qa/7aef3b3bbb983540ca990341508c29b97c21a95e/files/data/train.jsonl
 !/tests/fixtures/hf_recorded/kestrel-fixtures__tiny-yesno-qa/415e090e1e6d924158a1c2c3e6e15cf38ee7eb13/files/data/train.jsonl
+
+# Keep repository agent instructions with the source.
+!/AGENTS.md

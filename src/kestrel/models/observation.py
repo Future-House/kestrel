@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import Field
+
 from kestrel.models.common import StrictModel
 from kestrel.models.usage import UsageSnapshot
 from kestrel.verification import Audit
@@ -16,6 +18,12 @@ class RecordRef(StrictModel):
 class RecordedToolCall(StrictModel):
     id: str
     name: str
+
+
+class ArtifactVersion(StrictModel):
+    path: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    operation: Literal["read", "write", "edit"]
 
 
 class Observation(StrictModel):
@@ -36,6 +44,9 @@ class Observation(StrictModel):
     audit: Audit | None = None
     monitor_outcome: Literal["checked", "no_matching_subject", "unavailable"] | None = None
     probe_elapsed_seconds: float | None = None
+    monitor_reason: str | None = None
+    monitor_path: str | None = None
+    artifact: ArtifactVersion | None = None
 
 
 @dataclass(frozen=True)
