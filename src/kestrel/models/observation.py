@@ -43,6 +43,9 @@ class Observation(StrictModel):
     thinking_level: str | None = None
     tool_calls: list[RecordedToolCall] | None = None
     tool_name: str | None = None
+    tool_command: str | None = None
+    tool_path: str | None = None
+    tool_exit_code: int | None = None
     workspace_path: str | None = None
     tool_call_id: str | None = None
     tool_result_id: str | None = None

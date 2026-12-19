@@ -615,3 +615,36 @@ def test_native_claude_trajectory_links_delivered_advice_and_comparable_recheck(
     report.unlink()
     write_review(report, claude_sessions=[log])
     assert not any(obs.get("advisory") for obs in payload(report)["record"]["observations"])
+
+
+def test_experiment_export_keeps_unavailable_runs_and_scoring_separate(tmp_path):
+    from kestrel.reports.experiment import ExpectedCheck, Experiment, ExperimentRun
+
+    experiment = Experiment(
+        title="Synthetic comparison",
+        runs=[
+            ExperimentRun(
+                id="sample--claude--advisory--1",
+                scenario="Sample",
+                agent="Claude Code",
+                arm="advisory",
+                status="unfinished",
+                final_check="unavailable",
+                trace_issue="Native trace unavailable or unreadable.",
+                expected_checks=[ExpectedCheck(subject="result", requirement="verify-result")],
+            )
+        ],
+    )
+    report = tmp_path / "experiment.html"
+    write_review(report, experiment=experiment)
+    data = payload(report)
+    assert data["index"]["stages"] == []
+    (run,) = data["experiment"]["runs"]
+    assert run["final_check"] == "unavailable"
+    assert run["scientific_acceptance"] == "pending"
+    assert run["expected_checks"][0]["minimum_events"] == 1
+    assert run["cost"] is None
+
+    experiment.runs[0].session = "unknown"
+    with pytest.raises(ValueError, match="unavailable native session"):
+        write_review(tmp_path / "invalid.html", experiment=experiment)

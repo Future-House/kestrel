@@ -1,12 +1,17 @@
 import {useEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
+import {
+  agentLinkStyle, defaultExperimentFilters, ExperimentControls, ExperimentOverview, ExperimentRunDetails, includesRun,
+  experimentGroupKeys, experimentGroupName,
+  revealRun, visibleExperimentRuns, type ExperimentFilters,
+} from "./experiment";
 import {createRoot} from "react-dom/client";
 import {Button} from "@future-house/feathers/components/button";
 import {Card, CardContent, CardHeader} from "@future-house/feathers/components/card";
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from "@future-house/feathers/components/collapsible";
 import {ChevronDown, ChevronRight, RightPanelClose, RightPanelOpen} from "@future-house/feathers/icons";
 import {
-  assessmentName, callFor, checkCounts, checkStatus, claudeSessions, completionFindings,
-  earlierFailure, entryRef, findingGroups, findings,
+  actionPath, assessmentName, bashCommand, callFor, checkCounts, checkStatus, linearSessions, completionFindings,
+  earlierFailure, entryRef, experiment, findingGroups, findings,
   compliance, deliveries, findingsAt, followUpChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
   recordedText, run, runNodes, sessionByRef, sessions, stageBySession, toolTargets,
@@ -61,6 +66,7 @@ function Disclosure({id, title, defaultOpen, children}: {
 }
 
 function RunTitle() {
+  if (experiment) return <h1 className="experiment-title">{experiment.title}</h1>;
   const protocol = run?.protocol || record.findings[0]?.protocol;
   const mode = run && {confirm: "confirmation", explore: "exploration", draft: "protocol draft"}[run.mode];
   return (
@@ -77,7 +83,7 @@ function RunTitle() {
 }
 
 function ProtocolCompliance() {
-  if (claudeSessions.size) return null;
+  if (linearSessions.size) return null;
   if (!compliance) return (
     <section aria-label="Final protocol compliance" className="final-compliance">
       <h2>Final protocol compliance</h2>
@@ -268,7 +274,8 @@ function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onSelect}
               </Button>
             ) : (
               <Button asChild variant="outline" {...props}>
-                <a href={hrefFor(data.ref)} onClick={onSelect}>
+                <a href={hrefFor(data.ref)} onClick={onSelect}
+                  style={agentLinkStyle(experimentRunsBySession.get(sessionByRef.get(data.source) ?? "")?.agent)}>
                   {text}
                 </a>
               </Button>
@@ -310,6 +317,7 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
       <p>{finding.detail}</p>
       {run?.protocol && finding.protocol.sha256 !== run.protocol.protocol_sha256 &&
         <p className="failed">Checked against a different protocol from the one at launch.</p>}
+      {source && observations.has(source) && <ActionDetails action={observations.get(source)!} />}
       {source && <RecordLink id={source}>View audited action</RecordLink>}
       <ScientificDisposition finding={finding} />
       <MetricComparison finding={finding} />
@@ -318,7 +326,7 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
         <p>{obs.advisory.message.replace(/^Kestrel verification \(advisory\):\n/, "")}</p>
         {!after && <small>No passing recheck recorded.</small>}
       </Disclosure>}
-      {obs && <EventRecord obs={obs} />}
+      {obs && <EventMeasurements obs={obs} />}
       {versions.submissions.map((result, i) => result.check === finding.ref &&
         <RecordLink key={i} id={entryRef(index.submissions[i].source)}>View linked submission</RecordLink>)}
       {before && <RecordLink id={before}>Inspect earlier failure</RecordLink>}
@@ -406,6 +414,16 @@ function ExecutionError({output}: {output: string}) {
   return null;
 }
 
+function ActionDetails({action}: {action: Observation}) {
+  const command = bashCommand(action);
+  const path = actionPath(action);
+  return <>
+    {command && <pre className="action-command" aria-label="Executed command">{command}</pre>}
+    {path && <p className="action-path">File <code>{path}</code></p>}
+    {action.tool_exit_code != null && <p>Exit code {action.tool_exit_code}</p>}
+  </>;
+}
+
 function ObservationDetails({obs, action}: {obs: Observation; action: Observation}) {
   const args = callFor(action)?.arguments;
   const output = recordedText(action);
@@ -415,7 +433,8 @@ function ObservationDetails({obs, action}: {obs: Observation; action: Observatio
     const matching = entries.filter(item => item.kind === "tool_result" && item.tool_call_id === call.id);
     return matching.length === 1 ? [{ref: matching[0].ref, name: call.name}] : [];
   });
-  const path = typeof args?.path === "string" ? args.path : "";
+  const path = actionPath(action) ?? "";
+  const command = bashCommand(action);
   const prose = /\.(md|txt)$/i.test(path);
   const preview = prose && action.tool_name === "write" && typeof args?.content === "string"
     ? args.content : (action.tool_name === "read" && prose) || ["assistant", "user"].includes(action.kind)
@@ -423,6 +442,10 @@ function ObservationDetails({obs, action}: {obs: Observation; action: Observatio
   const monitors = obs.monitor_outcome ? [obs] : monitorAt.get(action.ref) ?? [];
   return (
     <>
+      <ActionDetails action={action} />
+      {action.kind === "tool_result" && !path && !command && action.tool_exit_code == null &&
+        !obs.failed && !obs.artifact && !checks.length && !monitors.length &&
+        <p className="muted">Command and file details unavailable for this step.</p>}
       {monitors.map(monitor => monitorLabel(monitor) && (
         <div key={monitor.ref}>
           <p className={monitor.monitor_outcome === "unavailable" ? "failed" : "muted"}>{monitorLabel(monitor)}</p>
@@ -431,13 +454,15 @@ function ObservationDetails({obs, action}: {obs: Observation; action: Observatio
         </div>
       ))}
       {obs.failed && <p className="failed">Execution error</p>}
-      {obs.failed && action.kind === "tool_result" && <ExecutionError output={output} />}
+      {obs.failed && action.kind === "tool_result" && action.tool_exit_code == null &&
+        <ExecutionError output={output} />}
+      {command && <Preview title="Command output" text={output} />}
       {checks.map(finding => <RecordLink key={finding.ref} id={finding.ref} className={finding.status}>{checkStatus(finding)}</RecordLink>)}
       <Related id={action.ref} />
       <Preview title={prose ? "Document excerpt" : "Message"} text={preview} />
       {obs.artifact && <p>Version captured after {obs.artifact.operation} of {obs.artifact.path}.</p>}
       {obs.artifact && <RecordLink id={action.ref}>View tool result</RecordLink>}
-      <EventRecord obs={obs} />
+      <EventMeasurements obs={obs} />
       {results.map(result => <RecordLink key={result.ref} id={result.ref}>View {result.name} result</RecordLink>)}
 
     </>
@@ -445,6 +470,8 @@ function ObservationDetails({obs, action}: {obs: Observation; action: Observatio
 }
 
 function WorkerDetails({id}: {id: string}) {
+  const experimentRun = experiment?.runs.find(row => row.session === id);
+  if (experimentRun) return <ExperimentRunDetails run={experimentRun} />;
   const worker = workers.get(id);
   const health = sessions.has(id) ? workerHealth(id) : undefined;
   return (
@@ -542,21 +569,19 @@ function monitorReason(obs: Observation) {
     : "The audit did not complete. This trace has no recorded reason.");
 }
 
-function EventRecord({obs}: {obs: Observation}) {
+function EventMeasurements({obs}: {obs: Observation}) {
   const usage = obs.usage;
-  if (!obs.recorded_at && !obs.audit && !usage) return null;
-  return (
-    <Disclosure title="Event record">
-      {obs.recorded_at && <p>Recorded <time>{obs.recorded_at}</time></p>}
-      {obs.probe_elapsed_seconds != null && <p>Audit probe {obs.probe_elapsed_seconds.toFixed(3)} s</p>}
-      {obs.audit && <p>Verifier run {obs.audit.elapsed_seconds.toFixed(3)} s</p>}
-      {usage && <p>{[usage.provider, usage.model].filter(Boolean).join(" / ")}
-        {usage.tokens.total != null && <>, {usage.tokens.total.toLocaleString()} tokens</>}
-        {usage.cost?.amount != null && <>, {usage.cost.currency} {usage.cost.amount}
-          {" "}({usage.cost.kind === "provider_observed" ? "provider-reported" : "estimated"})</>}
-      </p>}
-    </Disclosure>
-  );
+  const measurements = [
+    [usage?.provider, usage?.model].filter(Boolean).join(" / "),
+    usage?.tokens.total != null ? usage.tokens.total.toLocaleString() + " tokens" : "",
+    usage?.cost?.amount != null ?
+      `${usage.cost.currency} ${usage.cost.amount} (${usage.cost.kind === "provider_observed" ? "provider-reported" : "estimated"})` : "",
+  ].filter(Boolean);
+  return <>
+    {obs.probe_elapsed_seconds != null && <p>Audit probe {obs.probe_elapsed_seconds.toFixed(3)} s</p>}
+    {obs.audit && <p>Verifier run {obs.audit.elapsed_seconds.toFixed(3)} s</p>}
+    {measurements.length > 0 && <p>{measurements.join(", ")}</p>}
+  </>;
 }
 
 function SubmissionDetails({number}: {number: number}) {
@@ -658,7 +683,7 @@ function SessionUsage({id}: {id: string}) {
   ].filter(([, value]) => value);
   if (!rows.length) return null;
   return (
-    <Disclosure title="Timing and model usage">
+    <Disclosure title="Timing and recorded counters">
       <EvidenceTable headings={["Measure", "Recorded value"]}
         rows={rows.map(cells => ({key: cells[0], cells}))} />
       {summary.assistant_messages_without_cost > 0 && summary.assistant_messages_without_cost < messages &&
@@ -715,7 +740,7 @@ function StageEvidence({stage}: {stage?: Stage}) {
           ]};
         })} />
       </Disclosure>}
-      <Disclosure title="Worker coverage and usage">
+      <Disclosure title="Worker evidence and timing">
         {stage.sessions.map(id => <div className="finding-group" key={id}>
           <h3>{workerName(id)}</h3>
           {sessions.has(id) ? <><Coverage id={id} /><SessionUsage id={id} /></> :
@@ -738,8 +763,8 @@ function selectionFor(hash: string, currentStage: number) {
   let stageIndex = stageLink && index.stages[Number(stageLink[1])] ? Number(stageLink[1]) : currentStage;
   const stage = index.stages[stageIndex];
   const first = stage?.sessions[0];
-  const claude = first !== undefined && claudeSessions.has(first);
-  if (first && (claude || stage?.sessions.length === 1) && (!ref || (stageLink && claude))) {
+  const claude = first !== undefined && linearSessions.has(first);
+  if (!experiment && first && (claude || stage?.sessions.length === 1) && (!ref || (stageLink && claude))) {
     const steps = runNodes(first);
     const failed = steps.find(step => step.style === "failed");
     const recheck = [...steps].reverse().find(step => earlierFailure.has(step.ref));
@@ -791,37 +816,70 @@ function showScrollbarWhileScrolling(target: EventTarget, scroller: HTMLElement)
   };
 }
 
+const experimentRunsBySession = new Map(experiment?.runs.flatMap(run =>
+  run.session ? [[run.session, run] as const] : []) ?? []);
+
+function filtersForSelection(filters: ExperimentFilters, selection: ReturnType<typeof selectionFor>) {
+  const run = experimentRunsBySession.get(selection.session ?? "");
+  if (run && !includesRun(filters, run)) return revealRun(filters, run);
+  if (experiment && selection.ref.startsWith("stage/")) {
+    const stage = index.stages[selection.stageIndex];
+    const firstRun = stage && experimentRunsBySession.get(stage.sessions[0]);
+    if (firstRun) return {...defaultExperimentFilters, group: filters.group, scenario: firstRun.scenario};
+  }
+  return filters;
+}
+
 function Review() {
   const [navigation, setNavigation] = useState(() => {
     const selection = selectionFor(readHash(), 0);
     const stage = index.stages[selection.stageIndex];
-    const compare = stage?.sessions.every(id => claudeSessions.has(id)) ?? false;
-    return {selection, expanded: openSelection(new Set(compare ? stage.sessions.slice(0, 2) : []), selection)};
-  });
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const inspectorBodyRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const stopPage = showScrollbarWhileScrolling(window, document.documentElement);
-    const canvas = canvasRef.current;
-    const stopCanvas = canvas && showScrollbarWhileScrolling(canvas, canvas);
-    return () => {
-      stopPage();
-      stopCanvas?.();
+    const compare = !experiment && stage?.sessions.every(id => linearSessions.has(id));
+    return {
+      selection,
+      expanded: openSelection(new Set(compare ? stage.sessions.slice(0, 2) : []), selection),
+      filters: filtersForSelection(defaultExperimentFilters, selection),
     };
-  }, []);
+  });
+  const [inspectorOpen, setInspectorOpen] = useState(!experiment || !!navigation.selection.session);
+  const inspectorBodyRef = useRef<HTMLDivElement>(null);
+  const treePaneRef = useRef<HTMLElement>(null);
+  const {selection, expanded, filters} = navigation;
+  const {ref, stageIndex, finding, handoff, worker, obs, session} = selection;
+  const visible = visibleExperimentRuns(filters);
+
+  useEffect(() => showScrollbarWhileScrolling(window, document.documentElement), []);
+  useEffect(() => {
+    const canvases = treePaneRef.current?.querySelectorAll<HTMLElement>(".canvas") ?? [];
+    const stop = Array.from(canvases, canvas => showScrollbarWhileScrolling(canvas, canvas));
+    return () => stop.forEach(cleanup => cleanup());
+  }, [filters.scenario, filters.agent, filters.arm]);
   useEffect(() => {
     function select() {
       const hash = readHash();
       if (hash && !hash.startsWith("stage/")) setInspectorOpen(true);
       setNavigation(previous => {
         const selection = selectionFor(hash, previous.selection.stageIndex);
-        return {selection, expanded: openSelection(previous.expanded, selection)};
+        return {
+          selection, expanded: openSelection(previous.expanded, selection),
+          filters: filtersForSelection(previous.filters, selection),
+        };
       });
     }
     window.addEventListener("hashchange", select);
     return () => window.removeEventListener("hashchange", select);
   }, []);
+
+  function changeFilters(next: ExperimentFilters) {
+    const run = experimentRunsBySession.get(session ?? "");
+    if (run && !includesRun(next, run)) {
+      history.replaceState(history.state, "", location.href.split("#")[0]);
+      setInspectorOpen(false);
+      setNavigation(previous => ({...previous, selection: selectionFor("", 0), filters: next}));
+    } else {
+      setNavigation(previous => ({...previous, filters: next}));
+    }
+  }
 
   function toggleWorker(id: string) {
     setInspectorOpen(true);
@@ -841,15 +899,42 @@ function Review() {
     }
   }
 
-  const {selection, expanded} = navigation;
-  const {ref, stageIndex, finding, handoff, worker, obs, session} = selection;
+  function selectRunFromTable(id: string) {
+    setInspectorOpen(true);
+    const target = selectionFor("worker/" + id, stageIndex);
+    setNavigation(previous => ({
+      ...previous, expanded: openSelection(new Set([...previous.expanded, id]), target),
+    }));
+    location.hash = hrefFor(target.ref);
+  }
+
   const followUp = followUpChecks.get(ref);
   useEffect(() => {
     if (inspectorBodyRef.current) inspectorBodyRef.current.scrollTop = 0;
   }, [ref]);
+  useEffect(() => {
+    const active = treePaneRef.current?.querySelector(".step[aria-current=true]");
+    const canvas = active?.closest(".canvas");
+    if (experiment && canvas && active) {
+      const viewport = canvas.getBoundingClientRect();
+      const node = active.getBoundingClientRect();
+      if (node.left < viewport.left) canvas.scrollLeft += node.left - viewport.left - 12;
+      else if (node.right > viewport.right) canvas.scrollLeft += node.right - viewport.right + 12;
+    }
+  }, [ref, expanded, inspectorOpen, filters]);
   const stage = index.stages[stageIndex];
   const team = !!stage && (stage.sessions.length > 1 || !sessions.has(stage.sessions[0]));
-  const nodes = team ? workerNodes(stage, expanded) : stage ? runNodes(stage.sessions[0]) : [];
+  const experimentTrees = experimentGroupKeys(visible, filters.group).map(key => {
+    const matching = visible.filter(run => run[filters.group] === key);
+    const recorded = matching.filter(run => run.session);
+    const subgroups = filters.group === "scenario" ? [key] : experimentGroupKeys(recorded, "scenario");
+    const groups = subgroups.map(scenario => ({
+      name: scenario,
+      sessions: recorded.flatMap(run => run.scenario === scenario && run.session ? [run.session] : []),
+    }));
+    return {name: experimentGroupName(key), count: matching.length, recorded: recorded.length, groups};
+  });
+  const nodes = !experiment && stage ? (team ? workerNodes(stage, expanded) : runNodes(stage.sessions[0])) : [];
   const source = obs && (toolTargets.get(obs.ref) ?? obs.ref);
   let title = "Selected node";
   let details: ReactNode;
@@ -898,8 +983,7 @@ function Review() {
     );
   } else if (obs) {
     const action = observations.get(source ?? "") ?? obs;
-    const path = callFor(action)?.arguments?.path;
-    const file = (typeof path === "string" ? path : action.workspace_path)?.split("/").at(-1);
+    const file = actionPath(action)?.split("/").at(-1);
     title = [obsLabel(action), file].filter(Boolean).join(" ");
     details = obs.kind === "protocol_draft_requested"
       ? <p>The startup hook requested a draft for scientist review before analysis.</p>
@@ -914,7 +998,13 @@ function Review() {
       <div className="run-bar">
         <RunTitle />
       </div>
-      {index.stages.length > 1 && (
+      {experiment && <>
+        <ExperimentControls filters={filters} changeFilters={changeFilters} />
+        <ExperimentOverview group={filters.group} visible={visible} selected={session}
+          selectRun={selectRunFromTable} selectPoint={selectTreeNode} />
+        <h2 id="trajectory-heading">Recorded trajectory</h2>
+      </>}
+      {!experiment && index.stages.length > 1 && (
         <nav id="stages" aria-label="Recorded stages">
           {index.stages.map((stage, i) => (
             <Button key={i} asChild variant="outline" size="sm">
@@ -924,43 +1014,65 @@ function Review() {
         </nav>
       )}
       <div className="workspace" data-inspector={inspectorOpen ? "open" : "closed"}>
-        <section aria-label="Recorded trajectory" className="tree-pane">
-          <div className="canvas" id="canvas" ref={canvasRef}>
+        <section aria-label="Recorded trajectory" className="tree-pane" ref={treePaneRef}>
+          {experiment ? <>
+            {!experimentTrees.length && <p className="muted">No matching runs to show in the tree.</p>}
+            {experimentTrees.map(tree => <section className="experiment-tree"
+              aria-label={tree.name} key={tree.name}>
+              <h3>{tree.name}</h3>
+              {tree.recorded !== tree.count && <p className="muted">
+                {tree.recorded} of {tree.count} runs have recorded traces.
+              </p>}
+              {tree.recorded > 0 && <div className="canvas">
+                <div className="experiment-tree-groups">
+                  {tree.groups.map(group => <div key={group.name} className="experiment-tree-group">
+                    {filters.group !== "scenario" && <h4>{group.name}</h4>}
+                    <Tree nodes={workerNodes(group, expanded)} selectedRef={ref} source={source} worker={session}
+                      expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode} />
+                  </div>)}
+                </div>
+              </div>}
+            </section>)}
+          </> : <div className="canvas" id="canvas">
             <Tree nodes={nodes} selectedRef={ref} source={source} worker={session}
               expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode} />
-          </div>
+          </div>}
         </section>
         <Collapsible asChild open={inspectorOpen} onOpenChange={setInspectorOpen}>
-          <aside className="inspector" aria-label="Review inspector">
+          <aside className="inspector" aria-label="Review inspector"
+            style={agentLinkStyle(experimentRunsBySession.get(session ?? "")?.agent)}>
             <Card className="inspector-card">
               <CardHeader className="inspector-header">
                 <div className="inspector-overview">
-                  <ProtocolCompliance />
-                  <CompletionChecks />
-                  <ReviewOutcomes stage={stage} />
+                  {experiment ? <h2>Run evidence</h2> : <>
+                    <ProtocolCompliance />
+                    <CompletionChecks />
+                    <ReviewOutcomes stage={stage} />
+                  </>}
                 </div>
                 <CollapsibleTrigger asChild>
-                  <Button id="inspector-toggle" type="button" variant="ghost" size="icon"
-                    aria-label={inspectorOpen ? "Collapse side panel" : "Expand side panel"}
-                    title={inspectorOpen ? "Collapse side panel" : "Expand side panel"}>
+                  <Button id="inspector-toggle" type="button"
+                    variant={inspectorOpen ? "ghost" : "outline"} size={inspectorOpen ? "icon" : "sm"}
+                    aria-label={inspectorOpen ? "Close sidebar" : undefined}
+                    title={inspectorOpen ? "Close sidebar" : undefined}>
                     {inspectorOpen ? <RightPanelClose aria-hidden="true" /> :
-                      <><RightPanelOpen aria-hidden="true" /> Open sidebar</>}
+                      <><RightPanelOpen aria-hidden="true" /><span>Open sidebar</span></>}
                   </Button>
                 </CollapsibleTrigger>
               </CardHeader>
               <CollapsibleContent className="inspector-body" ref={inspectorBodyRef} forceMount>
                 <CardContent id="selection" aria-live="polite">
-                  {team && obs && session && !handoff && <small>{workerName(session)}</small>}
-                  <h2>{title}</h2>
+                  {(experiment || team) && obs && session && !handoff && <small>{workerName(session)}</small>}
+                  <h2 tabIndex={experiment ? -1 : undefined}>{title}</h2>
                   <div key={ref} className="selection-detail">
                     {details ?? <p className="muted">Select a node to see its details.</p>}
                   </div>
                 </CardContent>
                 <FollowUpChecks />
                 <SubmissionIndex />
-                <FindingIndex />
+                {!experiment && <FindingIndex />}
                 <HandoffIndex />
-                <StageEvidence stage={stage} />
+                {!experiment && <StageEvidence stage={stage} />}
               </CollapsibleContent>
             </Card>
           </aside>

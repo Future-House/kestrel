@@ -87,6 +87,16 @@ approves a manifest. After reviewing the proposed manifest and evidence paths,
 run `kestrel init --agent claude-code --project --apply` to replace drafting
 mode with live auditing for a new session.
 
+For approved-only Claude audits, record the reviewed project headlessly with
+`kestrel run approve APPROVAL --reviewed-digest PROJECT_SHA256 --by OPERATOR`.
+Use the digest reported by `kestrel run status` and an approval path outside the
+agent workspace. Install with
+`kestrel init --agent claude-code --project --approval APPROVAL --apply`
+(add `--advisory` to enable feedback). The hook revalidates approval on each
+eligible write and skips the audit if the manifest or receipt no longer matches.
+An authorised write can still complete. Setup without an explicit approval
+option keeps a receipt already configured on an installed audit hook.
+
 ### Review Claude Code in the tree dashboard
 
 ```sh
@@ -273,3 +283,50 @@ The command requires a fresh `--out` directory and writes `comparison.json` (`ke
 ## Read existing run records
 
 `kestrel.models.run.load_bench_run()` validates decoded `run.json`, and `kestrel.api.store.RunStore` opens saved runs. `kestrel.api.usage.UsageStore` projects saved measurements, and `kestrel.api.run_review.run_review()` links execution and evidence records that may contain excerpts. Keep these projections private unless cleared for disclosure. See [pipeline packages](pipelines.md) for stage execution and recovery. To reproduce software retired from a frozen study, use the pinned historical revision and environment rather than substituting a new method.
+
+
+### Compare Claude Code, Codex and Antigravity in the tree dashboard
+
+Give each run the same reviewed `kestrel.verify.json` when the goal is to
+compare monitoring modes. Approve the exact project digest with
+`kestrel run approve` and keep the approval receipt outside the agent workspace.
+Keep the CLI's native recording local. Supply any combination of the supported
+recordings to the existing tree dashboard:
+
+```sh
+kestrel run review comparison.html \
+  --claude-session /path/to/claude-session.jsonl \
+  --codex-session /path/to/codex-rollout.jsonl \
+  --antigravity-session /path/to/conversation-uuid/transcript_full.jsonl \
+  --layout comparison-layout.json
+```
+
+Repeat each session option for multiple runs. A layout can group sessions by
+scenario and assign human-readable labels using their native session IDs.
+The offline dashboard includes normalized observations, audit findings and
+recorded advice. Review its contents before sharing.
+
+Use the project-local Claude Code setup described above. On Codex with the
+supported paginated rollout, a trusted project `PostToolUse` command for
+`apply_patch` can invoke `python -m kestrel.integrations.command_hooks --harness
+codex --project ABSOLUTE_MANIFEST --approval ABSOLUTE_APPROVAL --mode record`.
+For advisory use `--mode advisory`. Keep the rollout with the Kestrel receipt
+file written next to it. The adapter audits completed local patches with one
+monitored root-level output, including a patch that also writes unmonitored
+files. Shell writes are outside this hook's coverage.
+
+On Antigravity CLI 1.6.0, configure project-local `.agents/hooks.json` with a
+named group. Under `PostToolUse`, match `^(write_file|edit_file)$` and have the
+command invoke `python -m kestrel.integrations.antigravity_session --event
+post-tool --project ABSOLUTE_MANIFEST --approval ABSOLUTE_APPROVAL --receipts
+ABSOLUTE_RECEIPT_DIRECTORY`. Create the receipt directory outside the workspace
+before launching the agent. For advisory, add `--advisory` to that command and
+register a `PreInvocation` command with the same paths and `--event
+pre-invocation`. Keep Antigravity's `transcript_full.jsonl` in a directory named
+with its native conversation UUID. Copy the audit receipt JSON files to the
+sibling `transcript_full.kestrel` directory. The dashboard recognizes delivered
+advice when the matching system message appears in the native recording.
+
+[`examples/agent-comparison`](../examples/agent-comparison/README.md) automates
+this setup: it launches each agent on the same reviewed tasks in fresh
+workspaces and writes the offline comparison dashboard and a CSV of runs.

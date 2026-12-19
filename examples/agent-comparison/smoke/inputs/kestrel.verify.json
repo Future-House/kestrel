@@ -1,0 +1,20 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Verify the mean of a synthetic measurement series.",
+  "protocol": {
+    "id": "synthetic-mean",
+    "version": 1,
+    "requirements": [{
+      "id": "verify-mean",
+      "applies_to": "result",
+      "obligation": "The reported mean must equal the reference.",
+      "verifier": "numeric_reproduction/v1"
+    }]
+  },
+  "outputs": ["result.json"],
+  "subjects": [{
+    "id": "mean",
+    "kind": "result",
+    "evidence": {"reported": "result.json", "reproduced": "reference.json", "metrics": "metrics.json"}
+  }]
+}

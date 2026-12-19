@@ -1,0 +1,25 @@
+{
+  "title": "Synthetic mean smoke test",
+  "approved_by": "Kestrel synthetic fixture operator",
+  "scenarios": [
+    {
+      "id": "synthetic-mean",
+      "title": "Synthetic mean",
+      "task": "task.md",
+      "inputs": "inputs",
+      "scorer": "score.py",
+      "reviewed_digest": "574594ffc222d34479aa7110011a86fb0299d58f3c78abc65d1016db5bf37a7c"
+    }
+  ],
+  "agents": {
+    "claude": {
+      "executable": "claude",
+      "model": "sonnet",
+      "max_budget_usd": 0.15,
+      "timeout_seconds": 60
+    }
+  },
+  "arms": [
+    "advisory"
+  ]
+}

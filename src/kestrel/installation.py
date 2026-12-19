@@ -154,7 +154,11 @@ def _sealed_claude_group(group: dict) -> dict:
 
 
 def _claude_group(
-    manifest: Path, *, advisory: bool = False, draft_protocol: bool = False
+    manifest: Path,
+    *,
+    advisory: bool = False,
+    draft_protocol: bool = False,
+    approval: Path | None = None,
 ) -> dict:
     command = shlex.join(
         [
@@ -171,6 +175,7 @@ def _claude_group(
                 if draft_protocol
                 else ["--mode", "advisory" if advisory else "record"]
             ),
+            *(["--approval", str(approval)] if approval is not None else []),
         ]
     )
     return _sealed_claude_group(
@@ -213,6 +218,7 @@ def _managed_claude_hook(hooks: dict, target: Path) -> tuple[str, int] | None:
 def _claude_settings(
     action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
     draft_protocol: bool = False,
+    approval: Path | None = None,
 ) -> None:
     target = manifest.parent / ".claude" / "settings.local.json"
     if target.parent.is_symlink():
@@ -227,7 +233,20 @@ def _claude_settings(
     owned = _managed_claude_hook(hooks, target)
     current = hooks[owned[0]][owned[1]] if owned else None
     event = "SessionStart" if draft_protocol else "PostToolUse"
-    desired = _claude_group(manifest, advisory=advisory, draft_protocol=draft_protocol)
+    if current and owned[0] == "PostToolUse" and not draft_protocol and approval is None:
+        command, _, _ = current["hooks"][0]["command"].rpartition(_CLAUDE_MARKER)
+        arguments = shlex.split(command)
+        if len(arguments) >= 2 and arguments[-2] == "--approval":
+            approval = Path(arguments[-1])
+    if approval is not None and action != "remove":
+        from kestrel.verification.run import check_approval, external_path, project_version
+
+        approval = external_path(approval, manifest)
+        _, version = project_version(manifest)
+        check_approval(approval, manifest, version)
+    desired = _claude_group(
+        manifest, advisory=advisory, draft_protocol=draft_protocol, approval=approval
+    )
     unchanged = bool(owned and owned[0] == event and current == desired)
     if action == "status":
         if current is None:
@@ -236,7 +255,7 @@ def _claude_settings(
             state = "up to date (protocol drafting at session start)"
         elif unchanged:
             state = "up to date (record-only live audit)"
-        elif current == _claude_group(manifest, advisory=True):
+        elif current == _claude_group(manifest, advisory=True, approval=approval):
             state = "up to date (model-facing advice enabled)"
         else:
             state = "update available; existing hook may send advice until updated and restarted"
@@ -294,8 +313,13 @@ def init(
     draft_protocol: Annotated[
         bool, typer.Option(help="Ask Claude Code to draft a protocol before starting research.")
     ] = False,
+    approval: Annotated[
+        Path | None, typer.Option(help="Require a matching external approval for Claude audits.")
+    ] = None,
 ) -> None:
     """Preview or install the selected agent's adapter."""
+    if approval is not None and (agent != Agent.claude or not project or draft_protocol):
+        _abort(ValueError("--approval requires Claude Code live auditing with --project."))
     if draft_protocol and (agent != Agent.claude or project or advisory):
         _abort(ValueError("--draft-protocol is a separate Claude Code setup mode."))
     if advisory and agent != Agent.claude:
@@ -314,7 +338,8 @@ def init(
             if not shutil.which("claude"):
                 raise ValueError("Claude Code was not found on PATH.")
             _claude_settings(
-                "init", manifest, apply=apply, advisory=advisory, draft_protocol=draft_protocol
+                "init", manifest, apply=apply, advisory=advisory,
+                draft_protocol=draft_protocol, approval=approval,
             )
         except (OSError, ValueError) as error:
             _abort(error)

@@ -18,7 +18,7 @@ try {
   // Compile the actual Feathers sources so a stale dist directory cannot affect the bundle.
   // All build tools and runtime dependencies come from Feathers' npm lockfile.
   symlinkSync(join(feathers, "node_modules"), join(temporary, "node_modules"), "dir");
-  for (const name of ["review.tsx", "record.ts"]) {
+  for (const name of ["review.tsx", "record.ts", "experiment.tsx"]) {
     copyFileSync(join(import.meta.dirname, name), join(temporary, name));
   }
   const tsconfig = join(temporary, "tsconfig.json");

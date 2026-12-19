@@ -595,6 +595,13 @@ def review(
         list[Path] | None,
         typer.Option(help="Claude Code transcripts. Repeat for each tree in the dashboard."),
     ] = None,
+    codex_session: Annotated[
+        list[Path] | None, typer.Option(help="Codex rollout files. Repeat for each session.")
+    ] = None,
+    antigravity_session: Annotated[
+        list[Path] | None,
+        typer.Option(help="Antigravity CLI transcripts, each in its native UUID directory."),
+    ] = None,
     label: Annotated[str | None, typer.Option(help="Label for the evidence source.")] = None,
     follow_up: Annotated[
         list[Path] | None,
@@ -614,6 +621,8 @@ def review(
             run=run,
             sessions=session,
             claude_sessions=claude_session,
+            codex_sessions=codex_session,
+            antigravity_sessions=antigravity_session,
             layout=layout,
             label=label,
             submissions=submission,

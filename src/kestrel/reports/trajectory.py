@@ -19,6 +19,7 @@ class PublicationSummary(StrictModel):
         "claude_jsonl/v1",
         "gemini_jsonl/v1",
         "opencode_export/v1",
+        "antigravity_jsonl/v1",
     ] = "pi_session/v3"
     source_prefix_sha256: str
     complete_lines: int

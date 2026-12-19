@@ -138,7 +138,10 @@ def build_research_record(
                     **obs.model_dump(
                         mode="json",
                         exclude={
-                            key for key in ("tool_calls", "advisory", "workspace_path")
+                            key for key in (
+                                "tool_calls", "advisory", "workspace_path", "tool_command",
+                                "tool_path", "tool_exit_code",
+                            )
                             if getattr(obs, key) is None
                         },
                     ),
