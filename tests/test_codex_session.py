@@ -76,3 +76,22 @@ def test_codex_rejects_unsupported_corrupt_and_conflicting_records(tmp_path):
     assert result.exit_code != 0 and "Conflicting Codex snapshots" in result.output
     result = runner.invoke(app, ["usage", "--codex"])
     assert result.exit_code != 0 and "explicitly" in result.output
+
+
+def test_codex_command_completion_retains_command_and_exit_code(tmp_path):
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(HEADER + record(
+        "event_msg",
+        type="item_completed",
+        thread_id="sample",
+        item={"type": "CommandExecution", "id": "call",
+              "command": ["/bin/zsh", "-lc", "head /synthetic/data.csv"], "cwd": "/synthetic",
+              "parsed_cmd": [{"type": "read", "path": "/synthetic/data.csv"}],
+              "exit_code": 2, "status": "failed", "aggregated_output": "private output"},
+    ))
+    result, = read_codex_session(path).observations
+    assert result.tool_name == "exec_command"
+    assert result.tool_command == "/bin/zsh -lc 'head ./data.csv'"
+    assert result.tool_path == "data.csv"
+    assert result.tool_exit_code == 2 and result.failed is True
+    assert "private output" not in result.model_dump_json()

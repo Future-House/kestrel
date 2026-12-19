@@ -12,13 +12,36 @@ const results = [
   result("missing", [{type: "image"}]),
   result("long", [{type: "text", text: "x".repeat(8000) + "omitted"}]),
 ];
+const codex = ["failed", "passed"].flatMap((status, i) => {
+  const id = `patch-${i}`;
+  const audit = `audit-${i}`;
+  return [
+    {id, ref: id, kind: "tool_result", tool_name: "apply_patch"},
+    {id: audit, ref: audit, kind: "verification", tool_result_id: id,
+      audit: {changed_path: "result.json", findings: [{status}]}},
+  ];
+});
+const codexFindings = codex.filter(item => item.audit).map(item => ({
+  ref: item.ref + "/finding/0",
+  observation_ref: item.ref,
+  protocol: {sha256: "reviewed-protocol"},
+  status: item.audit.findings[0].status,
+  subject_id: "result",
+  requirement: {id: "metric"},
+}));
 const observations = [assistant, ...results];
 globalThis.document = {getElementById: () => ({
   textContent: JSON.stringify({
     index: {stages: [], workers: [], submissions: []},
-    record: {observations, findings: [], summaries: [{
-      session_id: "session", observation_refs: observations.map(obs => obs.ref),
-    }]},
+    record: {
+      observations: [...observations, ...codex],
+      findings: codexFindings,
+      sources: [{session_id: "codex", source_format: "codex_rollout/v1"}],
+      summaries: [
+        {session_id: "session", observation_refs: observations.map(obs => obs.ref)},
+        {session_id: "codex", observation_refs: codex.map(obs => obs.ref)},
+      ],
+    },
     raw: {session: {
       assistant: JSON.stringify({message: {content: [
         {type: "toolCall", id: "unrelated", arguments: {command: "unrelated command"}},
@@ -30,7 +53,7 @@ globalThis.document = {getElementById: () => ({
   }),
 })};
 
-const {bashCommand, bashOutputPreview} = await import("./record.ts");
+const {bashCommand, bashOutputPreview, checkStatus, workerHealth} = await import("./record.ts");
 
 test("Bash inspector resolves the recorded call and previews only saved text", () => {
   const [metrics, empty, missing, long] = results;
@@ -40,6 +63,13 @@ test("Bash inspector resolves the recorded call and previews only saved text", (
   assert.deepEqual(bashOutputPreview(empty), {text: "", truncated: false});
   assert.deepEqual(bashOutputPreview(missing), {text: null, truncated: false});
   assert.deepEqual(bashOutputPreview(long), {text: "x".repeat(8000), truncated: true});
+});
+
+
+test("Audited Codex patches are linked from failure to passing recheck", () => {
+  assert.equal(checkStatus(codexFindings[0]), "Failed, later passed");
+  assert.equal(checkStatus(codexFindings[1]), "Passed on recheck");
+  assert.equal(workerHealth("codex").text, "1 passed check");
 });
 
 // Each payload loads its own module instance, as each review file does.

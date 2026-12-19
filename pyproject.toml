@@ -65,6 +65,7 @@ only-include = [
     "docs/pipelines.md",
     "examples/verification",
     "examples/protocol-review",
+    "examples/agent-comparison",
     "frontend/protocol-review",
 
     "examples/scientific_verification",

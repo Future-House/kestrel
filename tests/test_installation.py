@@ -320,6 +320,65 @@ def test_claude_startup_draft_and_live_audit_are_separate_modes(pi, tmp_path, mo
     assert json.loads(local.read_bytes())["hooks"] == {"SessionStart": [user_hook]}
 
 
+def test_claude_audits_can_bind_a_headless_protocol_approval(pi, tmp_path, monkeypatch):
+    from kestrel.integrations.command_hooks import feedback_hook
+    from kestrel.verification.run import app as protocol_app
+    from kestrel.verification.run import project_version
+
+    (Path(os.environ["PATH"]) / "claude").touch(mode=0o755)
+    study = tmp_path / "study"
+    study.mkdir()
+    monkeypatch.chdir(study)
+    manifest = study / "kestrel.verify.json"
+    manifest.write_text(json.dumps({
+        "schema_version": "kestrel.verification_project/v1",
+        "objective": "Verify a literal quote.",
+        "protocol": {"id": "quote", "version": 1, "requirements": [{
+            "id": "quote", "applies_to": "quote", "obligation": "Find the quote in the source.",
+            "verifier": "exact_quote/v1", "level": "required",
+        }]},
+        "outputs": ["quote.json"],
+        "subjects": [{"id": "quote", "kind": "quote", "evidence": {
+            "citation": "quote.json", "source": "source.txt",
+        }}],
+    }))
+    quote = study / "quote.json"
+    quote.write_text('{"quote":"example"}')
+    (study / "source.txt").write_text("An example.")
+    approval = tmp_path / "approval.json"
+    _, version = project_version(manifest)
+    result = CliRunner().invoke(protocol_app, [
+        "approve", str(approval), "--project", str(manifest),
+        "--reviewed-digest", version.project_sha256, "--by", "Test operator",
+    ])
+    assert result.exit_code == 0, result.output
+    agent = ("--agent", "claude-code")
+    assert "installed" in invoke(
+        "init", *agent, "--project", "--approval", str(approval), "--apply"
+    )
+    assert "installed" in invoke("init", *agent, "--project", "--advisory", "--apply")
+    settings = json.loads((study / ".claude/settings.local.json").read_text())
+    command = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+    assert "--approval" in command and str(approval) in command and "--mode advisory" in command
+
+    event = json.dumps({
+        "hook_event_name": "PostToolUse", "session_id": "approved-trial", "tool_name": "Write",
+        "cwd": str(study), "tool_input": {"file_path": str(quote)}, "tool_use_id": "write",
+    }).encode()
+    checked, _ = feedback_hook(event, manifest, harness="claude-code", approval=approval)
+    assert checked.audit.findings[0].status == "passed"
+    assert checked.audit.protocol_sha256 == version.protocol_sha256
+
+    # Even equivalent JSON bytes need a fresh approval.
+    manifest.write_text(manifest.read_text() + "\n")
+    blocked, advice = feedback_hook(
+        event, manifest, harness="claude-code", approval=approval, advisory=True
+    )
+    assert blocked.audit is None and blocked.monitor_reason == "protocol_approval_mismatch"
+    assert "audit skipped" in advice["hookSpecificOutput"]["additionalContext"]
+    assert "Protocol drift" in invoke("status", *agent, code=1)
+
+
 @pytest.mark.parametrize(
     ("agent", "executable", "settings", "event", "flags"),
     [

@@ -10,10 +10,13 @@ from typing import Literal
 
 from pydantic import Field, ValidationError
 
+from kestrel.integrations.antigravity_session import read_antigravity_session
 from kestrel.integrations.claude_session import read_claude_sessions
+from kestrel.integrations.codex_session import read_codex_sessions
 from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation
+from kestrel.reports.experiment import Experiment
 from kestrel.reports.provenance import build_research_record, observation_ref
 from kestrel.verification import Audit, Finding, Verdict
 from kestrel.verification.run import (
@@ -463,10 +466,13 @@ def write_review(
     run: Path | None = None,
     sessions: list[Path] | None = None,
     claude_sessions: list[Path] | None = None,
+    codex_sessions: list[Path] | None = None,
+    antigravity_sessions: list[Path] | None = None,
     layout: Path | None = None,
     label: str | None = None,
     submissions: list[Path] | None = None,
     follow_ups: list[Path] | None = None,
+    experiment: Experiment | None = None,
     coverage: Path | None = None,
 ) -> None:
     viewed = read_coverage(coverage) if coverage else None
@@ -480,15 +486,18 @@ def write_review(
             paths.insert(0, root)
         else:
             missing_root = True
-    if not paths and not run and not claude_sessions:
+    other_sessions = bool(claude_sessions or codex_sessions or antigravity_sessions)
+    if not paths and not run and not other_sessions and not experiment:
         raise ValueError("Supply a run receipt or at least one recorded session.")
-    if claude_sessions and (run or paths or submissions):
-        raise ValueError("Claude transcripts do not accept Pi runs, sessions, or submissions.")
-    indexed = (
-        read_claude_sessions(claude_sessions)
-        if claude_sessions
-        else [read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths)]
-    )
+    if other_sessions and (run or paths or submissions):
+        raise ValueError("Other agent transcripts do not accept Pi runs, sessions, or submissions.")
+    indexed = [read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths)]
+    if claude_sessions:
+        indexed.extend(read_claude_sessions(claude_sessions))
+    if codex_sessions:
+        indexed.extend(read_codex_sessions(codex_sessions))
+    if antigravity_sessions:
+        indexed.extend(read_antigravity_session(path) for path in antigravity_sessions)
     record = build_research_record(indexed)
     links = {
         (session.session_id, obs.id): obs for session in indexed for obs in session.observations
@@ -521,6 +530,8 @@ def write_review(
             seen.add(parent)
             parent = children[parent]
     available = {session.session_id for session in indexed}
+    if experiment and any(row.session and row.session not in available for row in experiment.runs):
+        raise ValueError("An experiment run refers to an unavailable native session.")
     missing_workers = children.keys() - available
     required = [worker.parent for worker in index.workers] + [
         submission.source for submission in index.submissions
@@ -566,12 +577,22 @@ def write_review(
             "Stage sessions must be unique and identified by a trace or worker relationship"
         )
     remaining = sorted(known - set(assigned))
-    if claude_sessions:
+    if other_sessions:
         if remaining:
-            index.stages.append(Stage(name="Claude Code", sessions=remaining))
+            only_claude = claude_sessions and not (codex_sessions or antigravity_sessions)
+            name = "Claude Code" if only_claude else "Runs"
+            index.stages.append(Stage(name=name, sessions=remaining))
+        names = {
+            "claude_jsonl/v1": "Claude Code",
+            "codex_rollout/v1": "Codex",
+            "antigravity_jsonl/v1": "Antigravity",
+        }
+        by_session = {session.session_id: names[session.source_format] for session in indexed}
         for stage in index.stages:
             for number, identity in enumerate(stage.sessions, 1):
-                name = "Claude Code" if len(stage.sessions) == 1 else f"Run {number}"
+                name = by_session.get(identity, "Worker")
+                if len(stage.sessions) > 1:
+                    name += f" {number}"
                 index.session_labels.setdefault(identity, name)
         # The dashboard links to normalized records. Keep native transcripts and paths local.
         for source in record["sources"]:
@@ -592,6 +613,7 @@ def write_review(
         deliveries,
     )
     payload = {
+        "experiment": experiment.model_dump(mode="json") if experiment else None,
         "run": receipt.model_dump(mode="json") if receipt else None,
         "label": label,
         "missing_root": missing_root,

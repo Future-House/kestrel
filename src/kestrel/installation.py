@@ -203,7 +203,12 @@ def _sealed_group(group: dict, marker: str = _CLAUDE_MARKER) -> dict:
 
 
 def _hook_group(
-    harness: str, manifest: Path, *, advisory: bool = False, draft_protocol: bool = False
+    harness: str,
+    manifest: Path,
+    *,
+    advisory: bool = False,
+    draft_protocol: bool = False,
+    approval: Path | None = None,
 ) -> dict:
     spec = _HOOK_HARNESSES[harness]
     command = shlex.join(
@@ -221,6 +226,7 @@ def _hook_group(
                 if draft_protocol
                 else ["--mode", "advisory" if advisory else "record"]
             ),
+            *(["--approval", str(approval)] if approval is not None else []),
         ]
     )
     return _sealed_group(
@@ -279,7 +285,7 @@ def _managed_hook(hooks: dict, target: Path, marker: str) -> tuple[str, int] | N
 
 def _hook_settings(
     harness: str, action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
-    draft_protocol: bool = False,
+    draft_protocol: bool = False, approval: Path | None = None,
 ) -> None:
     spec = _HOOK_HARNESSES[harness]
     target = manifest.parent / spec.settings
@@ -292,7 +298,21 @@ def _hook_settings(
     event = "SessionStart" if draft_protocol else spec.event
     if not isinstance(hooks.get(event, []), list):
         raise ValueError(f"Expected a {spec.label} hook list for {event} at {target}.")
-    desired = _hook_group(harness, manifest, advisory=advisory, draft_protocol=draft_protocol)
+    if current and owned[0] == spec.event and not draft_protocol and approval is None:
+        # Keep an existing approval binding unless the operator supplies a new one.
+        command, _, _ = current["hooks"][0]["command"].rpartition(spec.marker)
+        arguments = shlex.split(command)
+        if len(arguments) >= 2 and arguments[-2] == "--approval":
+            approval = Path(arguments[-1])
+    if approval is not None and action != "remove":
+        from kestrel.verification.run import check_approval, external_path, project_version
+
+        approval = external_path(approval, manifest)
+        _, version = project_version(manifest)
+        check_approval(approval, manifest, version)
+    desired = _hook_group(
+        harness, manifest, advisory=advisory, draft_protocol=draft_protocol, approval=approval
+    )
     unchanged = bool(owned and owned[0] == event and current == desired)
     if action == "status":
         if current is None:
@@ -303,7 +323,7 @@ def _hook_settings(
             state = "up to date (protocol drafting at session start)"
         elif unchanged:
             state = "up to date (record-only live audit)"
-        elif current == _hook_group(harness, manifest, advisory=True):
+        elif current == _hook_group(harness, manifest, advisory=True, approval=approval):
             state = "up to date (model-facing advice enabled)"
         else:
             state = "update available; existing hook may send advice until updated and restarted"
@@ -433,8 +453,13 @@ def init(
         bool, typer.Option(help="Ask Claude Code to draft a protocol before starting research.")
     ] = False,
     commit_trailers: TrailersOption = False,
+    approval: Annotated[
+        Path | None, typer.Option(help="Require a matching external approval for Claude audits.")
+    ] = None,
 ) -> None:
     """Preview or install the selected agent's adapter."""
+    if approval is not None and (agent != Agent.claude or not project or draft_protocol):
+        _abort(ValueError("--approval requires Claude Code live auditing with --project."))
     if commit_trailers:
         if project or advisory or draft_protocol:
             _abort(ValueError("--commit-trailers is a separate repository setup step."))
@@ -464,7 +489,7 @@ def init(
                 raise ValueError(f"{label} was not found on PATH.")
             _manage_project_adapter(
                 agent, "init", manifest, apply=apply, advisory=advisory,
-                draft_protocol=draft_protocol,
+                draft_protocol=draft_protocol, approval=approval,
             )
             if agent == Agent.gemini:
                 typer.echo("Launch the local CLI with KESTREL_GEMINI_LOCAL=1 gemini.")

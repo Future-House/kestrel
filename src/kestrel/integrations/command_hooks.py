@@ -16,8 +16,9 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from kestrel.integrations.advice import advisory_text
 from kestrel.integrations.codex_session import (
-    codex_patch_target,
+    codex_patch_targets,
     read_codex_audit,
     save_codex_audit,
 )
@@ -92,6 +93,7 @@ def feedback_hook(
     harness: Harness,
     require_project_cwd: bool = False,
     advisory: bool = False,
+    approval: Path | None = None,
 ) -> tuple[Observation, dict]:
     """Return a common observation and optional harness-specific model feedback.
 
@@ -127,7 +129,7 @@ def feedback_hook(
         receipt = None
         if harness == "codex":
             try:
-                target, receipt = codex_patch_target(event, project_path)
+                targets, receipt = codex_patch_targets(event, project_path)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 observation.monitor_outcome = "unavailable"
                 if not advisory:
@@ -176,8 +178,39 @@ def feedback_hook(
                 return native, {}
         result = read_codex_audit(receipt) if receipt is not None else None
         if result is None:
+            if approval is None:
+                project = Project.model_validate_json(resolved.read_bytes())
+            else:
+                from kestrel.verification.run import check_approval, project_version
+
+                try:
+                    project, version = project_version(project_path)
+                    check_approval(approval, project_path, version)
+                except (OSError, ValueError):
+                    observation.monitor_outcome = "unavailable"
+                    observation.monitor_reason = "protocol_approval_mismatch"
+                    if not advisory:
+                        return observation, {}
+                    return observation, {
+                        "hookSpecificOutput": {
+                            "hookEventName": post_event,
+                            "additionalContext": (
+                                "Kestrel audit skipped. The project or approval receipt no longer "
+                                "matches. Ask the operator to review the protocol and approve it."
+                            ),
+                        }
+                    }
+            if harness == "codex":
+                watched = {
+                    root / path
+                    for subject in project.subjects
+                    for path in subject.evidence.values()
+                }
+                matched = [path for path in targets if path in watched]
+                if len(matched) != 1:
+                    return observation, {}
+                target = matched[0]
             changed = None if target == resolved else target.relative_to(root)
-            project = Project.model_validate_json(resolved.read_bytes())
             result = audit(project, root, BUILTINS, changed_path=changed)
             if receipt is not None and result.findings:
                 result = save_codex_audit(receipt, result)
@@ -187,17 +220,9 @@ def feedback_hook(
         )
         if not advisory:
             return observation, {}
-        notes = [
-            f for f in observation.audit.findings if f.status not in {"passed", "not_applicable"}
-        ]
-        if not notes:
+        message = advisory_text(result)
+        if message is None:
             return observation, {}
-        message = "Kestrel verification (advisory):\n" + "\n".join(
-            f"{f.subject_id}: {f.status} — {f.detail} {f.next_action or ''}"[:400]
-            for f in notes[:5]
-        )
-        if len(notes) > 5:
-            message += f"\n{len(notes) - 5} additional findings; request a full Kestrel audit."
     except (OSError, ValueError, KeyError, RuntimeError):
         observation.monitor_outcome = "unavailable"
         if not advisory:
@@ -256,6 +281,7 @@ def main() -> None:
     parser.add_argument("--project", type=Path, required=True)
     parser.add_argument("--require-project-cwd", action="store_true")
     parser.add_argument("--draft-protocol", action="store_true")
+    parser.add_argument("--approval", type=Path)
     parser.add_argument(
         "--mode",
         choices=("record", "advisory"),
@@ -268,6 +294,10 @@ def main() -> None:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
             raise ValueError("hook input exceeds limit")
+        if args.approval is not None and (
+            args.harness not in {"claude-code", "codex"} or args.draft_protocol
+        ):
+            raise ValueError("An approval belongs to Claude Code or Codex live auditing.")
         if args.draft_protocol:
             draft = protocol_draft_hook(raw, args.project) if args.harness == "claude-code" else {}
             print(json.dumps(draft))
@@ -290,6 +320,7 @@ def main() -> None:
             harness=args.harness,
             require_project_cwd=args.require_project_cwd,
             advisory=advisory,
+            approval=args.approval,
         )
         if observation.monitor_outcome == "checked":
             if args.harness in {"claude-code", "opencode"}:

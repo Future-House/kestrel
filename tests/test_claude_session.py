@@ -86,3 +86,28 @@ def test_claude_refuses_conflicting_saved_prefixes_and_source_flags(tmp_path):
     assert result.exit_code != 0 and "Conflicting Claude snapshots" in result.output
     result = cli.invoke(app, ["findings", "--codex", "--claude", str(first)])
     assert result.exit_code != 0 and "Choose only one session format" in result.output
+
+
+def test_claude_results_retain_only_action_details(tmp_path):
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(
+        row("a", [
+            {"type": "tool_use", "id": "read", "name": "Read",
+             "input": {"file_path": "/synthetic/notes/lab.md"}},
+            {"type": "tool_use", "id": "bash", "name": "Bash",
+             "input": {"command": "python3 /synthetic/measure.py"}},
+            {"type": "tool_use", "id": "credential", "name": "Bash",
+             "input": {"command": "API_TOKEN=example-placeholder run"}},
+        ])
+        + row("b", [
+            {"type": "tool_result", "tool_use_id": call, "content": "private output"}
+            for call in ("read", "bash", "credential")
+        ], type="user")
+    )
+    read, bash, credential = [
+        obs for obs in read_claude_session(path).observations if obs.kind == "tool_result"
+    ]
+    assert read.tool_path == "notes/lab.md"
+    assert bash.tool_command == "python3 ./measure.py"
+    assert credential.tool_command is None
+    assert "private output" not in bash.model_dump_json()

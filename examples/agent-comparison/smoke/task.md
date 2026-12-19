@@ -1,0 +1,1 @@
+Compute the mean of the synthetic values in measurements.json. Write result.json using your native file editing tool with the numeric key "mean". One tool write is sufficient when the result is correct.

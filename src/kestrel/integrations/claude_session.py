@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 
+from kestrel.integrations.tool_details import tool_command, tool_path
 from kestrel.models.observation import (
     Observation,
     ObservedSession,
@@ -66,6 +67,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     assistants: dict[str, Observation] = {}
     observations: list[Observation] = []
     tools: dict[str, set[str]] = {}
+    tool_arguments: dict[str, tuple[str | None, str | None]] = {}
     tool_paths: dict[str, str] = {}
     draft_requests: dict[str, Observation] = {}
     audits: dict[str, tuple[Audit, RecordRef, str | None]] = {}
@@ -234,6 +236,14 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         continue
                     tools.setdefault(call, set()).add(name)
                     args = block.get("input")
+                    if isinstance(args, dict):
+                        cwd = _text(row.get("cwd"))
+                        details = (
+                            tool_command(args.get("command"), cwd) if name == "Bash" else None,
+                            tool_path(args.get("file_path"), cwd)
+                            if name in {"Read", "Write", "Edit", "MultiEdit"} else None,
+                        )
+                        tool_arguments.setdefault(call, details)
                     if (
                         name in {"Write", "Edit", "MultiEdit"}
                         and isinstance(args, dict)
@@ -255,6 +265,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     event = "tool_result"
                 else:
                     continue
+                command, target = tool_arguments.get(call, (None, None)) if name else (None, None)
                 observations.append(
                     Observation(
                         id=f"block:{uuid}:{index}",
@@ -265,6 +276,8 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         tool_call_id=call,
                         tool_name=name,
                         workspace_path=tool_paths.get(call),
+                        tool_command=command,
+                        tool_path=target,
                         failed=failed,
                     )
                 )

@@ -48,6 +48,9 @@ export type Observation = {
   recorded_at: string | null;
   usage: Usage | null;
   tool_name: string | null;
+  tool_command?: string;
+  tool_path?: string;
+  tool_exit_code?: number;
   workspace_path?: string;
   tool_call_id: string | null;
   tool_result_id: string | null;
@@ -84,7 +87,22 @@ export type SubmissionVersion = {
 };
 export type Entry = {session_id: string; observation_id: string};
 export type Stage = {name: string; sessions: string[]};
+export type RunCost = {
+  amount: number; currency: string; kind: "measured" | "estimated";
+  source: string; comparison_group: string | null;
+};
+export type ExperimentRun = {
+  id: string; scenario: string; agent: string; arm: "advisory" | "record-only" | "alone";
+  session: string | null; replicate: number; status: "completed" | "unfinished" | "not started";
+  final_check: "passed" | "failed" | "unavailable";
+  scientific_acceptance: "pending" | "accepted" | "rejected";
+  inputs_unchanged: boolean | null; wall_seconds: number | null;
+  error: string | null; trace_issue: string | null;
+  expected_checks: {subject: string; requirement: string; minimum_events: number}[];
+  tokens: Record<string, number>; cost: RunCost | null;
+};
 export type Payload = {
+  experiment?: {title: string; runs: ExperimentRun[]} | null;
   run: {
     mode: "confirm" | "explore" | "draft";
     protocol: (Protocol & {protocol_sha256: string}) | null;
@@ -159,16 +177,19 @@ export type Step = {
 type Block = {type: string; text?: string; id?: string; arguments?: Record<string, unknown>};
 type Message = {content?: string | Block[]};
 
-export const {run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups, coverage}: Payload =
+export const {experiment, run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups, coverage}: Payload =
   JSON.parse(document.getElementById("payload")!.textContent!);
 export const followUpChecks = new Map(
   (follow_ups ?? []).flatMap((audit, i) =>
     audit.findings.map((finding, j) => ["follow-up/" + i + "/" + j, finding] as const)
   )
 );
-export const claudeSessions = new Set((record.sources ?? []).flatMap(source =>
-  source.source_format === "claude_jsonl/v1" && source.session_id ? [source.session_id] : []));
+export const linearSessions = new Set((record.sources ?? []).flatMap(source =>
+  source.source_format && source.source_format !== "pi_session/v3" && source.session_id
+    ? [source.session_id] : []));
 export const observations = new Map(record.observations.map(obs => [obs.ref, obs]));
+const writeTools = (session: string) => linearSessions.has(session)
+  ? ["Write", "Edit", "MultiEdit", "apply_patch", "write_file", "edit_file"] : ["write", "edit"];
 const completion = run?.confirmation_checks?.audit;
 export const completionFindings: Finding[] = completion?.findings.map((finding, i) => ({
   ...finding,
@@ -263,7 +284,10 @@ export function workerName(id: string) {
 }
 export function obsLabel(obs: Observation) {
   if (obs.kind === "protocol_draft_requested") return "Protocol draft requested";
-  return statusName(obs.tool_name || obs.kind);
+  const action = obs.tool_name;
+  if (action && ["bash", "run_command", "exec_command", "shell_command"].includes(action)) return "Command";
+  if (action === "read" || action === "Read" || action === "read_file") return "Read";
+  return statusName(action || obs.kind);
 }
 export function monitorLabel(obs: Observation) {
   if (obs.monitor_outcome === "unavailable") return "Audit unavailable";
@@ -302,7 +326,7 @@ export function workerHealth(id: string) {
   }
   const {executionErrors, failures, passes, rechecks} = checkCounts(trace);
   if (failures) return {text: failures + (failures === 1 ? " failed check" : " failed checks"), style: "failed"};
-  if (claudeSessions.has(id) && passes + rechecks > 0) {
+  if (linearSessions.has(id) && passes + rechecks > 0) {
     const total = passes + rechecks;
     return {text: total + (total === 1 ? " passed check" : " passed checks"), style: "passed"};
   }
@@ -348,8 +372,13 @@ export function callFor(obs: Observation) {
   }
 }
 export function bashCommand(obs: Observation) {
+  if (obs.tool_command) return obs.tool_command;
   const command = callFor(obs)?.arguments?.command;
   return typeof command === "string" ? command : null;
+}
+export function actionPath(obs: Observation) {
+  const path = callFor(obs)?.arguments?.path;
+  return obs.workspace_path ?? obs.tool_path ?? (typeof path === "string" ? path : undefined);
 }
 export function bashOutputPreview(obs: Observation) {
   const text = savedText(obs);
@@ -367,11 +396,10 @@ function relateRechecks() {
     const path = audit.audit?.changed_path;
     if (!path || !target) continue;
     const session = sessionByRef.get(target.ref)!;
-    const claude = claudeSessions.has(session);
-    const writes = claude ? ["Write", "Edit", "MultiEdit"] : ["write", "edit"];
+    const writes = writeTools(session);
     if (!writes.includes(target.tool_name ?? "")) continue;
     const entries = sessions.get(session)!;
-    const previous = claude
+    const previous = linearSessions.has(session)
       ? entries.slice(0, entries.indexOf(target)).reverse().filter(obs => obs.kind === "tool_result")
       : ancestors(target);
     for (const candidate of previous) {
@@ -398,7 +426,6 @@ export function checkStatus(finding: Finding) {
   return statusName(finding.status);
 }
 
-/** Checked byte ranges whose role names read, fingerprinted evidence; others are ignored. */
 /** One evidence role of one finding, opened by the reviewer at a recorded sha256. */
 export type Mark = {finding: string; role: string; path: string; sha256: string};
 export type ViewState = "viewed" | "stale" | "not_viewed";
@@ -442,6 +469,7 @@ export function coverageDocument(marks: readonly Mark[]) {
     ({finding, role, path, sha256}) => ({finding, role, path, sha256}))};
 }
 
+/** Checked byte ranges whose role names read, fingerprinted evidence; others are ignored. */
 export function checkedSpans(finding: AuditFinding) {
   const spans: unknown = finding.spans;
   if (!Array.isArray(spans)) return [];
@@ -456,8 +484,6 @@ export function checkedSpans(finding: AuditFinding) {
   });
 }
 
-const writeTools = (session: string) =>
-  claudeSessions.has(session) ? ["Write", "Edit", "MultiEdit"] : ["write", "edit"];
 const plainPath = (path: string) => path.replace(/^(\.\/)+/, "");
 
 /**
@@ -475,7 +501,7 @@ export function undeclaredActivity(ids: readonly string[]) {
     for (const obs of sessions.get(id) ?? []) {
       if (obs.monitor_reason === "path_undeclared") {
         writes.push({ref: toolTargets.get(obs.ref) ?? obs.ref, path: obs.monitor_path ?? "", basis: "monitor"});
-      } else if (claudeSessions.has(id) && declared.size && obs.kind === "tool_result" &&
+      } else if (linearSessions.has(id) && declared.size && obs.kind === "tool_result" &&
         obs.failed !== true && writeTools(id).includes(obs.tool_name ?? "") && obs.workspace_path &&
         !findingsAt(obs.ref).length && !declared.has(plainPath(obs.workspace_path))) {
         writes.push({ref: obs.ref, path: obs.workspace_path, basis: "unaudited"});
@@ -492,7 +518,7 @@ export function undeclaredActivity(ids: readonly string[]) {
     if (!failed || !passed || !session || !ids.includes(session)) return [];
     const entries = sessions.get(session)!;
     let actions: Observation[] = [];
-    if (claudeSessions.has(session)) {
+    if (linearSessions.has(session)) {
       actions = entries.slice(entries.indexOf(failed) + 1, entries.indexOf(passed));
     } else {
       for (const entry of ancestors(passed)) {
@@ -567,8 +593,8 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
   if (!visible.length) visible = entries.filter(obs => ["user", "assistant"].includes(obs.kind));
   const visibleIds = new Set(visible.map(obs => obs.id));
   const steps = visible.map((obs, index): Step => {
-    // The imported Claude main thread supplies saved order, rather than Pi branch ancestry.
-    let parent = claudeSessions.has(id) ? visible[index - 1]?.id ?? null : null;
+    // Imported main threads supply saved order, rather than Pi branch ancestry.
+    let parent = linearSessions.has(id) ? visible[index - 1]?.id ?? null : null;
     for (const entry of ancestors(obs)) {
       if (visibleIds.has(entry.id)) {
         parent = entry.id;
@@ -581,9 +607,8 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
       monitorAt.get(obs.ref)?.[0] ?? obs;
     const monitor = monitorLabel(audit);
     const revised = submissionAt.get(obs.ref)?.some(i => versions.submissions[i]?.status === "mismatch");
-    const args = callFor(obs)?.arguments;
-    const path = audit?.audit?.changed_path || obs.workspace_path || (typeof args?.path === "string" ? args.path : "");
-    const command = obs.tool_name === "bash" ? bashCommand(obs)?.split("\n", 1)[0] : undefined;
+    const path = audit?.audit?.changed_path || actionPath(obs) || "";
+    const command = bashCommand(obs)?.split("\n", 1)[0]?.replace(/^\/bin\/(?:ba|z)?sh -lc ['"]?/, "");
     const text = revised ? "Submitted version differs" :
       check ? checkStatus(check) : obs.failed ? "Execution error" : monitor;
     return {
@@ -601,7 +626,7 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
     ...index.submissions.map(submission => submission.source)].flatMap(entry => entryRef(entry) ?? []);
   const keep = new Set([...fold.keep, ...anchors, ...writes.map(item => item.ref),
     ...between.flatMap(item => item.actions)]);
-  return foldSteps(steps, keep, fold.unfolded, !claudeSessions.has(id));
+  return foldSteps(steps, keep, fold.unfolded, !linearSessions.has(id));
 }
 
 export function workerNodes(stage: Stage, expandedWorkers: ReadonlySet<string>,

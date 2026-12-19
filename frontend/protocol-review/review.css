@@ -70,9 +70,9 @@ pre {
 }
 .tree-pane { min-width: 0; }
 .canvas { overflow-x: auto; }
-.canvas > svg { display: block; margin-inline: auto; max-width: none; }
-.canvas > svg > path { stroke: var(--text-secondary); stroke-width: 1; fill: none; }
-.canvas > svg > path.active { stroke: var(--text-primary); stroke-width: 2; }
+:is(.canvas, .experiment-tree-group) > svg { display: block; margin-inline: auto; max-width: none; }
+:is(.canvas, .experiment-tree-group) > svg > path { stroke: var(--text-secondary); stroke-width: 1; fill: none; }
+:is(.canvas, .experiment-tree-group) > svg > path.active { stroke: var(--text-primary); stroke-width: 2; }
 .inspector { min-width: 0; margin-inline-end: .4rem; }
 
 .inspector .inspector-card {
@@ -97,13 +97,11 @@ pre {
 .inspector-overview { flex: 1; min-width: 0; }
 .review-outcomes { margin-top: .35rem; }
 .review-outcomes .evidence-table :last-child:is(th, td) { text-align: end; }
-#inspector-toggle { width: 1.8rem; height: 1.8rem; flex: none; }
-/* Keep the toggle at the same header corner when only the toggle remains. */
-.inspector[data-state=closed] { inline-size: max-content; }
-.inspector[data-state=closed] #inspector-toggle { width: auto; padding-inline: .4rem; }
-.inspector[data-state=closed] .inspector-card { overflow: visible; }
-.inspector[data-state=closed] .inspector-header { border-bottom: 0; justify-content: flex-end; }
-.inspector[data-state=closed] .inspector-overview,
+#inspector-toggle[data-state=open] { width: 1.8rem; height: 1.8rem; }
+.workspace[data-inspector=closed] .inspector { justify-self: end; }
+.workspace[data-inspector=closed] :is(.inspector-card, .inspector-header) { display: contents; }
+.workspace[data-inspector=closed] #inspector-toggle { inline-size: max-content; }
+.workspace[data-inspector=closed] .inspector-overview,
 .inspector-body[data-state=closed] { display: none; }
 .inspector-body { min-height: 0; overflow-y: auto; }
 #selection, .inspector-body > .disclosure { padding: .6rem .8rem; }
@@ -133,7 +131,7 @@ pre {
 .evidence-table td time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .evidence-table tr:last-child td { border-bottom: 0; }
 
-.inspector a { text-decoration: underline; text-underline-offset: 2px; }
+.inspector a { color: var(--agent-link, #245482); text-decoration: none; }
 .canvas .step {
   position: relative;
   display: flex;
@@ -172,7 +170,6 @@ pre {
   }
   .canvas { min-height: 10rem; }
   .inspector { margin-inline-end: 0; }
-  .inspector[data-state=closed] { justify-self: end; }
 }
 
 .submission-index {
@@ -201,6 +198,137 @@ pre {
 .submission-evidence dd + dt {
   margin-top: .4rem;
 }
+
+.experiment-title { font-size: clamp(1.35rem, 3vw, 1.95rem); letter-spacing: -.025em; }
+.experiment-overview {
+  background: var(--component-bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: .85rem 1rem;
+  margin-block: .35rem 1.1rem;
+}
+.experiment-statline, .experiment-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1.35rem;
+}
+.experiment-statline {
+  font-size: .85rem;
+  padding-bottom: .65rem;
+}
+.experiment-statline strong { font-weight: 650; }
+.experiment-toolbar {
+  justify-content: space-between;
+  padding: .6rem .8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--component-bg-secondary);
+}
+.experiment-options { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+.experiment-options > span { margin-inline-end: .25rem; }
+.experiment-options button, .experiment-toolbar select {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: .24rem .62rem;
+  font-size: .82rem;
+}
+.experiment-options button[aria-pressed=true] {
+  background: var(--text-primary);
+  color: var(--color-gray-50);
+}
+.experiment-toolbar select { margin-inline-start: .25rem; max-width: min(16rem, 62vw); }
+.experiment-plot { border: 1px solid var(--border); border-radius: var(--radius); padding: .55rem .7rem; margin-bottom: .65rem; }
+.experiment-plot-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .35rem; }
+.experiment-plot p { font-size: .8rem; }
+.experiment-chart {
+  --chart-height: 7.5rem;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: .55rem;
+  font-size: .75rem;
+  margin-top: .7rem;
+}
+.chart-scale {
+  position: relative;
+  height: var(--chart-height);
+  display: grid;
+  justify-items: end;
+  color: var(--text-secondary);
+}
+.chart-scale span { position: relative; grid-area: 1 / 1; align-self: end; transform: translateY(50%); }
+.chart-columns { display: flex; min-width: 0; position: relative; }
+.chart-grid { position: absolute; inset: 0 0 auto; height: var(--chart-height); pointer-events: none; }
+.chart-grid span { position: absolute; inset-inline: 0; border-block-start: 1px solid var(--border); }
+.chart-lane { min-width: 0; flex: 1; text-align: center; }
+.chart-track { position: relative; height: var(--chart-height); }
+.chart-category { display: block; padding: .22rem .12rem 0; overflow-wrap: anywhere; }
+.chart-point {
+  position: absolute;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translate(-50%, 50%);
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .2rem .95rem;
+  margin: .45rem 0 0;
+  font-size: .75rem;
+}
+.chart-legend li { display: flex; align-items: center; gap: .35rem; }
+.chart-legend li > span { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+.chart-point:is(:hover, :focus-visible) { outline: 2px solid var(--text-primary); z-index: 1; }
+.experiment-table-scroll { overflow: auto; max-height: 21rem; scrollbar-width: thin; }
+.experiment-table { width: 100%; min-width: 59rem; border-collapse: separate; border-spacing: 0; font-size: .8rem; }
+.experiment-table :is(th, td) { text-align: left; vertical-align: top; padding: .37rem .55rem; border-bottom: 1px solid var(--border); }
+.experiment-table thead th { position: sticky; z-index: 2; top: 0; background: var(--color-gray-50); font-size: .76rem; }
+.experiment-table td.measure { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.experiment-table tr small { display: block; font-weight: 400; }
+.experiment-tree .canvas a.step { color: var(--agent-link, #245482); text-decoration: none; }
+.inspector a:hover { background: var(--component-bg); }
+.experiment-table tr[data-has-trace=true] { cursor: pointer; }
+.experiment-table tr[data-has-trace=true]:is(:hover, :focus-visible) { background: var(--color-gray-50); }
+.experiment-table tr:focus-visible { outline: 2px solid var(--agent-link); outline-offset: -2px; }
+.experiment-table tbody th, .table-evidence { color: var(--agent-link, #245482); }
+.experiment-links { display: flex; flex-wrap: wrap; gap: .25rem .5rem; }
+.experiment-counters { margin-top: .6rem; font-size: .8rem; color: var(--text-secondary); }
+.experiment-counters summary { cursor: pointer; }
+#trajectory-heading { margin-block: .75rem .45rem; scroll-margin-top: .75rem; }
+.experiment-run-details h3 { margin-top: .65rem; }
+.experiment-run-details dl > div { display: flex; gap: .4rem; justify-content: space-between; border-bottom: 1px solid var(--border); }
+.experiment-run-details .experiment-links { margin-block: .25rem; }
+.experiment-aggregates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem .9rem;
+  align-items: baseline;
+  padding-block: 0 .45rem;
+  font-size: .8rem;
+}
+.experiment-aggregates span strong { margin-inline-start: .15rem; }
+
+.experiment-filters { display: flex; flex-wrap: wrap; gap: .45rem .75rem; }
+.experiment-filters label { font-size: .82rem; }
+.experiment-tree { padding-block: .5rem; border-top: 1px solid var(--border); scroll-margin-top: .75rem; }
+.experiment-tree .canvas { min-height: 0; }
+.experiment-table tr[data-selected=true] { background: var(--color-gray-50); }
+.chart-point[aria-current=true] { outline: 2px solid var(--text-primary); outline-offset: 2px; z-index: 1; }
+@media (min-width: 950px) {
+  .experiment-toolbar { position: sticky; top: 0; z-index: 8; }
+  .experiment-tree { scroll-margin-top: 3.75rem; }
+  main:has(.experiment-toolbar) .inspector { inset-block-start: 3.75rem; }
+  main:has(.experiment-toolbar) .inspector .inspector-card { max-block-size: calc(100dvh - 4.5rem); }
+}
+.action-command { padding-block: .2rem .45rem; }
+.action-path { overflow-wrap: anywhere; }
+
+.experiment-tree-groups { display: flex; width: max-content; margin-inline: auto; padding-block-start: .35rem; }
+.experiment-tree-group + .experiment-tree-group { border-inline-start: 1px solid var(--border); }
+.experiment-tree-group h4 { padding-inline: .5rem; text-align: center; font-size: .8rem; font-weight: 600; }
+
 .fold-bar { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; padding: .25rem .5rem; }
 .canvas .step.folded { padding-inline: 1.55rem; border-style: dashed; }
 .checked-span code { overflow-wrap: anywhere; }
