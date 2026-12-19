@@ -608,6 +608,8 @@ def test_native_claude_trajectory_links_delivered_advice_and_comparable_recheck(
     assert data["record"]["observations"][0]["kind"] == "protocol_draft_requested"
     checks = [obs for obs in data["record"]["observations"] if obs.get("audit")]
     assert [obs["audit"]["findings"][0]["status"] for obs in checks] == ["failed", "passed"]
+    spans = [finding.get("spans") for finding in data["record"]["findings"]]
+    assert spans == [None, [{"role": "source", "start": 0, "end": 19, "line": 1}]]
     assert checks[0]["advisory"]["message"] == message and "advisory" not in checks[1]
     assert "UNRELATED PRIVATE HOOK TEXT" not in report.read_text()
 

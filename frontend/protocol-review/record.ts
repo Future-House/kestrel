@@ -34,6 +34,7 @@ export type Finding = {
   comparisons?: {name: string; reported: number; reproduced: number;
     absolute_tolerance: number; within_tolerance: boolean}[] | null;
   evidence: Record<string, {path: string | null; state: string; sha256: string | null; detail: string | null}>;
+  spans?: {role: string; start: number; end: number; line: number}[] | null;
 };
 
 export type AuditFinding = Omit<Finding, "ref" | "observation_ref" | "protocol">;
@@ -89,7 +90,7 @@ export type Payload = {
     protocol: (Protocol & {protocol_sha256: string}) | null;
     project: {
       protocol: {requirements: Requirement[]};
-      subjects: {id: string; kind: string}[];
+      subjects: {id: string; kind: string; evidence?: Record<string, string>}[];
       outputs?: string[] | null;
     } | null;
     started_at: string;
@@ -147,6 +148,8 @@ export type Step = {
   detail?: string;
   style?: string;
   branch?: string;
+  /** Present on a node that stands in for consecutive folded steps. */
+  fold?: {id: string; keys: string[]};
 };
 
 type Block = {type: string; text?: string; id?: string; arguments?: Record<string, unknown>};
@@ -391,14 +394,132 @@ export function checkStatus(finding: Finding) {
   return statusName(finding.status);
 }
 
-export function runNodes(id: string): Step[] {
+/** Checked byte ranges whose role names read, fingerprinted evidence; others are ignored. */
+export function checkedSpans(finding: AuditFinding) {
+  const spans: unknown = finding.spans;
+  if (!Array.isArray(spans)) return [];
+  return spans.flatMap(span => {
+    if (!span || typeof span.role !== "string" || !Object.hasOwn(finding.evidence, span.role)) return [];
+    const {path, state, sha256} = finding.evidence[span.role];
+    const {start, end, line} = span;
+    const valid = state === "read" && typeof path === "string" && /^[0-9a-f]{64}$/.test(sha256 ?? "") &&
+      [start, end, line].every(Number.isSafeInteger) && 0 <= start && start <= end && line >= 1;
+    return valid ? [{role: span.role as string, start: start as number, end: end as number,
+      line: line as number, path, sha256: sha256 as string}] : [];
+  });
+}
+
+const writeTools = (session: string) =>
+  claudeSessions.has(session) ? ["Write", "Edit", "MultiEdit"] : ["write", "edit"];
+const plainPath = (path: string) => path.replace(/^(\.\/)+/, "");
+
+/**
+ * Saved observations outside the declared checks: writes to paths with no declared evidence,
+ * and tool results recorded between a failed check and its passing recheck.
+ */
+export function undeclaredActivity(ids: readonly string[]) {
+  const declared = new Set((run?.project
+    ? run.project.subjects.flatMap(subject => Object.values(subject.evidence ?? {}))
+    : [...findings.values()].flatMap(finding =>
+      Object.values(finding.evidence).flatMap(item => item.path ? [item.path] : []))
+  ).map(plainPath));
+  const writes: {ref: string; path: string; basis: "monitor" | "unaudited"}[] = [];
+  for (const id of ids) {
+    for (const obs of sessions.get(id) ?? []) {
+      if (obs.monitor_reason === "path_undeclared") {
+        writes.push({ref: toolTargets.get(obs.ref) ?? obs.ref, path: obs.monitor_path ?? "", basis: "monitor"});
+      } else if (claudeSessions.has(id) && declared.size && obs.kind === "tool_result" &&
+        obs.failed !== true && writeTools(id).includes(obs.tool_name ?? "") && obs.workspace_path &&
+        !findingsAt(obs.ref).length && !declared.has(plainPath(obs.workspace_path))) {
+        writes.push({ref: obs.ref, path: obs.workspace_path, basis: "unaudited"});
+      }
+    }
+  }
+  const between = [...laterPass].flatMap(([failure, recheck]) => {
+    const target = (ref: string) => {
+      const audit = findings.get(ref)?.observation_ref;
+      return audit ? observations.get(toolTargets.get(audit) ?? audit) : undefined;
+    };
+    const failed = target(failure), passed = target(recheck);
+    const session = failed && sessionByRef.get(failed.ref);
+    if (!failed || !passed || !session || !ids.includes(session)) return [];
+    const entries = sessions.get(session)!;
+    let actions: Observation[] = [];
+    if (claudeSessions.has(session)) {
+      actions = entries.slice(entries.indexOf(failed) + 1, entries.indexOf(passed));
+    } else {
+      for (const entry of ancestors(passed)) {
+        if (entry === failed) break;
+        actions.unshift(entry);
+      }
+    }
+    return [{failure, recheck, actions: actions.filter(obs => obs.kind === "tool_result").map(obs => obs.ref)}];
+  });
+  return {writes, between};
+}
+
+/**
+ * Replace runs of consecutive plain steps with one counted node. A plain step has no check
+ * other than a first-time pass, no recheck, no error and no monitor label. Steps in `keep`,
+ * and with recorded branch ancestry the ancestors of every other step, stay expanded.
+ */
+export function foldSteps(steps: Step[], keep: ReadonlySet<string>, unfolded: ReadonlySet<string>,
+  ancestry: boolean): Step[] {
+  const byKey = new Map(steps.map(step => [step.key, step]));
+  const childCount = new Map<string | null, number>();
+  for (const step of steps) childCount.set(step.parent, (childCount.get(step.parent) ?? 0) + 1);
+  const plain = (step: Step) => ["", "Passed"].includes(step.detail ?? "") &&
+    ["", "passed"].includes(step.style ?? "") && !keep.has(step.source) && !keep.has(step.ref);
+  const pinned = new Set<string>();
+  if (ancestry) {
+    for (const step of steps.filter(step => !plain(step))) {
+      for (let parent = step.parent; parent && !pinned.has(parent); parent = byKey.get(parent)?.parent ?? null) {
+        pinned.add(parent);
+      }
+    }
+  }
+  const foldable = (step: Step) => plain(step) && !pinned.has(step.key);
+  const group = new Map<string, string>();
+  for (const step of steps) {
+    if (!foldable(step)) continue;
+    const parent = step.parent ? byKey.get(step.parent) : undefined;
+    group.set(step.key, parent && group.has(parent.key) && childCount.get(parent.key) === 1
+      ? group.get(parent.key)! : step.key);
+  }
+  const members = new Map<string, Step[]>();
+  for (const step of steps) {
+    const first = group.get(step.key);
+    if (first) members.set(first, [...(members.get(first) ?? []), step]);
+  }
+  const result: Step[] = [];
+  const replaced = new Map<string, string>();
+  for (const step of steps) {
+    const first = group.get(step.key);
+    const chain = first ? members.get(first)! : [];
+    const id = first ? JSON.stringify([sessionByRef.get(byKey.get(first)!.source) ?? "", first]) : "";
+    if (chain.length < 2 || unfolded.has(id)) {
+      result.push(step.parent && replaced.has(step.parent) ? {...step, parent: replaced.get(step.parent)!} : step);
+      continue;
+    }
+    const key = "fold/" + first;
+    replaced.set(step.key, key);
+    if (step.key !== first) continue;
+    result.push({
+      key, parent: step.parent, ref: key, source: key, title: chain.length + " results folded",
+      detail: "No failure or recheck recorded", fold: {id, keys: chain.map(item => item.key)},
+    });
+  }
+  return result;
+}
+
+export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded: ReadonlySet<string>}): Step[] {
   const entries = sessions.get(id) ?? [];
   let visible = entries.filter(obs => obs.kind === "tool_result" || obs.failed ||
     obs.kind === "protocol_draft_requested" ||
     (obs.kind === "verification" && !toolTargets.has(obs.ref)));
   if (!visible.length) visible = entries.filter(obs => ["user", "assistant"].includes(obs.kind));
   const visibleIds = new Set(visible.map(obs => obs.id));
-  return visible.map((obs, index) => {
+  const steps = visible.map((obs, index): Step => {
     // The imported Claude main thread supplies saved order, rather than Pi branch ancestry.
     let parent = claudeSessions.has(id) ? visible[index - 1]?.id ?? null : null;
     for (const entry of ancestors(obs)) {
@@ -425,12 +546,22 @@ export function runNodes(id: string): Step[] {
       detail: text, style: revised ? "failed" : check?.status || (obs.failed || audit.monitor_outcome === "unavailable" ? "failed" : ""),
     };
   });
+  if (!fold) return steps;
+  const {writes, between} = undeclaredActivity([id]);
+  // Indexed dispatches, handoffs and submissions anchor other parts of the review.
+  const anchors = [...index.workers.map(worker => worker.parent),
+    ...index.handoffs.flatMap(handoff => [handoff.sender, handoff.receiver]),
+    ...index.submissions.map(submission => submission.source)].flatMap(entry => entryRef(entry) ?? []);
+  const keep = new Set([...fold.keep, ...anchors, ...writes.map(item => item.ref),
+    ...between.flatMap(item => item.actions)]);
+  return foldSteps(steps, keep, fold.unfolded, !claudeSessions.has(id));
 }
 
-export function workerNodes(stage: Stage, expandedWorkers: ReadonlySet<string>): Step[] {
+export function workerNodes(stage: Stage, expandedWorkers: ReadonlySet<string>,
+  fold?: {keep: ReadonlySet<string>; unfolded: ReadonlySet<string>}): Step[] {
   const workerKey = (id: string) => "worker/" + id;
   const stepKey = (id: string, key: string) => JSON.stringify([id, key]);
-  const paths = new Map(stage.sessions.map(id => [id, runNodes(id)]));
+  const paths = new Map(stage.sessions.map(id => [id, runNodes(id, fold)]));
   const result: Step[] = [];
   for (const [id, path] of paths) {
     const worker = workers.get(id);

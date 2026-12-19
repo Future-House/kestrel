@@ -113,6 +113,25 @@ shows advisory text when Claude records matching model-facing context for the
 Kestrel audit. The managed hook audits writes against a manifest supplied before
 launch. A recheck shows a later verdict for the same requirement and evidence path.
 
+The tree folds consecutive results that have no failure, recheck, error or monitor
+label into one node that states how many saved results it holds; select it, or
+**Show all results**, to expand them. Failures, their rechecks, the tool results
+between them, and any selected step stay expanded. In Pi traces the recorded branch
+ancestors of those steps also stay expanded. Outcome counts include folded results.
+
+A finding shows a checked span, such as the line and UTF-8 byte range where
+`exact_quote/v1` found the quotation in `source.txt`, only when its record lists a
+`spans` entry for read evidence with a sha256. Records without spans, including
+those saved before this field existed, show the evidence path as before. The span
+is a location in the captured version; the dashboard does not embed the bytes.
+
+**Undeclared activity** lists observations from the trace, not inferred agent
+decisions: writes to paths outside the declared evidence, and the tool results
+recorded between a failed check and its passing recheck. For Claude Code, a write
+is listed when it has no saved Kestrel audit and its path is absent from the
+evidence of every saved check, so a write made while the hook was not installed is
+also listed. For Pi, the list uses the monitor's `path_undeclared` records.
+
 ### Inspect a private trajectory
 
 ```sh

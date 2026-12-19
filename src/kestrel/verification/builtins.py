@@ -11,7 +11,7 @@ from typing import Annotated
 from pydantic import Field
 
 from kestrel.models.common import StrictModel
-from kestrel.verification import Result, Status, Text, Verifier
+from kestrel.verification import Result, Span, Status, Text, Verifier
 from kestrel.verification.scientific import SCIENTIFIC
 
 _ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "-")
@@ -38,10 +38,11 @@ def _quote(inputs: Mapping[str, bytes]) -> Result:
     source = inputs["source"].decode("utf-8")
     if not source.strip():
         return Result(status=Status.UNVERIFIED, detail="Supplied source has no text.")
-    if quote in source:
+    if (index := source.find(quote)) >= 0:
         return Result(
             status=Status.PASSED,
             detail="Exact quotation occurs in the supplied source.",
+            spans=[Span.of_text("source", source, index, len(quote))],
         )
     return Result(
         status=Status.FAILED,

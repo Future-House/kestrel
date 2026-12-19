@@ -156,11 +156,37 @@ class NumericComparison(StrictModel):
     within_tolerance: bool
 
 
+class Span(StrictModel):
+    """Checked bytes within one evidence role, bound by that evidence's sha256."""
+
+    role: Text
+    start: Annotated[int, Field(strict=True, ge=0)]
+    end: Annotated[int, Field(strict=True, ge=0)]
+    line: Annotated[int, Field(strict=True, ge=1)]
+
+    @model_validator(mode="after")
+    def ordered(self) -> Span:
+        if self.end < self.start:
+            raise ValueError("span end must not precede its start")
+        return self
+
+    @classmethod
+    def of_text(cls, role: str, text: str, index: int, length: int) -> Span:
+        """Locate characters text[index:index + length] as UTF-8 byte offsets."""
+        start = len(text[:index].encode())
+        end = start + len(text[index : index + length].encode())
+        return cls(role=role, start=start, end=end, line=text.count("\n", 0, index) + 1)
+
+
 class Result(StrictModel):
     status: Status
     detail: Text
     next_action: Text | None = None
     comparisons: list[NumericComparison] | None = None
+    spans: list[Span] | None = Field(
+        default=None,
+        description="Byte ranges of captured evidence that the verifier located, if any.",
+    )
     outcome: Outcome | None = None
 
     @model_validator(mode="after")
@@ -217,6 +243,10 @@ class Finding(Result):
             self.outcome = _project_status(self.status, state)
         if self.disposition is not None and self.outcome.verdict != Verdict.VIOLATES:
             raise ValueError("A scientific disposition requires a recorded protocol violation.")
+        for span in self.spans or []:
+            evidence = self.evidence.get(span.role)
+            if evidence is None or evidence.state != "read" or evidence.sha256 is None:
+                raise ValueError("A span must locate bytes in read evidence.")
         return self
 
     @property
@@ -353,6 +383,9 @@ def _audit(
             else:
                 try:
                     result = verifier.check(MappingProxyType(inputs))
+                    for span in result.spans or []:
+                        if span.role not in inputs or span.end > len(inputs[span.role]):
+                            raise ValueError("span outside the captured evidence")
                     if verifier.method == "model_assisted" and result.status in (
                         Status.PASSED,
                         Status.FAILED,
