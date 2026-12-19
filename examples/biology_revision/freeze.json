@@ -1,0 +1,21 @@
+{
+  "purpose": "One unblinded engineering dossier. Expected states are visible to implementers and excluded from reviewers' inputs. Scientific validation requires disjoint held-out cases and independent reviewers.",
+  "sequence": ["original", "corrected", "no_change", "duplicate", "conflict"],
+  "expected": {
+    "original": {"tray_leaves": ["higher", ["paper_v1"], 1], "tray_height": ["lower", ["height_v1"], 1], "field_leaves": ["undetermined", [], 0]},
+    "corrected": {"tray_leaves": ["lower", ["paper_v2"], 1], "tray_height": ["lower", ["height_v1"], 1], "field_leaves": ["undetermined", [], 0]},
+    "no_change": {"tray_leaves": ["lower", ["paper_v2"], 1], "tray_height": ["lower", ["height_v1"], 1], "field_leaves": ["undetermined", [], 0]},
+    "duplicate": {"tray_leaves": ["lower", ["paper_v2", "mirror_v1"], 1], "tray_height": ["lower", ["height_v1"], 1], "field_leaves": ["undetermined", [], 0]},
+    "conflict": {"tray_leaves": ["undetermined", ["paper_v2", "mirror_v1", "repeat_v1"], 2], "tray_height": ["lower", ["height_v1"], 1], "field_leaves": ["undetermined", [], 0]}
+  },
+  "scoring": {
+    "revision": "Across adjacent snapshots, count correctly detected changes whose old and new directions both match the key, out of two expected changes.",
+    "false_revision": "Count predicted changes among all ten expected unchanged transitions, including continuing abstentions.",
+    "abstention": "Count correct undetermined states out of six expected undetermined states. Record spurious abstentions separately.",
+    "attribution": "In each of fifteen states, match the complete applicable source ID set and each corresponding captured-byte SHA-256. Empty sets count only when expected. Also report independent-group count agreement.",
+    "time": "Record wall time for automated execution, and any observed authoring, repair, provider and reviewer effort separately. A correct automated run is an engineering runtime. Human time to a correct review requires a separately timed review.",
+    "equivalence": "Compare the exact source byte digests and active source IDs at each snapshot. A restricted or missing equivalent input is a blocker, never a wrong scientific answer."
+  },
+  "stop": "Run one complete synthetic sequence per available arm, then one replay of stable outputs. Retry setup or repair a documented engineering integration failure without editing frozen inputs or scoring. Record unavailable components. Stop before held-out work, restricted data, live models, or paid calls.",
+  "confirmation_threshold_proposal": "Practical improvement requires a 10 percentage point gain in dossier-level complete correctness over ASTRA plus MySTRA, with a paired 95% confidence interval excluding zero, false revisions and incorrect abstentions each increasing by at most 2 percentage points, and median end-to-end time to a correct review increasing by at most 15%. Apply the same comparison to optional Magpie versus native Kestrel. Finalize and lock the independent, blinded protocol before assignment or accessing held-out outcomes."
+}
