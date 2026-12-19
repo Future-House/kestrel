@@ -1,0 +1,20 @@
+{
+  "reviewer": "development fixture author",
+  "criteria": {
+    "scope": "Use direct evidence for the named outcome and growing context. Do not transfer tray results to the field.",
+    "group": "Treat reports from the same observation set as one source group.",
+    "direction": "With at least one applicable group and a single reported direction, record that direction. If no applicable group exists or directions conflict, record undetermined."
+  },
+  "observations": {
+    "paper_v1": {"outcome": "leaf_count", "context": "tray", "direction": "higher", "group": "original_tray", "study_design": "intervention"},
+    "paper_v2": {"outcome": "leaf_count", "context": "tray", "direction": "lower", "group": "original_tray", "study_design": "intervention"},
+    "height_v1": {"outcome": "height", "context": "tray", "direction": "lower", "group": "height_tray", "study_design": "intervention"},
+    "mirror_v1": {"outcome": "leaf_count", "context": "tray", "direction": "lower", "group": "original_tray", "study_design": "intervention"},
+    "repeat_v1": {"outcome": "leaf_count", "context": "tray", "direction": "higher", "group": "independent_tray", "study_design": "intervention"}
+  },
+  "conclusions": {
+    "tray_leaves": {"outcome": "leaf_count", "context": "tray", "statement": "Direction of the reported leaf-count difference under blue shade versus clear cover in trays."},
+    "tray_height": {"outcome": "height", "context": "tray", "statement": "Direction of the reported height difference under blue shade versus clear cover in trays."},
+    "field_leaves": {"outcome": "leaf_count", "context": "field", "statement": "Direction of the reported leaf-count difference under blue shade versus clear cover in the field."}
+  }
+}

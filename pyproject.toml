@@ -68,6 +68,7 @@ only-include = [
     "frontend/protocol-review",
 
     "examples/scientific_verification",
+    "examples/biology_revision",
     "examples/provenance",
     "examples/pipelines/table-profile",
 ]

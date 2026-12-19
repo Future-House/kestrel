@@ -1,0 +1,18 @@
+{
+  "id": "synthetic-garden-cress-review-v1",
+  "description": "Fictional published garden-cress seedling study, correction and follow-up reports. Original synthetic text released under CC0-1.0.",
+  "sources": {
+    "paper_v1": {"publication": "cress-paper", "version": 1, "text": "In trays, garden-cress seedlings under blue shade had higher leaf counts than seedlings under clear covers."},
+    "paper_v2": {"publication": "cress-paper", "version": 2, "text": "Correction: the tray labels were transposed. In trays, garden-cress seedlings under blue shade had lower leaf counts than seedlings under clear covers."},
+    "height_v1": {"publication": "height-note", "version": 1, "text": "In trays, garden-cress seedlings under blue shade were shorter than seedlings under clear covers."},
+    "mirror_v1": {"publication": "cress-bulletin", "version": 1, "text": "This bulletin republishes the corrected tray study without new observations. Under blue shade, leaf counts were lower than under clear covers."},
+    "repeat_v1": {"publication": "cress-repeat", "version": 1, "text": "In an independent tray study, garden-cress seedlings under blue shade had higher leaf counts than seedlings under clear covers."}
+  },
+  "snapshots": {
+    "original": ["paper_v1", "height_v1"],
+    "corrected": ["paper_v2", "height_v1"],
+    "no_change": ["paper_v2", "height_v1"],
+    "duplicate": ["paper_v2", "height_v1", "mirror_v1"],
+    "conflict": ["paper_v2", "height_v1", "mirror_v1", "repeat_v1"]
+  }
+}
