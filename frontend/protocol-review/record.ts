@@ -129,6 +129,10 @@ export type Payload = {
       bindings: ("recorded" | "delivered")[]}[];
   } | null;
   raw: Record<string, Record<string, string>>;
+  coverage?: {
+    viewed: Mark[];
+    dispositions: Record<string, {status: ViewState; evidence: Record<string, ViewState>}>;
+  } | null;
   index: {
     stages: Stage[];
     session_labels: Record<string, string>;
@@ -155,7 +159,7 @@ export type Step = {
 type Block = {type: string; text?: string; id?: string; arguments?: Record<string, unknown>};
 type Message = {content?: string | Block[]};
 
-export const {run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups}: Payload =
+export const {run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups, coverage}: Payload =
   JSON.parse(document.getElementById("payload")!.textContent!);
 export const followUpChecks = new Map(
   (follow_ups ?? []).flatMap((audit, i) =>
@@ -395,6 +399,49 @@ export function checkStatus(finding: Finding) {
 }
 
 /** Checked byte ranges whose role names read, fingerprinted evidence; others are ignored. */
+/** One evidence role of one finding, opened by the reviewer at a recorded sha256. */
+export type Mark = {finding: string; role: string; path: string; sha256: string};
+export type ViewState = "viewed" | "stale" | "not_viewed";
+
+/** Marks for the read, fingerprinted evidence of a finding the reviewer opened. */
+export function evidenceMarks(ref: string, finding: AuditFinding): Mark[] {
+  return Object.entries(finding.evidence).flatMap(([role, item]) =>
+    item.state === "read" && item.path && item.sha256 ? [{finding: ref, role, path: item.path, sha256: item.sha256}] : []);
+}
+
+export function addMarks(marks: readonly Mark[], more: readonly Mark[]) {
+  const key = (mark: Mark) => JSON.stringify([mark.finding, mark.role, mark.path, mark.sha256]);
+  const known = new Set(marks.map(key));
+  return [...marks, ...more.filter(mark => !known.has(key(mark)) && known.add(key(mark)))];
+}
+
+/** A role is viewed at its current sha256, stale if marked only at another version, or not viewed. */
+export function viewState(ref: string, finding: AuditFinding, marks: readonly Mark[]) {
+  const evidence: Record<string, ViewState> = {};
+  for (const current of evidenceMarks(ref, finding)) {
+    const same = marks.filter(mark => mark.finding === ref && mark.role === current.role);
+    evidence[current.role] = same.some(mark => mark.path === current.path && mark.sha256 === current.sha256)
+      ? "viewed" : same.length ? "stale" : "not_viewed";
+  }
+  const states = new Set(Object.values(evidence));
+  const status: ViewState = states.size === 1 && states.has("viewed") ? "viewed" :
+    states.has("stale") ? "stale" : "not_viewed";
+  return {status, evidence};
+}
+
+/** Findings with read evidence, counted whether or not their tree rows are folded. */
+export function coverageSummary(marks: readonly Mark[]) {
+  const all = [...findings, ...followUpChecks].filter(([ref, finding]) => evidenceMarks(ref, finding).length);
+  const states = all.map(([ref, finding]) => viewState(ref, finding, marks).status);
+  return {total: all.length, viewed: states.filter(state => state === "viewed").length,
+    stale: states.filter(state => state === "stale").length};
+}
+
+export function coverageDocument(marks: readonly Mark[]) {
+  return {schema_version: "kestrel.review_coverage/v1", viewed: marks.map(
+    ({finding, role, path, sha256}) => ({finding, role, path, sha256}))};
+}
+
 export function checkedSpans(finding: AuditFinding) {
   const spans: unknown = finding.spans;
   if (!Array.isArray(spans)) return [];

@@ -132,6 +132,32 @@ is listed when it has no saved Kestrel audit and its path is absent from the
 evidence of every saved check, so a write made while the hook was not installed is
 also listed. For Pi, the list uses the monitor's `path_undeclared` records.
 
+Opening a finding's **Evidence and limits** marks each read evidence file of that
+finding as viewed at its recorded sha256. Folding, expanding, or selecting a node
+marks nothing. The page keeps marks in memory only; **Download review coverage**
+saves them as `review-coverage.json`:
+
+```json
+{"schema_version": "kestrel.review_coverage/v1",
+ "viewed": [{"finding": "completion/finding/0", "role": "splits",
+             "path": "splits.json", "sha256": "<64 hex characters>"}]}
+```
+
+Pass the file back when rendering the review again:
+
+```sh
+kestrel run review review.html --run reviewed.json --coverage review-coverage.json
+```
+
+The new page starts with those marks. Each scientific disposition then states
+whether its evidence was viewed at the current checksum, viewed only at a different
+checksum, or not viewed. A mark applies to one finding and evidence role, so
+viewing a file under another finding does not cover it. A finding counts as viewed
+only when every read evidence file was viewed at its current checksum. Kestrel
+rejects a coverage file with another schema version, missing or extra fields, or a
+malformed sha256. A mark records that the evidence table was opened, not that the
+reviewer read or judged the evidence.
+
 ### Inspect a private trajectory
 
 ```sh

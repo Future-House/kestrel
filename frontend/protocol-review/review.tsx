@@ -1,11 +1,12 @@
-import {useEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
+import {createContext, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
 import {createRoot} from "react-dom/client";
 import {Button} from "@future-house/feathers/components/button";
 import {Card, CardContent, CardHeader} from "@future-house/feathers/components/card";
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from "@future-house/feathers/components/collapsible";
 import {ChevronDown, ChevronRight, RightPanelClose, RightPanelOpen} from "@future-house/feathers/icons";
 import {
-  assessmentName, callFor, checkCounts, checkedSpans, undeclaredActivity, checkStatus, claudeSessions, completionFindings,
+  assessmentName, callFor, checkCounts, checkedSpans, undeclaredActivity,
+  addMarks, coverage, coverageDocument, coverageSummary, evidenceMarks, viewState, type Mark, type ViewState, checkStatus, claudeSessions, completionFindings,
   earlierFailure, entryRef, findingGroups, findings,
   compliance, deliveries, findingsAt, followUpChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
@@ -41,14 +42,25 @@ function RecordLink({id, children, className}: {id: string | undefined; children
   return id ? <p><a href={hrefFor(id)} className={className}>{children}</a></p> : null;
 }
 
-function Disclosure({id, title, defaultOpen, children}: {
+// Viewed marks come only from opening a finding's evidence, never from folding or scrolling.
+const ReviewMarks = createContext<{marks: readonly Mark[]; open: (marks: Mark[]) => void}>(
+  {marks: [], open: () => {}});
+
+const viewNames: Record<ViewState, string> = {
+  viewed: "Viewed at the current checksum",
+  stale: "Viewed at a different checksum",
+  not_viewed: "Not viewed",
+};
+
+function Disclosure({id, title, defaultOpen, onOpenChange, children}: {
   id?: string;
   title: string;
   defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   children: ReactNode;
 }) {
   return (
-    <Collapsible id={id} defaultOpen={defaultOpen} className="disclosure">
+    <Collapsible id={id} defaultOpen={defaultOpen} onOpenChange={onOpenChange} className="disclosure">
       <CollapsibleTrigger asChild>
         <Button type="button" variant="ghost" size="sm" className="disclosure-trigger">
           <ChevronRight aria-hidden="true" />
@@ -321,7 +333,7 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
       {source && <RecordLink id={source}>View audited action</RecordLink>}
       <ScientificDisposition finding={finding} />
       <MetricComparison finding={finding} />
-      <CheckEvidence finding={finding} />
+      <CheckEvidence id={finding.ref} finding={finding} />
       {obs?.advisory && <Disclosure title="Advice delivered" defaultOpen>
         <p>{obs.advisory.message.replace(/^Kestrel verification \(advisory\):\n/, "")}</p>
         {!after && <small>No passing recheck recorded.</small>}
@@ -376,6 +388,7 @@ function UndeclaredActivity({stage}: {stage?: Stage}) {
 function ScientificDisposition({finding}: {finding: Finding}) {
   const disposition = finding.disposition;
   if (!disposition) return null;
+  const views = coverage?.dispositions[finding.ref];
   return (
     <EvidenceTable headings={["Scientific disposition", "Record"]} rows={[
       {key: "decision", cells: ["Decision", statusName(disposition.decision)]},
@@ -385,6 +398,9 @@ function ScientificDisposition({finding}: {finding: Finding}) {
       {key: "protocol", cells: ["Original protocol", finding.protocol.id + " v" + finding.protocol.version]},
       ...(disposition.amendment ? [{key: "amendment", cells: ["Amendment",
         <>v{disposition.amendment.version} {disposition.amendment.change}</>]}] : []),
+      ...(views ? [{key: "viewed", cells: ["Evidence in supplied coverage", <>{viewNames[views.status]}
+        {Object.entries(views.evidence).map(([role, state]) =>
+          <small key={role} className="block">{statusName(role)}: {viewNames[state]}</small>)}</>]}] : []),
     ]} />
   );
 }
@@ -403,18 +419,42 @@ function MetricComparison({finding}: {finding: AuditFinding}) {
   );
 }
 
-function CheckEvidence({finding}: {finding: AuditFinding}) {
+function CheckEvidence({id, finding}: {id: string; finding: AuditFinding}) {
+  const {marks, open} = useContext(ReviewMarks);
+  const views = viewState(id, finding, marks).evidence;
   return (
-    <Disclosure title="Evidence and limits">
+    <Disclosure title="Evidence and limits" onOpenChange={opened => opened && open(evidenceMarks(id, finding))}>
       <EvidenceTable headings={["Input", "File"]} rows={Object.entries(finding.evidence).map(([role, item]) => ({
         key: role,
         cells: [statusName(role), item.path ?
           <>{item.path}{item.state !== "read" && <> ({statusName(item.state)})</>}
-            {item.detail && <small className="block">{item.detail}</small>}</> :
+            {item.detail && <small className="block">{item.detail}</small>}
+            {views[role] && <small className="block">{viewNames[views[role]]}</small>}</> :
           statusName(item.state)],
       }))} />
       <p className="muted">{finding.limitation}</p>
     </Disclosure>
+  );
+}
+
+function ReviewCoverage() {
+  const {marks} = useContext(ReviewMarks);
+  const {total, viewed, stale} = coverageSummary(marks);
+  if (!total) return null;
+  function download() {
+    const blob = new Blob([JSON.stringify(coverageDocument(marks), null, 2) + "\n"], {type: "application/json"});
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "review-coverage.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  }
+  return (
+    <section aria-label="Review coverage" className="review-coverage">
+      <p>Evidence viewed for {viewed} of {total} {total === 1 ? "finding" : "findings"}
+        {stale > 0 && <>; {stale} viewed only at a different checksum</>}</p>
+      <Button type="button" variant="outline" size="sm" onClick={download}>Download review coverage</Button>
+    </section>
   );
 }
 
@@ -845,6 +885,7 @@ function Review() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [folding, setFolding] = useState(true);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const [marks, setMarks] = useState<readonly Mark[]>(() => coverage?.viewed ?? []);
   const inspectorBodyRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -909,7 +950,7 @@ function Review() {
       <p>{followUp.detail}</p>
       <CheckedSpans finding={followUp} />
       <MetricComparison finding={followUp} />
-      <CheckEvidence finding={followUp} />
+      <CheckEvidence id={ref} finding={followUp} />
     </>;
   } else if (finding) {
     title = finding.requirement.id;
@@ -959,6 +1000,7 @@ function Review() {
   }
 
   return (
+    <ReviewMarks.Provider value={{marks, open: more => setMarks(previous => addMarks(previous, more))}}>
     <main>
       <div className="run-bar">
         <RunTitle />
@@ -995,6 +1037,7 @@ function Review() {
                   <ProtocolCompliance />
                   <CompletionChecks />
                   <ReviewOutcomes stage={stage} />
+                  <ReviewCoverage />
                 </div>
                 <CollapsibleTrigger asChild>
                   <Button id="inspector-toggle" type="button" variant="ghost" size="icon"
@@ -1025,6 +1068,7 @@ function Review() {
         </Collapsible>
       </div>
     </main>
+    </ReviewMarks.Provider>
   );
 }
 
