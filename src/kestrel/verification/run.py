@@ -604,6 +604,10 @@ def review(
         list[Path] | None,
         typer.Option(help="Harness submission receipts. Repeat for each check."),
     ] = None,
+    coverage: Annotated[
+        Path | None,
+        typer.Option(help="Review coverage JSON downloaded from an earlier review page."),
+    ] = None,
 ) -> None:
     """Open protocol findings, recorded branches and underlying records in a browser."""
     from kestrel.reports.protocol_review import write_review
@@ -618,6 +622,7 @@ def review(
             label=label,
             submissions=submission,
             follow_ups=follow_up,
+            coverage=coverage,
         )
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc

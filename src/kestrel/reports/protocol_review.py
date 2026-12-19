@@ -6,15 +6,16 @@ import json
 import re
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from kestrel.integrations.claude_session import read_claude_sessions
 from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation
 from kestrel.reports.provenance import build_research_record, observation_ref
-from kestrel.verification import Audit, Verdict
+from kestrel.verification import Audit, Finding, Verdict
 from kestrel.verification.run import (
     Check,
     CompletionCheck,
@@ -60,6 +61,53 @@ class Layout(StrictModel):
     handoffs: list[Handoff] = Field(default_factory=list)
     submissions: list[Submission] = Field(default_factory=list)
     session_labels: dict[str, str] = Field(default_factory=dict)
+
+
+class ViewedEvidence(StrictModel):
+    """One evidence role of one finding, opened by the reviewer at the recorded sha256."""
+
+    finding: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ReviewCoverage(StrictModel):
+    """Evidence the reviewer opened in a review page, exported from that page."""
+
+    schema_version: Literal["kestrel.review_coverage/v1"]
+    viewed: list[ViewedEvidence]
+
+
+def read_coverage(path: Path) -> ReviewCoverage:
+    try:
+        return ReviewCoverage.model_validate_json(path.read_bytes())
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'file'}: {error['msg']}"
+            for error in exc.errors()[:3]
+        )
+        raise ValueError(
+            f"{path} is not a kestrel.review_coverage/v1 record ({problems})."
+        ) from None
+
+
+def evidence_views(finding_ref: str, finding, coverage: ReviewCoverage) -> dict:
+    """Classify each read evidence role as viewed at its current sha256, stale, or not viewed."""
+    roles = {}
+    for role, item in finding.evidence.items():
+        if item.state != "read" or not item.path or not item.sha256:
+            continue
+        marks = [
+            mark for mark in coverage.viewed if (mark.finding, mark.role) == (finding_ref, role)
+        ]
+        if any((mark.path, mark.sha256) == (item.path, item.sha256) for mark in marks):
+            roles[role] = "viewed"
+        else:
+            roles[role] = "stale" if marks else "not_viewed"
+    states = set(roles.values())
+    status = "viewed" if states == {"viewed"} else "stale" if "stale" in states else "not_viewed"
+    return {"status": status, "evidence": roles}
 
 
 def _key(entry: Entry) -> tuple[str, str]:
@@ -395,6 +443,20 @@ def _compliance(
     }
 
 
+def _disposed(record: dict, receipt: Run | None):
+    """Findings with a recorded scientific disposition, by review reference."""
+    completion = completion_audit(receipt)
+    for i, finding in enumerate(completion.findings if completion else []):
+        if finding.disposition:
+            yield f"completion/finding/{i}", finding
+    for item in record["findings"]:
+        if item.get("disposition"):
+            finding = Finding.model_validate(
+                {key: value for key, value in item.items() if key in Finding.model_fields}
+            )
+            yield item["ref"], finding
+
+
 def write_review(
     out: Path,
     *,
@@ -405,7 +467,9 @@ def write_review(
     label: str | None = None,
     submissions: list[Path] | None = None,
     follow_ups: list[Path] | None = None,
+    coverage: Path | None = None,
 ) -> None:
+    viewed = read_coverage(coverage) if coverage else None
     run_bytes = run.read_bytes() if run else None
     receipt = Run.model_validate_json(run_bytes) if run_bytes is not None else None
     paths = list(sessions or [])
@@ -546,6 +610,14 @@ def write_review(
             Audit.model_validate_json(path.read_bytes()).model_dump(mode="json")
             for path in follow_ups or []
         ],
+        "coverage": viewed
+        and {
+            "viewed": viewed.model_dump(mode="json")["viewed"],
+            "dispositions": {
+                ref: evidence_views(ref, finding, viewed)
+                for ref, finding in _disposed(record, receipt)
+            },
+        },
     }
     # JSON stays inert, including if a trace contains closing script tags.
     replacements = {

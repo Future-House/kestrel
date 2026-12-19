@@ -138,3 +138,33 @@ test("Recorded branch ancestry keeps the path to a failure expanded", async () =
   assert.deepEqual(nodes.map(step => step.fold ? step.fold.keys : step.key), ["a", "b", "c", ["d", "e"]]);
   assert.equal(nodes[3].parent, "a");
 });
+
+test("Viewed marks follow the evidence checksum, and folding never marks a finding viewed", async () => {
+  const quiet = [tool("w1", "Write", "citation.json"), audited("v1", "w1"), tool("r2", "Read"), tool("r3", "Read")];
+  const record = await load("coverage", {
+    index: {stages: [{name: "Claude Code", sessions: ["s"]}], workers: [], handoffs: [], submissions: [], session_labels: {}},
+    versions: {handoffs: [], submissions: [], deliveries: []}, raw: {},
+    record: {observations: quiet, findings: [check("s/v1", "passed")],
+      summaries: [{session_id: "s", observation_refs: quiet.map(obs => obs.ref)}],
+      sources: [{session_id: "s", source_format: "claude_jsonl/v1"}]},
+  });
+  const nodes = record.runNodes("s", {keep: new Set(), unfolded: new Set()});
+  assert.deepEqual(nodes.map(step => step.fold?.keys), [["w1", "r2", "r3"]]);
+  assert.deepEqual(record.coverageSummary([]), {total: 1, viewed: 0, stale: 0});
+
+  const finding = record.findings.get("s/v1/finding/0");
+  const marks = record.evidenceMarks(finding.ref, finding);
+  assert.deepEqual(marks.map(mark => [mark.role, mark.sha256]), [["citation", sha("a")], ["source", sha("b")]]);
+  assert.deepEqual(record.addMarks(marks, marks), marks);
+  assert.deepEqual(record.viewState(finding.ref, finding, marks).status, "viewed");
+  assert.deepEqual(record.coverageSummary(marks), {total: 1, viewed: 1, stale: 0});
+  assert.deepEqual(record.viewState(finding.ref, finding, marks.slice(0, 1)).evidence,
+    {citation: "viewed", source: "not_viewed"});
+
+  const changed = {...finding, evidence: {...finding.evidence,
+    source: {...finding.evidence.source, sha256: sha("e")}}};
+  assert.deepEqual(record.viewState(finding.ref, changed, marks),
+    {status: "stale", evidence: {citation: "viewed", source: "stale"}});
+  assert.deepEqual(record.coverageDocument(marks),
+    {schema_version: "kestrel.review_coverage/v1", viewed: marks});
+});
