@@ -41,3 +41,100 @@ test("Bash inspector resolves the recorded call and previews only saved text", (
   assert.deepEqual(bashOutputPreview(missing), {text: null, truncated: false});
   assert.deepEqual(bashOutputPreview(long), {text: "x".repeat(8000), truncated: true});
 });
+
+// Each payload loads its own module instance, as each review file does.
+async function load(name, payload) {
+  globalThis.document = {getElementById: () => ({textContent: JSON.stringify(payload)})};
+  return import("./record.ts?" + name);
+}
+const sha = char => char.repeat(64);
+const evidence = {
+  citation: {path: "citation.json", state: "read", sha256: sha("a"), detail: null},
+  source: {path: "source.txt", state: "read", sha256: sha("b"), detail: null},
+};
+const check = (ref, status, extra = {}) => ({
+  ref: ref + "/finding/0", observation_ref: ref, protocol: {id: "quote", version: 1, sha256: sha("c")},
+  subject_id: "quote", requirement: {id: "quotation", obligation: "o", applies_to: "quote", verifier: "v"},
+  status, detail: "d", limitation: "l", verifier_method: "deterministic", next_action: null, evidence,
+  ...extra,
+});
+const tool = (id, name, path) => ({id, ref: "s/" + id, kind: "tool_result", tool_name: name,
+  tool_call_id: id, parent_id: null, workspace_path: path, failed: false});
+const audited = (id, target) => ({id, ref: "s/" + id, kind: "verification", tool_name: "Write",
+  tool_result_id: target, parent_id: null, monitor_outcome: "checked",
+  audit: {changed_path: "citation.json", elapsed_seconds: 0, findings: [{status: "passed"}]}});
+const trace = [
+  tool("r1", "Read"), tool("r2", "Read"),
+  tool("r3", "Write", "citation.json"), audited("v3", "r3"),
+  tool("r4", "Bash"), tool("r5", "Write", "notes.md"),
+  tool("r6", "Write", "citation.json"), audited("v6", "r6"),
+  tool("r7", "Read"), tool("r8", "Read"), tool("r9", "Read"),
+];
+const claude = await load("claude", {
+  index: {stages: [{name: "Claude Code", sessions: ["s"]}], workers: [], handoffs: [], submissions: [], session_labels: {}},
+  versions: {handoffs: [], submissions: [], deliveries: []},
+  raw: {},
+  record: {
+    observations: trace,
+    findings: [check("s/v3", "failed"), check("s/v6", "passed",
+      {spans: [{role: "source", start: 10, end: 60, line: 3}]})],
+    summaries: [{session_id: "s", observation_refs: trace.map(obs => obs.ref)}],
+    sources: [{session_id: "s", source_format: "claude_jsonl/v1"}],
+  },
+});
+
+test("Passing results fold around a failure, its recheck and the actions between them", () => {
+  const all = claude.runNodes("s");
+  const fold = {keep: new Set(), unfolded: new Set()};
+  const nodes = claude.runNodes("s", fold);
+  assert.deepEqual(nodes.map(step => step.fold ? step.fold.keys.length : step.key),
+    [2, "r3", "r4", "r5", "r6", 3]);
+  // Every saved result is either shown or counted in exactly one fold.
+  const counted = nodes.flatMap(step => step.fold ? step.fold.keys : [step.key]);
+  assert.deepEqual(counted, all.map(step => step.key));
+  assert.equal(nodes[1].parent, nodes[0].key);
+  assert.equal(nodes[5].parent, "r6");
+  assert.equal(nodes[1].style, "failed");
+  assert.equal(nodes[4].detail, "Passed on recheck");
+  const opened = claude.runNodes("s", {...fold, unfolded: new Set([nodes[0].fold.id])});
+  assert.deepEqual(opened.slice(0, 3).map(step => step.key), ["r1", "r2", "r3"]);
+  const selected = claude.runNodes("s", {...fold, keep: new Set(["s/r8"])});
+  assert.deepEqual(selected.slice(-3).map(step => step.key), ["r7", "r8", "r9"]);
+});
+
+test("Undeclared activity lists only saved writes and actions between a failure and its recheck", () => {
+  const {writes, between} = claude.undeclaredActivity(["s"]);
+  assert.deepEqual(writes, [{ref: "s/r5", path: "notes.md", basis: "unaudited"}]);
+  assert.deepEqual(between, [{failure: "s/v3/finding/0", recheck: "s/v6/finding/0", actions: ["s/r4", "s/r5"]}]);
+  assert.deepEqual(claude.undeclaredActivity(["other"]), {writes: [], between: []});
+});
+
+test("A checked span is shown only when it names read, fingerprinted evidence", () => {
+  const finding = claude.findings.get("s/v6/finding/0");
+  assert.deepEqual(claude.checkedSpans(finding),
+    [{role: "source", start: 10, end: 60, line: 3, path: "source.txt", sha256: sha("b")}]);
+  assert.deepEqual(claude.checkedSpans(claude.findings.get("s/v3/finding/0")), []);
+  for (const span of [
+    {role: "missing", start: 0, end: 1, line: 1}, {role: "__proto__", start: 0, end: 1, line: 1},
+    {role: "source", start: 5, end: 4, line: 1}, {role: "source", start: "0", end: 1, line: 1},
+    {role: "source", start: 0, end: 1, line: 0}, null,
+  ]) assert.deepEqual(claude.checkedSpans({...finding, spans: [span]}), [], JSON.stringify(span));
+  assert.deepEqual(claude.checkedSpans({...finding, spans: "bad"}), []);
+  const unread = {...evidence, source: {...evidence.source, state: "missing", sha256: null}};
+  assert.deepEqual(claude.checkedSpans({...finding, evidence: unread}), []);
+});
+
+test("Recorded branch ancestry keeps the path to a failure expanded", async () => {
+  const pi = (id, parent, failed = false) => ({id, ref: "p/" + id, kind: "tool_result",
+    tool_name: "read", parent_id: parent, failed});
+  const branches = [pi("a", null), pi("b", "a"), pi("c", "b", true), pi("d", "a"), pi("e", "d")];
+  const record = await load("pi", {
+    index: {stages: [{name: "Pi", sessions: ["p"]}], workers: [], handoffs: [], submissions: [], session_labels: {}},
+    versions: {handoffs: [], submissions: [], deliveries: []}, raw: {},
+    record: {observations: branches, findings: [],
+      summaries: [{session_id: "p", observation_refs: branches.map(obs => obs.ref)}]},
+  });
+  const nodes = record.runNodes("p", {keep: new Set(), unfolded: new Set()});
+  assert.deepEqual(nodes.map(step => step.fold ? step.fold.keys : step.key), ["a", "b", "c", ["d", "e"]]);
+  assert.equal(nodes[3].parent, "a");
+});

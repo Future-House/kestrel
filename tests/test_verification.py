@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from kestrel.cli import app
-from kestrel.verification import Audit, Project, Result, Status, Verifier, audit
+from kestrel.verification import Audit, Finding, Project, Result, Span, Status, Verifier, audit
 from kestrel.verification.builtins import BUILTINS
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "verification"
@@ -74,6 +74,45 @@ def test_audit_records_defects_missing_evidence_and_recovery(tmp_path):
     assert [f["status"] for f in recovered["findings"]] == ["passed", "passed"]
     assert recovered["protocol_sha256"] == initial["protocol_sha256"]
     assert recovered["findings"][0]["evidence"] != initial["findings"][0]["evidence"]
+
+
+def test_quote_span_locates_checked_bytes_and_rejects_invented_ranges(tmp_path):
+    root = shutil.copytree(EXAMPLE, tmp_path / "study")
+    source = root / "source.txt"
+    source.write_text("Résumé line\nThe analysis included 32 records after exclusions.\n")
+    (quote, splits) = _run(root / "kestrel.verify.json")["findings"]
+    (span,) = quote["spans"]
+    data = source.read_bytes()
+    assert span["role"] == "source" and span["line"] == 2
+    assert (
+        data[span["start"] : span["end"]].decode()
+        == json.loads((root / "citation.json").read_text())["quote"]
+    )
+    assert splits["spans"] is None
+    (root / "citation.json").write_text('{"quote": "absent"}')
+    assert _run(root / "kestrel.verify.json")["findings"][0]["spans"] is None
+
+    project = Project.model_validate_json((root / "kestrel.verify.json").read_bytes())
+    for invented in (
+        Span(role="source", start=0, end=len(data) + 1, line=1),
+        Span(role="citation", start=0, end=0, line=1),
+    ):
+        check = Verifier(
+            "deterministic",
+            ("source",),
+            "Test.",
+            lambda _, s=invented: Result(status=Status.PASSED, detail="ok", spans=[s]),
+        )
+        registry = {**BUILTINS, "exact_quote/v1": check}
+        assert audit(project, root, registry).findings[0].status is Status.ERROR
+
+    legacy = {**quote, "status": "passed", "outcome": None}
+    legacy.pop("spans")
+    assert Finding.model_validate(legacy).spans is None
+    with pytest.raises(ValueError, match="span"):
+        Finding.model_validate({**legacy, "spans": [{**span, "role": "missing"}]})
+    with pytest.raises(ValueError, match="span end"):
+        Span(role="source", start=4, end=3, line=1)
 
 
 @pytest.mark.parametrize("invalid_seconds", [-1, float("inf"), float("nan")])

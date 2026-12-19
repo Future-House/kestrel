@@ -5,7 +5,7 @@ import {Card, CardContent, CardHeader} from "@future-house/feathers/components/c
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from "@future-house/feathers/components/collapsible";
 import {ChevronDown, ChevronRight, RightPanelClose, RightPanelOpen} from "@future-house/feathers/icons";
 import {
-  assessmentName, callFor, checkCounts, checkStatus, claudeSessions, completionFindings,
+  assessmentName, callFor, checkCounts, checkedSpans, undeclaredActivity, checkStatus, claudeSessions, completionFindings,
   earlierFailure, entryRef, findingGroups, findings,
   compliance, deliveries, findingsAt, followUpChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
@@ -208,13 +208,14 @@ function ReviewOutcomes({stage}: {stage?: Stage}) {
   );
 }
 
-function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onSelect}: {
+function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onUnfold, onSelect}: {
   nodes: Step[];
   selectedRef: string;
   source?: string;
   worker?: string;
   expanded: ReadonlySet<string>;
   onToggle: (id: string) => void;
+  onUnfold: (id: string) => void;
   onSelect: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
   if (!nodes.length) return <p className="muted">No recorded steps.</p>;
@@ -259,7 +260,13 @@ function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onSelect}
         const text = <><strong>{data.title}</strong>{data.detail && <small className={data.style}>{data.detail}</small>}</>;
         return (
           <foreignObject key={data.key} x={x(point) - width / 2} y={y(point)} width={width} height={height}>
-            {branch ? (
+            {data.fold ? (
+              <Button type="button" variant="outline" {...props} className={props.className + " folded"}
+                aria-expanded={false} onClick={() => onUnfold(data.fold!.id)}>
+                <ChevronRight aria-hidden="true" className="branch-toggle" />
+                {text}
+              </Button>
+            ) : branch ? (
               <Button type="button" variant="outline" {...props} data-worker={branch}
                 aria-expanded={open} onClick={() => onToggle(branch)}>
                 {open ? <ChevronDown aria-hidden="true" className="branch-toggle" /> :
@@ -308,6 +315,7 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
       {verdictName(finding) && <p>{verdictName(finding)}</p>}
       <p>{finding.requirement.obligation}</p>
       <p>{finding.detail}</p>
+      <CheckedSpans finding={finding} />
       {run?.protocol && finding.protocol.sha256 !== run.protocol.protocol_sha256 &&
         <p className="failed">Checked against a different protocol from the one at launch.</p>}
       {source && <RecordLink id={source}>View audited action</RecordLink>}
@@ -326,6 +334,42 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
       {finding.next_action && !after && <p>{finding.next_action}</p>}
       {obs && <Related id={source ?? obs.ref} />}
     </>
+  );
+}
+
+function CheckedSpans({finding}: {finding: AuditFinding}) {
+  // Only byte ranges tied to fingerprinted evidence are shown; the evidence table is unchanged.
+  return checkedSpans(finding).map(span =>
+    <p key={[span.role, span.start, span.end].join("/")} className="checked-span">
+      Checked span: <code>{span.path}</code>, line {span.line}, bytes {span.start}–{span.end}
+      <small className="block" title={"sha256 " + span.sha256}>Captured version {span.sha256.slice(0, 12)}</small>
+    </p>);
+}
+
+function UndeclaredActivity({stage}: {stage?: Stage}) {
+  if (!stage) return null;
+  const {writes, between} = undeclaredActivity(stage.sessions);
+  if (!writes.length && !between.length) return null;
+  return (
+    <Disclosure id="undeclared-activity" title="Undeclared activity">
+      <p className="muted">Observations from the trace, not inferred agent decisions.</p>
+      {writes.length > 0 && <EvidenceTable headings={["Write outside declared evidence", "Record"]}
+        rows={writes.map(write => ({key: write.ref, cells: [
+          <code>{write.path || "Path not recorded"}</code>,
+          <><a href={hrefFor(write.ref)}>View write</a>
+            <small className="block">{write.basis === "monitor"
+              ? "Monitor recorded no check for this path."
+              : "No saved audit; path absent from the evidence of saved checks."}</small></>,
+        ]}))} />}
+      {between.length > 0 && <EvidenceTable headings={["Between failure and recheck", "Recorded actions"]}
+        rows={between.map(item => ({key: item.failure, cells: [
+          <><a href={hrefFor(item.failure)}>Failed check</a>{" → "}<a href={hrefFor(item.recheck)}>Recheck</a></>,
+          item.actions.length ? item.actions.map(ref => {
+            const obs = observations.get(ref)!;
+            return <RecordLink key={ref} id={ref}>{[obsLabel(obs), obs.workspace_path].filter(Boolean).join(" ")}</RecordLink>;
+          }) : <small>No tool result recorded between them.</small>,
+        ]}))} />}
+    </Disclosure>
   );
 }
 
@@ -799,6 +843,8 @@ function Review() {
     return {selection, expanded: openSelection(new Set(compare ? stage.sessions.slice(0, 2) : []), selection)};
   });
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [folding, setFolding] = useState(true);
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const inspectorBodyRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -849,8 +895,10 @@ function Review() {
   }, [ref]);
   const stage = index.stages[stageIndex];
   const team = !!stage && (stage.sessions.length > 1 || !sessions.has(stage.sessions[0]));
-  const nodes = team ? workerNodes(stage, expanded) : stage ? runNodes(stage.sessions[0]) : [];
   const source = obs && (toolTargets.get(obs.ref) ?? obs.ref);
+  const fold = folding ? {keep: new Set([ref, source ?? ""]), unfolded} : undefined;
+  const nodes = team ? workerNodes(stage, expanded, fold) : stage ? runNodes(stage.sessions[0], fold) : [];
+  const foldedCount = nodes.reduce((total, step) => total + (step.fold?.keys.length ?? 0), 0);
   let title = "Selected node";
   let details: ReactNode;
   if (followUp) {
@@ -859,6 +907,7 @@ function Review() {
       <p><FindingOutcome finding={followUp} /></p>
       <p>{followUp.requirement.obligation}</p>
       <p>{followUp.detail}</p>
+      <CheckedSpans finding={followUp} />
       <MetricComparison finding={followUp} />
       <CheckEvidence finding={followUp} />
     </>;
@@ -925,9 +974,17 @@ function Review() {
       )}
       <div className="workspace" data-inspector={inspectorOpen ? "open" : "closed"}>
         <section aria-label="Recorded trajectory" className="tree-pane">
+          {(foldedCount > 0 || !folding || unfolded.size > 0) && <div className="fold-bar">
+            {foldedCount > 0 && <small>{foldedCount} passing {foldedCount === 1 ? "result" : "results"} folded</small>}
+            <Button type="button" variant="ghost" size="sm" onClick={() => {
+              setUnfolded(new Set());
+              setFolding(!(folding && foldedCount > 0));
+            }}>{folding && foldedCount > 0 ? "Show all results" : "Fold passing results"}</Button>
+          </div>}
           <div className="canvas" id="canvas" ref={canvasRef}>
             <Tree nodes={nodes} selectedRef={ref} source={source} worker={session}
-              expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode} />
+              expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode}
+              onUnfold={id => setUnfolded(previous => new Set([...previous, id]))} />
           </div>
         </section>
         <Collapsible asChild open={inspectorOpen} onOpenChange={setInspectorOpen}>
@@ -960,6 +1017,7 @@ function Review() {
                 <SubmissionIndex />
                 <FindingIndex />
                 <HandoffIndex />
+                <UndeclaredActivity stage={stage} />
                 <StageEvidence stage={stage} />
               </CollapsibleContent>
             </Card>
