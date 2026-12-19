@@ -8,8 +8,10 @@ import os
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -28,10 +30,29 @@ _MANAGED = b"// Kestrel-managed Pi extension v1; sha256="
 class Agent(StrEnum):
     pi = "pi"
     claude = "claude-code"
+    codex = "codex"
+    gemini = "gemini"
+    opencode = "opencode"
 
 
 AgentOption = Annotated[Agent, typer.Option(help="Agent to configure.")]
 ApplyOption = Annotated[bool, typer.Option(help="Authorize the displayed configuration change.")]
+TrailersOption = Annotated[
+    bool,
+    typer.Option(
+        help="Manage the git hook that adds Kestrel-Session trailers for recently active sessions."
+    ),
+]
+
+
+def _commit_trailers(action: str, *, apply: bool = False) -> None:
+    from kestrel.integrations.git_trailers import manage
+
+    try:
+        for line in manage(action, Path.cwd(), apply=apply):
+            typer.echo(line)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        _abort(error)
 
 
 def pi_extension() -> None:
@@ -144,32 +165,62 @@ def pi_session_paths(paths: list[Path] | None = None) -> list[Path]:
     return found
 
 
+@dataclass(frozen=True)
+class _HookHarness:
+    """A harness configured by one command entry in a project-local hooks JSON file."""
+
+    label: str
+    settings: str
+    event: str
+    matcher: str
+    marker: str
+    hook: dict = field(default_factory=dict)
+    require_project_cwd: bool = False
+
+
 _CLAUDE_MARKER = " # kestrel-managed-claude-v1 sha256="
+_HOOK_HARNESSES = {
+    "claude-code": _HookHarness(
+        "Claude Code", ".claude/settings.local.json", "PostToolUse", "Write|Edit|MultiEdit",
+        _CLAUDE_MARKER, {"timeout": 5}, require_project_cwd=True,
+    ),
+    "codex": _HookHarness(
+        "Codex", ".codex/hooks.json", "PostToolUse", "^apply_patch$",
+        " # kestrel-managed-codex-v1 sha256=",
+    ),
+    "gemini": _HookHarness(
+        "Gemini CLI", ".gemini/settings.json", "AfterTool", "^write_file$",
+        " # kestrel-managed-gemini-v1 sha256=",
+        {"name": "Kestrel verification", "timeout": 5000},
+    ),
+}
 
 
-def _sealed_claude_group(group: dict) -> dict:
+def _sealed_group(group: dict, marker: str = _CLAUDE_MARKER) -> dict:
     digest = hashlib.sha256(json.dumps(group, sort_keys=True).encode()).hexdigest()
     hook = group["hooks"][0]
-    return {**group, "hooks": [{**hook, "command": hook["command"] + _CLAUDE_MARKER + digest}]}
+    return {**group, "hooks": [{**hook, "command": hook["command"] + marker + digest}]}
 
 
-def _claude_group(
+def _hook_group(
+    harness: str,
     manifest: Path,
     *,
     advisory: bool = False,
     draft_protocol: bool = False,
     approval: Path | None = None,
 ) -> dict:
+    spec = _HOOK_HARNESSES[harness]
     command = shlex.join(
         [
             sys.executable,
             "-m",
             "kestrel.integrations.command_hooks",
             "--harness",
-            "claude-code",
+            harness,
             "--project",
             str(manifest),
-            "--require-project-cwd",
+            *(["--require-project-cwd"] if spec.require_project_cwd else []),
             *(
                 ["--draft-protocol"]
                 if draft_protocol
@@ -178,63 +229,78 @@ def _claude_group(
             *(["--approval", str(approval)] if approval is not None else []),
         ]
     )
-    return _sealed_claude_group(
+    return _sealed_group(
         {
-            "matcher": "startup" if draft_protocol else "Write|Edit|MultiEdit",
-            "hooks": [{"type": "command", "command": command, "timeout": 5}],
-        }
+            "matcher": "startup" if draft_protocol else spec.matcher,
+            "hooks": [{"type": "command", "command": command, **spec.hook}],
+        },
+        spec.marker,
     )
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("Claude settings contain duplicate keys.")
+        raise ValueError("Settings contain duplicate keys.")
     return result
 
 
-def _managed_claude_hook(hooks: dict, target: Path) -> tuple[str, int] | None:
+def _read_settings(target: Path) -> tuple[bytes | None, dict]:
+    if target.parent.is_symlink():
+        raise ValueError(f"Refusing to use a symlinked settings directory at {target.parent}.")
+    before = _read_regular(target)
+    try:
+        settings = (
+            json.loads(before, object_pairs_hook=_unique_json_object) if before is not None else {}
+        )
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"Cannot read {target} as plain JSON ({error.msg}); edit it manually."
+        ) from None
+    if not isinstance(settings, dict):
+        raise ValueError(f"Expected a settings object at {target}.")
+    return before, settings
+
+
+def _managed_hook(hooks: dict, target: Path, marker: str) -> tuple[str, int] | None:
     owned = None
-    for event in ("PostToolUse", "SessionStart"):
-        groups = hooks.get(event, [])
+    for event, groups in hooks.items():
         if not isinstance(groups, list):
-            raise ValueError(f"Expected a Claude hook list at {target}.")
+            continue
         for index, group in enumerate(groups):
             entries = group.get("hooks") if isinstance(group, dict) else None
             if not isinstance(entries, list):
                 continue
             for hook in entries:
                 command = hook.get("command") if isinstance(hook, dict) else None
-                if not isinstance(command, str) or _CLAUDE_MARKER not in command:
+                if not isinstance(command, str) or marker not in command:
                     continue
-                original, _, _ = command.rpartition(_CLAUDE_MARKER)
+                original, _, _ = command.rpartition(marker)
                 unsigned = {**group, "hooks": [{**hook, "command": original}]}
-                if owned is not None or group != _sealed_claude_group(unsigned):
+                if owned is not None or group != _sealed_group(unsigned, marker):
                     raise ValueError(f"Modified or duplicate Kestrel hook at {target}.")
                 owned = event, index
     return owned
 
 
-def _claude_settings(
-    action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
-    draft_protocol: bool = False,
-    approval: Path | None = None,
+def _hook_settings(
+    harness: str, action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
+    draft_protocol: bool = False, approval: Path | None = None,
 ) -> None:
-    target = manifest.parent / ".claude" / "settings.local.json"
-    if target.parent.is_symlink():
-        raise ValueError(f"Refusing to use a symlinked settings directory at {target.parent}.")
-    before = _read_regular(target)
-    settings = (
-        json.loads(before, object_pairs_hook=_unique_json_object) if before is not None else {}
-    )
-    hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
+    spec = _HOOK_HARNESSES[harness]
+    target = manifest.parent / spec.settings
+    before, settings = _read_settings(target)
+    hooks = settings.get("hooks", {})
     if not isinstance(hooks, dict):
-        raise ValueError(f"Expected a Claude settings object with a hook list at {target}.")
-    owned = _managed_claude_hook(hooks, target)
+        raise ValueError(f"Expected a {spec.label} settings object with a hook list at {target}.")
+    owned = _managed_hook(hooks, target, spec.marker)
     current = hooks[owned[0]][owned[1]] if owned else None
-    event = "SessionStart" if draft_protocol else "PostToolUse"
-    if current and owned[0] == "PostToolUse" and not draft_protocol and approval is None:
-        command, _, _ = current["hooks"][0]["command"].rpartition(_CLAUDE_MARKER)
+    event = "SessionStart" if draft_protocol else spec.event
+    if not isinstance(hooks.get(event, []), list):
+        raise ValueError(f"Expected a {spec.label} hook list for {event} at {target}.")
+    if current and owned[0] == spec.event and not draft_protocol and approval is None:
+        # Keep an existing approval binding unless the operator supplies a new one.
+        command, _, _ = current["hooks"][0]["command"].rpartition(spec.marker)
         arguments = shlex.split(command)
         if len(arguments) >= 2 and arguments[-2] == "--approval":
             approval = Path(arguments[-1])
@@ -244,28 +310,30 @@ def _claude_settings(
         approval = external_path(approval, manifest)
         _, version = project_version(manifest)
         check_approval(approval, manifest, version)
-    desired = _claude_group(
-        manifest, advisory=advisory, draft_protocol=draft_protocol, approval=approval
+    desired = _hook_group(
+        harness, manifest, advisory=advisory, draft_protocol=draft_protocol, approval=approval
     )
     unchanged = bool(owned and owned[0] == event and current == desired)
     if action == "status":
         if current is None:
             state = "not installed"
-        elif owned[0] == "SessionStart" and current == _claude_group(manifest, draft_protocol=True):
+        elif owned[0] == "SessionStart" and current == _hook_group(
+            harness, manifest, draft_protocol=True
+        ):
             state = "up to date (protocol drafting at session start)"
         elif unchanged:
             state = "up to date (record-only live audit)"
-        elif current == _claude_group(manifest, advisory=True, approval=approval):
+        elif current == _hook_group(harness, manifest, advisory=True, approval=approval):
             state = "up to date (model-facing advice enabled)"
         else:
             state = "update available; existing hook may send advice until updated and restarted"
-        typer.echo(f"Claude Code hook: {state} ({target})")
+        typer.echo(f"{spec.label} hook: {state} ({target})")
         return
     if action == "remove" and not owned:
-        typer.echo(f"Claude Code hook is not installed: {target}")
+        typer.echo(f"{spec.label} hook is not installed: {target}")
         return
     if action == "init" and unchanged:
-        typer.echo(f"Claude Code hook is up to date: {target}")
+        typer.echo(f"{spec.label} hook is up to date: {target}")
         return
     if owned and (action == "remove" or owned[0] != event):
         previous_event, index = owned
@@ -274,7 +342,7 @@ def _claude_settings(
             del hooks[previous_event]
     if action == "remove":
         if not hooks:
-            settings.pop("hooks")
+            settings.pop("hooks", None)
         verb = "Remove"
     else:
         verb = "Update" if owned else "Install"
@@ -290,14 +358,84 @@ def _claude_settings(
                 "model-facing advice enabled" if advisory else "record-only; no model-facing advice"
             )
             typer.echo(f"Authorize live audits for {manifest} ({mode}).")
-    typer.echo(f"{verb} the Claude Code hook at {target}.")
+    typer.echo(f"{verb} the {spec.label} hook at {target}.")
     if not apply:
         typer.echo("Preview only. Repeat with --apply to authorize this change.")
         return
     _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
     typer.echo(
-        f"Claude Code hook {'removed' if action == 'remove' else 'installed'}. Restart Claude Code."
+        f"{spec.label} hook {'removed' if action == 'remove' else 'installed'}. "
+        f"Restart {spec.label}."
     )
+
+
+_OPENCODE_PLUGIN = Path(__file__).resolve().parent / "integrations" / "opencode.ts"
+
+
+def _opencode_settings(action: str, manifest: Path, *, apply: bool = False) -> None:
+    """Manage the bundled plugin URI in opencode.json; other plugin entries stay unchanged."""
+    target = manifest.parent / "opencode.json"
+    before, settings = _read_settings(target)
+    plugins = settings.get("plugin", [])
+    if not isinstance(plugins, list):
+        raise ValueError(f"Expected an OpenCode plugin list at {target}.")
+    uri = _OPENCODE_PLUGIN.as_uri()
+    installed = uri in plugins
+    others = [
+        entry for entry in plugins
+        if isinstance(entry, str) and entry != uri
+        and entry.endswith("kestrel/integrations/opencode.ts")
+    ]
+    if action == "status":
+        typer.echo(f"OpenCode plugin: {'installed' if installed else 'not installed'} ({target})")
+    for entry in others:
+        typer.echo(f"Unmanaged Kestrel plugin entry left unchanged: {entry}")
+    if action == "status":
+        return
+    if action == "remove" and not installed:
+        typer.echo(f"OpenCode plugin is not installed: {target}")
+        return
+    if action == "init" and installed:
+        typer.echo(f"OpenCode plugin is up to date: {target}")
+    else:
+        if action == "remove":
+            settings["plugin"] = [entry for entry in plugins if entry != uri]
+            if not settings["plugin"]:
+                del settings["plugin"]
+            verb = "Remove"
+        else:
+            settings["plugin"] = [*plugins, uri]
+            typer.echo(f"Authorize live audits for {manifest} at OpenCode launch.")
+            verb = "Install"
+        typer.echo(f"{verb} the OpenCode plugin entry at {target}.")
+        if not apply:
+            typer.echo("Preview only. Repeat with --apply to authorize this change.")
+            return
+        _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
+        typer.echo(f"OpenCode plugin {'removed' if action == 'remove' else 'installed'}.")
+    if action == "init":
+        typer.echo(
+            "Launch with "
+            + shlex.join([f"KESTREL_PYTHON={sys.executable}", f"KESTREL_PROJECT={manifest}"])
+            + " opencode"
+        )
+
+
+_HARNESS_LABELS = {
+    Agent.claude: "Claude Code", Agent.codex: "Codex", Agent.gemini: "Gemini CLI",
+    Agent.opencode: "OpenCode",
+}
+_EXECUTABLES = {
+    Agent.claude: "claude", Agent.codex: "codex", Agent.gemini: "gemini",
+    Agent.opencode: "opencode",
+}
+
+
+def _manage_project_adapter(agent: Agent, action: str, manifest: Path, **options) -> None:
+    if agent == Agent.opencode:
+        _opencode_settings(action, manifest, apply=options.get("apply", False))
+    else:
+        _hook_settings(agent.value, action, manifest, **options)
 
 
 @app.command()
@@ -308,11 +446,13 @@ def init(
         bool, typer.Option(help="Approve the nearest manifest for instrumentation.")
     ] = False,
     advisory: Annotated[
-        bool, typer.Option(help="Enable model-facing advice in the Claude Code hook.")
+        bool,
+        typer.Option(help="Enable model-facing advice in a Claude Code, Codex, or Gemini hook."),
     ] = False,
     draft_protocol: Annotated[
         bool, typer.Option(help="Ask Claude Code to draft a protocol before starting research.")
     ] = False,
+    commit_trailers: TrailersOption = False,
     approval: Annotated[
         Path | None, typer.Option(help="Require a matching external approval for Claude audits.")
     ] = None,
@@ -320,11 +460,21 @@ def init(
     """Preview or install the selected agent's adapter."""
     if approval is not None and (agent != Agent.claude or not project or draft_protocol):
         _abort(ValueError("--approval requires Claude Code live auditing with --project."))
+    if commit_trailers:
+        if project or advisory or draft_protocol:
+            _abort(ValueError("--commit-trailers is a separate repository setup step."))
+        _commit_trailers("install", apply=apply)
+        return
     if draft_protocol and (agent != Agent.claude or project or advisory):
         _abort(ValueError("--draft-protocol is a separate Claude Code setup mode."))
-    if advisory and agent != Agent.claude:
+    if advisory and agent == Agent.pi:
         _abort(ValueError("Use Pi's --kestrel-advisory launch flag for model-facing advice."))
-    if agent == Agent.claude:
+    if advisory and agent == Agent.opencode:
+        _abort(ValueError("Launch OpenCode with KESTREL_ADVISORY=1 for model-facing advice."))
+    if agent == Agent.gemini and not advisory:
+        _abort(ValueError("Gemini CLI live recording requires --advisory; see docs/usage.md."))
+    if agent != Agent.pi:
+        label = _HARNESS_LABELS[agent]
         try:
             manifest = (
                 Path.cwd().resolve() / PROJECT_MANIFEST
@@ -333,14 +483,16 @@ def init(
             )
             if (not project and not draft_protocol) or manifest is None or manifest.is_symlink():
                 raise ValueError(
-                    "Claude Code setup requires --project and a regular kestrel.verify.json."
+                    f"{label} setup requires --project and a regular kestrel.verify.json."
                 )
-            if not shutil.which("claude"):
-                raise ValueError("Claude Code was not found on PATH.")
-            _claude_settings(
-                "init", manifest, apply=apply, advisory=advisory,
+            if not shutil.which(_EXECUTABLES[agent]):
+                raise ValueError(f"{label} was not found on PATH.")
+            _manage_project_adapter(
+                agent, "init", manifest, apply=apply, advisory=advisory,
                 draft_protocol=draft_protocol, approval=approval,
             )
+            if agent == Agent.gemini:
+                typer.echo("Launch the local CLI with KESTREL_GEMINI_LOCAL=1 gemini.")
         except (OSError, ValueError) as error:
             _abort(error)
         return
@@ -376,14 +528,21 @@ def init(
 
 
 @app.command()
-def status(agent: AgentOption = Agent.pi) -> None:
+def status(agent: AgentOption = Agent.pi, commit_trailers: TrailersOption = False) -> None:
     """Report adapter installation, executable paths, and the nearest verification manifest."""
-    if agent == Agent.claude:
-        typer.echo(f"Claude Code executable: {shutil.which('claude') or 'not found on PATH'}")
+    if commit_trailers:
+        _commit_trailers("status")
+        return
+    if agent != Agent.pi:
+        label = _HARNESS_LABELS[agent]
+        executable = shutil.which(_EXECUTABLES[agent])
+        typer.echo(f"{label} executable: {executable or 'not found on PATH'}")
         try:
             manifest = discover_project(Path.cwd())
             typer.echo(f"Verification manifest: {manifest or 'none found'}")
-            _claude_settings("status", manifest or Path.cwd().resolve() / PROJECT_MANIFEST)
+            _manage_project_adapter(
+                agent, "status", manifest or Path.cwd().resolve() / PROJECT_MANIFEST
+            )
         except (OSError, ValueError) as error:
             _abort(error)
         return
@@ -418,12 +577,21 @@ def status(agent: AgentOption = Agent.pi) -> None:
 
 
 @app.command()
-def uninstall(agent: AgentOption = Agent.pi, apply: ApplyOption = False) -> None:
+def uninstall(
+    agent: AgentOption = Agent.pi,
+    apply: ApplyOption = False,
+    commit_trailers: TrailersOption = False,
+) -> None:
     """Preview or remove the unmodified managed adapter."""
+    if commit_trailers:
+        _commit_trailers("remove", apply=apply)
+        return
     try:
-        if agent == Agent.claude:
+        if agent != Agent.pi:
             manifest = discover_project(Path.cwd())
-            _claude_settings("remove", manifest or Path.cwd() / PROJECT_MANIFEST, apply=apply)
+            _manage_project_adapter(
+                agent, "remove", manifest or Path.cwd() / PROJECT_MANIFEST, apply=apply
+            )
             return
         target = _target()
         current = _read_installed(target)

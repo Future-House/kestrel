@@ -608,6 +608,8 @@ def test_native_claude_trajectory_links_delivered_advice_and_comparable_recheck(
     assert data["record"]["observations"][0]["kind"] == "protocol_draft_requested"
     checks = [obs for obs in data["record"]["observations"] if obs.get("audit")]
     assert [obs["audit"]["findings"][0]["status"] for obs in checks] == ["failed", "passed"]
+    spans = [finding.get("spans") for finding in data["record"]["findings"]]
+    assert spans == [None, [{"role": "source", "start": 0, "end": 19, "line": 1}]]
     assert checks[0]["advisory"]["message"] == message and "advisory" not in checks[1]
     assert "UNRELATED PRIVATE HOOK TEXT" not in report.read_text()
 
@@ -648,3 +650,106 @@ def test_experiment_export_keeps_unavailable_runs_and_scoring_separate(tmp_path)
     experiment.runs[0].session = "unknown"
     with pytest.raises(ValueError, match="unavailable native session"):
         write_review(tmp_path / "invalid.html", experiment=experiment)
+
+
+def test_coverage_marks_disposition_evidence_and_goes_stale(tmp_path):
+    manifest = EXAMPLE / "kestrel.verify.json"
+    project, version = project_version(manifest)
+    now = datetime.now(UTC)
+    report = audit(project, EXAMPLE, BUILTINS).model_dump()
+    item = report["findings"][0]
+    item.update(status="failed", outcome={"verdict": "violates", "assessment": "determined"})
+    item["disposition"] = {
+        "impact": "Test impact",
+        "rationale": "Test rationale",
+        "decision": "accepted",
+        "reviewer": "test reviewer",
+        "decided_at": now.isoformat(),
+        "source_run_sha256": "0" * 64,
+    }
+    run = tmp_path / "run.json"
+    run.write_text(
+        Run(
+            mode=Mode.CONFIRM,
+            project_path=str(manifest),
+            project=project,
+            protocol=version,
+            approval=None,
+            started_at=now,
+            ended_at=now,
+            exit_code=0,
+            project_drift_at_exit=False,
+            confirmation_checks=confirmation_checks(Audit.model_validate(report)),
+        ).model_dump_json()
+    )
+    current = {
+        role: (ev["path"], ev["sha256"]) for role, ev in item["evidence"].items() if ev["sha256"]
+    }
+    assert len(current) == 2
+    (first, (_, sha)), (second, _) = current.items()
+
+    def review(name, viewed):
+        coverage = tmp_path / f"{name}.json"
+        coverage.write_text(
+            json.dumps({"schema_version": "kestrel.review_coverage/v1", "viewed": viewed})
+        )
+        out = tmp_path / f"{name}.html"
+        result = CliRunner().invoke(
+            app, ["review", str(out), "--run", str(run), "--coverage", str(coverage)]
+        )
+        return result, out
+
+    def mark(role, digest, finding="completion/finding/0"):
+        return {"finding": finding, "role": role, "path": current[role][0], "sha256": digest}
+
+    cases = {
+        "none": ([], "not_viewed", {first: "not_viewed", second: "not_viewed"}),
+        "partial": ([mark(first, sha)], "not_viewed", {first: "viewed", second: "not_viewed"}),
+        "all": (
+            [mark(role, digest) for role, (_, digest) in current.items()],
+            "viewed",
+            {first: "viewed", second: "viewed"},
+        ),
+        # The evidence changed after the reviewer opened it.
+        "stale": (
+            [mark(first, "f" * 64), mark(second, current[second][1])],
+            "stale",
+            {first: "stale", second: "viewed"},
+        ),
+        # A mark on another finding does not cover this one.
+        "other": ([mark(first, sha, finding="other/finding/0")], "not_viewed", None),
+    }
+    for name, (viewed, status, roles) in cases.items():
+        result, out = review(name, viewed)
+        assert result.exit_code == 0, result.output
+        data = payload(out)
+        views = data["coverage"]["dispositions"]["completion/finding/0"]
+        assert views["status"] == status, name
+        if roles:
+            assert views["evidence"] == roles
+        assert data["coverage"]["viewed"] == viewed
+
+    report_without = tmp_path / "plain.html"
+    write_review(report_without, run=run)
+    assert payload(report_without)["coverage"] is None
+
+    bad = [
+        {"schema_version": "kestrel.review_coverage/v2", "viewed": []},
+        {"schema_version": "kestrel.review_coverage/v1"},
+        {"schema_version": "kestrel.review_coverage/v1", "viewed": [mark(first, "abc")]},
+        {"schema_version": "kestrel.review_coverage/v1", "viewed": [{**mark(first, sha), "x": 1}]},
+    ]
+    for i, document in enumerate(bad):
+        coverage = tmp_path / f"bad{i}.json"
+        coverage.write_text(json.dumps(document))
+        out = tmp_path / f"bad{i}.html"
+        result = CliRunner().invoke(
+            app, ["review", str(out), "--run", str(run), "--coverage", str(coverage)]
+        )
+        assert result.exit_code == 2 and "kestrel.review_coverage/v1" in result.output
+        assert not out.exists()
+    (tmp_path / "bad.json").write_text("{not json")
+    out = tmp_path / "unparsed.html"
+    args = ["review", str(out), "--run", str(run), "--coverage", str(tmp_path / "bad.json")]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2 and "kestrel.review_coverage/v1" in result.output

@@ -1,4 +1,4 @@
-import {useEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
+import {createContext, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode} from "react";
 import {
   agentLinkStyle, defaultExperimentFilters, ExperimentControls, ExperimentOverview, ExperimentRunDetails, includesRun,
   experimentGroupKeys, experimentGroupName,
@@ -10,7 +10,9 @@ import {Card, CardContent, CardHeader} from "@future-house/feathers/components/c
 import {Collapsible, CollapsibleContent, CollapsibleTrigger} from "@future-house/feathers/components/collapsible";
 import {ChevronDown, ChevronRight, RightPanelClose, RightPanelOpen} from "@future-house/feathers/icons";
 import {
-  actionPath, assessmentName, bashCommand, callFor, checkCounts, checkStatus, linearSessions, completionFindings,
+  actionPath, assessmentName, bashCommand, callFor, checkCounts, checkedSpans, undeclaredActivity,
+  addMarks, coverage, coverageDocument, coverageSummary, evidenceMarks, viewState, type Mark, type ViewState,
+  checkStatus, linearSessions, completionFindings,
   earlierFailure, entryRef, experiment, findingGroups, findings,
   compliance, deliveries, findingsAt, followUpChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
@@ -46,14 +48,25 @@ function RecordLink({id, children, className}: {id: string | undefined; children
   return id ? <p><a href={hrefFor(id)} className={className}>{children}</a></p> : null;
 }
 
-function Disclosure({id, title, defaultOpen, children}: {
+// Viewed marks come only from opening a finding's evidence, never from folding or scrolling.
+const ReviewMarks = createContext<{marks: readonly Mark[]; open: (marks: Mark[]) => void}>(
+  {marks: [], open: () => {}});
+
+const viewNames: Record<ViewState, string> = {
+  viewed: "Viewed at the current checksum",
+  stale: "Viewed at a different checksum",
+  not_viewed: "Not viewed",
+};
+
+function Disclosure({id, title, defaultOpen, onOpenChange, children}: {
   id?: string;
   title: string;
   defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   children: ReactNode;
 }) {
   return (
-    <Collapsible id={id} defaultOpen={defaultOpen} className="disclosure">
+    <Collapsible id={id} defaultOpen={defaultOpen} onOpenChange={onOpenChange} className="disclosure">
       <CollapsibleTrigger asChild>
         <Button type="button" variant="ghost" size="sm" className="disclosure-trigger">
           <ChevronRight aria-hidden="true" />
@@ -214,13 +227,14 @@ function ReviewOutcomes({stage}: {stage?: Stage}) {
   );
 }
 
-function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onSelect}: {
+function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onUnfold, onSelect}: {
   nodes: Step[];
   selectedRef: string;
   source?: string;
   worker?: string;
   expanded: ReadonlySet<string>;
   onToggle: (id: string) => void;
+  onUnfold: (id: string) => void;
   onSelect: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
   if (!nodes.length) return <p className="muted">No recorded steps.</p>;
@@ -265,7 +279,13 @@ function Tree({nodes, selectedRef, source, worker, expanded, onToggle, onSelect}
         const text = <><strong>{data.title}</strong>{data.detail && <small className={data.style}>{data.detail}</small>}</>;
         return (
           <foreignObject key={data.key} x={x(point) - width / 2} y={y(point)} width={width} height={height}>
-            {branch ? (
+            {data.fold ? (
+              <Button type="button" variant="outline" {...props} className={props.className + " folded"}
+                aria-expanded={false} onClick={() => onUnfold(data.fold!.id)}>
+                <ChevronRight aria-hidden="true" className="branch-toggle" />
+                {text}
+              </Button>
+            ) : branch ? (
               <Button type="button" variant="outline" {...props} data-worker={branch}
                 aria-expanded={open} onClick={() => onToggle(branch)}>
                 {open ? <ChevronDown aria-hidden="true" className="branch-toggle" /> :
@@ -315,13 +335,14 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
       {verdictName(finding) && <p>{verdictName(finding)}</p>}
       <p>{finding.requirement.obligation}</p>
       <p>{finding.detail}</p>
+      <CheckedSpans finding={finding} />
       {run?.protocol && finding.protocol.sha256 !== run.protocol.protocol_sha256 &&
         <p className="failed">Checked against a different protocol from the one at launch.</p>}
       {source && observations.has(source) && <ActionDetails action={observations.get(source)!} />}
       {source && <RecordLink id={source}>View audited action</RecordLink>}
       <ScientificDisposition finding={finding} />
       <MetricComparison finding={finding} />
-      <CheckEvidence finding={finding} />
+      <CheckEvidence id={finding.ref} finding={finding} />
       {obs?.advisory && <Disclosure title="Advice delivered" defaultOpen>
         <p>{obs.advisory.message.replace(/^Kestrel verification \(advisory\):\n/, "")}</p>
         {!after && <small>No passing recheck recorded.</small>}
@@ -337,9 +358,46 @@ function FindingDetails({finding, obs}: {finding: Finding; obs?: Observation}) {
   );
 }
 
+function CheckedSpans({finding}: {finding: AuditFinding}) {
+  // Only byte ranges tied to fingerprinted evidence are shown; the evidence table is unchanged.
+  return checkedSpans(finding).map(span =>
+    <p key={[span.role, span.start, span.end].join("/")} className="checked-span">
+      Checked span: <code>{span.path}</code>, line {span.line}, bytes {span.start}–{span.end}
+      <small className="block" title={"sha256 " + span.sha256}>Captured version {span.sha256.slice(0, 12)}</small>
+    </p>);
+}
+
+function UndeclaredActivity({stage}: {stage?: Stage}) {
+  if (!stage) return null;
+  const {writes, between} = undeclaredActivity(stage.sessions);
+  if (!writes.length && !between.length) return null;
+  return (
+    <Disclosure id="undeclared-activity" title="Undeclared activity">
+      <p className="muted">Observations from the trace, not inferred agent decisions.</p>
+      {writes.length > 0 && <EvidenceTable headings={["Write outside declared evidence", "Record"]}
+        rows={writes.map(write => ({key: write.ref, cells: [
+          <code>{write.path || "Path not recorded"}</code>,
+          <><a href={hrefFor(write.ref)}>View write</a>
+            <small className="block">{write.basis === "monitor"
+              ? "Monitor recorded no check for this path."
+              : "No saved audit; path absent from the evidence of saved checks."}</small></>,
+        ]}))} />}
+      {between.length > 0 && <EvidenceTable headings={["Between failure and recheck", "Recorded actions"]}
+        rows={between.map(item => ({key: item.failure, cells: [
+          <><a href={hrefFor(item.failure)}>Failed check</a>{" → "}<a href={hrefFor(item.recheck)}>Recheck</a></>,
+          item.actions.length ? item.actions.map(ref => {
+            const obs = observations.get(ref)!;
+            return <RecordLink key={ref} id={ref}>{[obsLabel(obs), obs.workspace_path].filter(Boolean).join(" ")}</RecordLink>;
+          }) : <small>No tool result recorded between them.</small>,
+        ]}))} />}
+    </Disclosure>
+  );
+}
+
 function ScientificDisposition({finding}: {finding: Finding}) {
   const disposition = finding.disposition;
   if (!disposition) return null;
+  const views = coverage?.dispositions[finding.ref];
   return (
     <EvidenceTable headings={["Scientific disposition", "Record"]} rows={[
       {key: "decision", cells: ["Decision", statusName(disposition.decision)]},
@@ -349,6 +407,9 @@ function ScientificDisposition({finding}: {finding: Finding}) {
       {key: "protocol", cells: ["Original protocol", finding.protocol.id + " v" + finding.protocol.version]},
       ...(disposition.amendment ? [{key: "amendment", cells: ["Amendment",
         <>v{disposition.amendment.version} {disposition.amendment.change}</>]}] : []),
+      ...(views ? [{key: "viewed", cells: ["Evidence in supplied coverage", <>{viewNames[views.status]}
+        {Object.entries(views.evidence).map(([role, state]) =>
+          <small key={role} className="block">{statusName(role)}: {viewNames[state]}</small>)}</>]}] : []),
     ]} />
   );
 }
@@ -367,18 +428,42 @@ function MetricComparison({finding}: {finding: AuditFinding}) {
   );
 }
 
-function CheckEvidence({finding}: {finding: AuditFinding}) {
+function CheckEvidence({id, finding}: {id: string; finding: AuditFinding}) {
+  const {marks, open} = useContext(ReviewMarks);
+  const views = viewState(id, finding, marks).evidence;
   return (
-    <Disclosure title="Evidence and limits">
+    <Disclosure title="Evidence and limits" onOpenChange={opened => opened && open(evidenceMarks(id, finding))}>
       <EvidenceTable headings={["Input", "File"]} rows={Object.entries(finding.evidence).map(([role, item]) => ({
         key: role,
         cells: [statusName(role), item.path ?
           <>{item.path}{item.state !== "read" && <> ({statusName(item.state)})</>}
-            {item.detail && <small className="block">{item.detail}</small>}</> :
+            {item.detail && <small className="block">{item.detail}</small>}
+            {views[role] && <small className="block">{viewNames[views[role]]}</small>}</> :
           statusName(item.state)],
       }))} />
       <p className="muted">{finding.limitation}</p>
     </Disclosure>
+  );
+}
+
+function ReviewCoverage() {
+  const {marks} = useContext(ReviewMarks);
+  const {total, viewed, stale} = coverageSummary(marks);
+  if (!total) return null;
+  function download() {
+    const blob = new Blob([JSON.stringify(coverageDocument(marks), null, 2) + "\n"], {type: "application/json"});
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "review-coverage.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 0);
+  }
+  return (
+    <section aria-label="Review coverage" className="review-coverage">
+      <p>Evidence viewed for {viewed} of {total} {total === 1 ? "finding" : "findings"}
+        {stale > 0 && <>; {stale} viewed only at a different checksum</>}</p>
+      <Button type="button" variant="outline" size="sm" onClick={download}>Download review coverage</Button>
+    </section>
   );
 }
 
@@ -842,6 +927,9 @@ function Review() {
     };
   });
   const [inspectorOpen, setInspectorOpen] = useState(!experiment || !!navigation.selection.session);
+  const [folding, setFolding] = useState(true);
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
+  const [marks, setMarks] = useState<readonly Mark[]>(() => coverage?.viewed ?? []);
   const inspectorBodyRef = useRef<HTMLDivElement>(null);
   const treePaneRef = useRef<HTMLElement>(null);
   const {selection, expanded, filters} = navigation;
@@ -924,18 +1012,26 @@ function Review() {
   }, [ref, expanded, inspectorOpen, filters]);
   const stage = index.stages[stageIndex];
   const team = !!stage && (stage.sessions.length > 1 || !sessions.has(stage.sessions[0]));
+  const source = obs && (toolTargets.get(obs.ref) ?? obs.ref);
+  const fold = folding ? {keep: new Set([ref, source ?? ""]), unfolded} : undefined;
+  const unfold = (id: string) => setUnfolded(previous => new Set([...previous, id]));
   const experimentTrees = experimentGroupKeys(visible, filters.group).map(key => {
     const matching = visible.filter(run => run[filters.group] === key);
     const recorded = matching.filter(run => run.session);
     const subgroups = filters.group === "scenario" ? [key] : experimentGroupKeys(recorded, "scenario");
-    const groups = subgroups.map(scenario => ({
-      name: scenario,
-      sessions: recorded.flatMap(run => run.scenario === scenario && run.session ? [run.session] : []),
-    }));
+    const groups = subgroups.map(scenario => {
+      const group = {
+        name: scenario,
+        sessions: recorded.flatMap(run => run.scenario === scenario && run.session ? [run.session] : []),
+      };
+      return {...group, nodes: workerNodes(group, expanded, fold)};
+    });
     return {name: experimentGroupName(key), count: matching.length, recorded: recorded.length, groups};
   });
-  const nodes = !experiment && stage ? (team ? workerNodes(stage, expanded) : runNodes(stage.sessions[0])) : [];
-  const source = obs && (toolTargets.get(obs.ref) ?? obs.ref);
+  const nodes = experiment || !stage ? [] : team ? workerNodes(stage, expanded, fold) : runNodes(stage.sessions[0], fold);
+  // Counts every folded saved result in the trees currently shown.
+  const foldedCount = [...nodes, ...experimentTrees.flatMap(tree => tree.groups.flatMap(group => group.nodes))]
+    .reduce((total, step) => total + (step.fold?.keys.length ?? 0), 0);
   let title = "Selected node";
   let details: ReactNode;
   if (followUp) {
@@ -944,8 +1040,9 @@ function Review() {
       <p><FindingOutcome finding={followUp} /></p>
       <p>{followUp.requirement.obligation}</p>
       <p>{followUp.detail}</p>
+      <CheckedSpans finding={followUp} />
       <MetricComparison finding={followUp} />
-      <CheckEvidence finding={followUp} />
+      <CheckEvidence id={ref} finding={followUp} />
     </>;
   } else if (finding) {
     title = finding.requirement.id;
@@ -994,6 +1091,7 @@ function Review() {
   }
 
   return (
+    <ReviewMarks.Provider value={{marks, open: more => setMarks(previous => addMarks(previous, more))}}>
     <main>
       <div className="run-bar">
         <RunTitle />
@@ -1015,6 +1113,13 @@ function Review() {
       )}
       <div className="workspace" data-inspector={inspectorOpen ? "open" : "closed"}>
         <section aria-label="Recorded trajectory" className="tree-pane" ref={treePaneRef}>
+          {(foldedCount > 0 || !folding || unfolded.size > 0) && <div className="fold-bar">
+            {foldedCount > 0 && <small>{foldedCount} passing {foldedCount === 1 ? "result" : "results"} folded</small>}
+            <Button type="button" variant="ghost" size="sm" onClick={() => {
+              setUnfolded(new Set());
+              setFolding(!(folding && foldedCount > 0));
+            }}>{folding && foldedCount > 0 ? "Show all results" : "Fold passing results"}</Button>
+          </div>}
           {experiment ? <>
             {!experimentTrees.length && <p className="muted">No matching runs to show in the tree.</p>}
             {experimentTrees.map(tree => <section className="experiment-tree"
@@ -1027,15 +1132,17 @@ function Review() {
                 <div className="experiment-tree-groups">
                   {tree.groups.map(group => <div key={group.name} className="experiment-tree-group">
                     {filters.group !== "scenario" && <h4>{group.name}</h4>}
-                    <Tree nodes={workerNodes(group, expanded)} selectedRef={ref} source={source} worker={session}
-                      expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode} />
+                    <Tree nodes={group.nodes} selectedRef={ref} source={source} worker={session}
+                      expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode}
+                      onUnfold={unfold} />
                   </div>)}
                 </div>
               </div>}
             </section>)}
           </> : <div className="canvas" id="canvas">
             <Tree nodes={nodes} selectedRef={ref} source={source} worker={session}
-              expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode} />
+              expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode}
+              onUnfold={unfold} />
           </div>}
         </section>
         <Collapsible asChild open={inspectorOpen} onOpenChange={setInspectorOpen}>
@@ -1049,6 +1156,7 @@ function Review() {
                     <CompletionChecks />
                     <ReviewOutcomes stage={stage} />
                   </>}
+                  <ReviewCoverage />
                 </div>
                 <CollapsibleTrigger asChild>
                   <Button id="inspector-toggle" type="button"
@@ -1072,6 +1180,7 @@ function Review() {
                 <SubmissionIndex />
                 {!experiment && <FindingIndex />}
                 <HandoffIndex />
+                <UndeclaredActivity stage={stage} />
                 {!experiment && <StageEvidence stage={stage} />}
               </CollapsibleContent>
             </Card>
@@ -1079,6 +1188,7 @@ function Review() {
         </Collapsible>
       </div>
     </main>
+    </ReviewMarks.Provider>
   );
 }
 

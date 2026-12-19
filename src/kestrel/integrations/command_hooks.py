@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ from kestrel.integrations.codex_session import (
     save_codex_audit,
 )
 from kestrel.integrations.gemini_session import save_gemini_audit
+from kestrel.integrations.git_trailers import record_active_session
 from kestrel.models.observation import Observation, RecordRef
 from kestrel.verification import Project, audit
 from kestrel.verification.builtins import BUILTINS
@@ -306,6 +308,12 @@ def main() -> None:
             # Linking the receipt requires a model-facing marker. ACP locality is unknown.
             print("{}")
             return
+        try:
+            session_id = json.loads(raw)["session_id"]
+            if isinstance(session_id, str):
+                record_active_session(args.project.parent, args.harness, session_id)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            pass  # Commit trailers are optional bookkeeping and never affect the audit.
         observation, response = feedback_hook(
             raw,
             args.project,
