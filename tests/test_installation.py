@@ -108,7 +108,7 @@ def test_claude_local_settings_lifecycle(pi, tmp_path, monkeypatch):
     groups = legacy["hooks"]["PostToolUse"]
     command, _, _ = groups[-1]["hooks"][0]["command"].rpartition(installation._CLAUDE_MARKER)
     groups[-1]["hooks"][0]["command"] = command.removesuffix(" --mode record")
-    groups[-1] = installation._sealed_claude_group(groups[-1])
+    groups[-1] = installation._sealed_group(groups[-1])
     local.write_text(json.dumps(legacy))
     legacy_bytes = local.read_bytes()
     assert "may send advice" in invoke("status", *agent)
@@ -318,3 +318,89 @@ def test_claude_startup_draft_and_live_audit_are_separate_modes(pi, tmp_path, mo
     assert hooks["SessionStart"] == [user_hook] and len(hooks["PostToolUse"]) == 1
     invoke("uninstall", *agent, "--apply")
     assert json.loads(local.read_bytes())["hooks"] == {"SessionStart": [user_hook]}
+
+
+@pytest.mark.parametrize(
+    ("agent", "executable", "settings", "event", "flags"),
+    [
+        ("codex", "codex", ".codex/hooks.json", "PostToolUse", ()),
+        ("gemini", "gemini", ".gemini/settings.json", "AfterTool", ("--advisory",)),
+    ],
+)
+def test_hook_harness_lifecycle_preserves_other_hooks(
+    pi, tmp_path, monkeypatch, agent, executable, settings, event, flags
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "kestrel.verify.json").touch()
+    args = ("--agent", agent, "--project", *flags)
+    assert "not found on PATH" in invoke("init", *args, code=1)
+    (Path(os.environ["PATH"]) / executable).touch(mode=0o755)
+    target = tmp_path / settings
+    target.parent.mkdir()
+    other = {"matcher": "^shell$", "hooks": [{"type": "command", "command": "echo fixture"}]}
+    initial = {"theme": "dark", "hooks": {event: [other]}}
+    target.write_text(json.dumps(initial))
+    assert "not installed" in invoke("status", "--agent", agent)
+    assert "Preview only" in invoke("init", *args)
+    assert json.loads(target.read_bytes()) == initial
+    assert "installed" in invoke("init", *args, "--apply")
+    installed = target.read_bytes()
+    groups = json.loads(installed)["hooks"][event]
+    assert groups[0] == other and len(groups) == 2
+    assert f"--harness {agent}" in groups[1]["hooks"][0]["command"]
+    mode = "advice enabled" if flags else "record-only"
+    assert mode in invoke("status", "--agent", agent)
+    assert "up to date" in invoke("init", *args, "--apply")
+    assert target.read_bytes() == installed
+
+    invoke("uninstall", "--agent", agent, "--apply")
+    assert json.loads(target.read_bytes()) == initial
+    assert "not installed" in invoke("uninstall", "--agent", agent, "--apply")
+
+    invoke("init", *args, "--apply")
+    modified = json.loads(target.read_bytes())
+    modified["hooks"][event][-1]["hooks"][0]["command"] += " --extra"
+    target.write_text(json.dumps(modified))
+    before = target.read_bytes()
+    assert "Modified" in invoke("uninstall", "--agent", agent, "--apply", code=1)
+    assert "Modified" in invoke("init", *args, "--apply", code=1)
+    assert target.read_bytes() == before
+
+    target.write_text('{"hooks": {} // comment\n}')
+    assert "plain JSON" in invoke("init", *args, code=1)
+
+
+def test_gemini_requires_advisory_and_opencode_rejects_it(pi, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "kestrel.verify.json").touch()
+    assert "requires --advisory" in invoke("init", "--agent", "gemini", "--project", code=1)
+    assert "KESTREL_ADVISORY" in invoke(
+        "init", "--agent", "opencode", "--project", "--advisory", code=1
+    )
+    assert not (tmp_path / ".gemini").exists() and not (tmp_path / "opencode.json").exists()
+
+
+def test_opencode_plugin_entry_lifecycle(pi, tmp_path, monkeypatch):
+    (Path(os.environ["PATH"]) / "opencode").touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    manifest = tmp_path / "kestrel.verify.json"
+    manifest.touch()
+    target = tmp_path / "opencode.json"
+    manual = "file:///old/site-packages/kestrel/integrations/opencode.ts"
+    initial = {"model": "fixture", "plugin": ["other-plugin", manual]}
+    target.write_text(json.dumps(initial))
+    agent = ("--agent", "opencode")
+    output = invoke("init", *agent, "--project")
+    assert "Preview only" in output and manual in output
+    assert json.loads(target.read_bytes()) == initial
+    output = invoke("init", *agent, "--project", "--apply")
+    assert f"KESTREL_PROJECT={manifest}" in output
+    plugins = json.loads(target.read_bytes())["plugin"]
+    assert plugins[:2] == initial["plugin"] and plugins[2].startswith("file://")
+    installed = target.read_bytes()
+    assert "up to date" in invoke("init", *agent, "--project", "--apply")
+    assert target.read_bytes() == installed
+    assert "OpenCode plugin: installed" in invoke("status", *agent)
+    invoke("uninstall", *agent, "--apply")
+    assert json.loads(target.read_bytes()) == initial
+    assert "not installed" in invoke("uninstall", *agent, "--apply")

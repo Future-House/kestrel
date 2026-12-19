@@ -38,7 +38,7 @@ The managed `PostToolUse` hook matches `Write`, `Edit`, and `MultiEdit`. Claude 
 
 ## Monitor Gemini CLI writes
 
-Gemini CLI 0.72.0 can run the advisory command from a trusted project. Live recording requires advisory mode because the receipt is linked through a marker sent to the model. With no explicit `--mode advisory`, the updated command does not run Gemini audits. For non-steering use, remove any old Gemini hook and use session import with `kestrel audit`. Add a `write_file` matcher to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving existing entries. Replace `/absolute/path/to/venv/bin/python` with the interpreter containing Kestrel and use the approved manifest's resolved absolute path. Quote paths with spaces for the shell that runs the hook.
+Gemini CLI 0.72.0 can run the advisory command from a trusted project. Live recording requires advisory mode because the receipt is linked through a marker sent to the model. With no explicit `--mode advisory`, the updated command does not run Gemini audits. For non-steering use, remove any old Gemini hook and use session import with `kestrel audit`. From the project directory, preview with `kestrel init --agent gemini --project --advisory` and repeat with `--apply`. Kestrel adds one sealed entry to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving other settings and hooks. `kestrel status --agent gemini` reports it, and `kestrel uninstall --agent gemini --apply` removes only the unmodified managed entry. Kestrel refuses to rewrite a settings file that is not plain JSON, such as one with comments. To configure it manually instead, add a `write_file` matcher to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving existing entries. Replace `/absolute/path/to/venv/bin/python` with the interpreter containing Kestrel and use the approved manifest's resolved absolute path. Quote paths with spaces for the shell that runs the hook.
 
 ```json
 {
@@ -56,7 +56,7 @@ Gemini CLI 0.72.0 can run the advisory command from a trusted project. Live reco
 }
 ```
 
-Use the agent's normal workspace trust and tool approvals. Start the local CLI with `KESTREL_GEMINI_LOCAL=1 gemini`; set this variable only for a launch that writes to the same filesystem as Kestrel. The hook requires a successful `write_file` event whose input and result agree on a target inside the approved project. It adds advice without replacing the tool result and saves the audit separately. Remove only the Kestrel entry to disable it. Kestrel does not manage Gemini settings.
+Use the agent's normal workspace trust and tool approvals. Start the local CLI with `KESTREL_GEMINI_LOCAL=1 gemini`; set this variable only for a launch that writes to the same filesystem as Kestrel. The hook requires a successful `write_file` event whose input and result agree on a target inside the approved project. It adds advice without replacing the tool result and saves the audit separately. Remove only the Kestrel entry to disable it.
 
 Gemini CLI 0.72.0 in ACP mode saves main-session JSONL, but the tested write path does not dispatch `AfterTool`. Its ACP client can also supply the filesystem, so ACP updates cannot establish local write scope. Use `kestrel audit` explicitly for local artifacts after changes from that path.
 
@@ -146,7 +146,7 @@ Claude keeps one resource row per saved assistant response, preferring the most 
 
 With Codex `0.176.0-alpha.11`, Kestrel can audit a successful native `apply_patch` that adds or updates one file in the study root. The hook requires an explicit local target and a matching completed `FileChange` in the active paginated rollout before opening the project manifest or evidence. It does not audit shell writes, nested paths, moves, deletions, patches to the manifest, or changes that resolve through a symlink.
 
-From the study root, add the following entry to `PostToolUse` in the trusted project's `.codex/hooks.json`, preserving existing entries. Replace `/abs/python` with the absolute path to the interpreter containing Kestrel and use the canonical absolute path to the approved manifest. Quote paths inside `command` if they contain spaces. Approve the project and this hook through Codex's normal trust controls. To remove the hook, remove only the entry you added.
+From the study root, preview with `kestrel init --agent codex --project` and repeat with `--apply`. Kestrel adds one sealed entry to `PostToolUse` in the project's `.codex/hooks.json`, preserving other entries; `kestrel status --agent codex` reports it and `kestrel uninstall --agent codex --apply` removes only the unmodified managed entry. Add `--advisory` only to intentionally enable model-facing advice. The installer writes the entry below with the current interpreter and manifest path. To configure it manually instead, add the following entry to `PostToolUse` in the trusted project's `.codex/hooks.json`, preserving existing entries. Replace `/abs/python` with the absolute path to the interpreter containing Kestrel and use the canonical absolute path to the approved manifest. Quote paths inside `command` if they contain spaces. Approve the project and this hook through Codex's normal trust controls. To remove the hook, remove only the entry you added.
 
 ```json
 {
@@ -180,13 +180,13 @@ The reader counts per-response `token_usage_record.usage`, not cumulative thread
 
 ### OpenCode writes and saved sessions
 
-In a trusted OpenCode 1.19.6 project, add the installed plugin's absolute `file:` URI to the `plugin` array in `opencode.json`, preserving existing entries. Use the Python interpreter containing Kestrel to obtain the URI:
+In a trusted OpenCode 1.19.6 project, preview with `kestrel init --agent opencode --project` and repeat with `--apply`. Kestrel appends the installed plugin's absolute `file:` URI to the `plugin` array in `opencode.json`, preserving existing entries, and prints the launch environment described below. Other Kestrel plugin URIs, such as one from an older manual installation, are reported and left unchanged. `kestrel uninstall --agent opencode --apply` removes only the managed URI. To add the entry manually, use the Python interpreter containing Kestrel to obtain the URI:
 
 ```sh
 python -c 'from pathlib import Path; import kestrel; print((Path(kestrel.__file__).parent / "integrations/opencode.ts").resolve().as_uri())'
 ```
 
-Set `KESTREL_PYTHON` to that interpreter's absolute path and `KESTREL_PROJECT` to the approved manifest's resolved absolute path in the environment launching `opencode` or `opencode acp`. Start from the approved project. Do not pass `--pure` when auditing writes because it disables plugins. Remove the plugin entry to disable monitoring; saved findings remain in existing sessions. Kestrel does not manage OpenCode settings.
+Set `KESTREL_PYTHON` to that interpreter's absolute path and `KESTREL_PROJECT` to the approved manifest's resolved absolute path in the environment launching `opencode` or `opencode acp`. Start from the approved project. Do not pass `--pure` when auditing writes because it disables plugins. Remove the plugin entry to disable monitoring; saved findings remain in existing sessions.
 
 The plugin audits completed native `write` calls only when the input and completed paths agree within the approved project. It stores the audit in the completed tool's metadata. It leaves tool output text unchanged unless you launch with `KESTREL_ADVISORY=1`. Record-only delivery through the real harness has not been revalidated; use offline import and `kestrel audit` if that boundary is required. For an older manual installation, replace the plugin URI and interpreter with the updated versions or remove the plugin before passive use. Run `kestrel audit` for shell writes and other changes outside the monitored tool.
 
