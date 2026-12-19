@@ -623,3 +623,42 @@ The Python API uses `run_pipeline_stage(..., resume_state=Path(...), continuatio
 with a fresh `KosmosAgentUnderTest` configured for the receipt's deployment and optional
 local `timeout_s`. For offline finalization, pass `finalize_state=Path(...)` and omit
 `executor`.
+
+### Turn attribution and late replica reads
+
+Every `kestrel.usage_snapshot/v1` record carries `turn`, with `turn.boundary` set to
+`first_turn`, `fixed_round`, `whole_session`, or `unknown` and `turn.turn_index` (zero-based,
+required for `fixed_round`), so a consumer can divide cost or time by a per-turn unit only when
+the boundary matches that unit. The default is `unknown`, which collectors leave in place unless
+they recorded the boundary, and Kestrel never infers it from totals or timestamps. `UsageStore` in
+`kestrel.api.usage` returns `turn` beside `execution_id`; snapshots stored before this field
+existed load as `unknown`.
+
+A late read from the read replica is recorded as a separate `kestrel.usage_supplement/v1` record
+(`UsageSupplement`) that sits beside the original snapshot instead of replacing it. Its fields are
+`execution_id`, `source` (`replica`), `read_at`, `query_scope` (the exact `UsageQuery`, including
+`execution_type`), `presence`, `absence_evidence`, and `snapshot`. `presence` is
+`confirmed_present` when the replica returned usage events for that execution (then `snapshot`
+holds them), `confirmed_absent` only when the caller supplies `absence_evidence` that zero events
+is final, and `unverified` otherwise. `replica_supplement(collector, query)` in
+`kestrel.integrations.sql_usage` builds one from a single `SqlUsageCollector` read and returns
+`unverified` for zero events, because replica lag and unposted usage are indistinguishable to it.
+A supplement is a separately authorized read; Kestrel never reruns a session or replays a send to
+fill a usage gap.
+
+`reconcile_execution_usage(receipt, supplements, expected)` in `kestrel.usage` returns one
+`ReconciledExecution` per `execution_id` (`execution_id`, `status`, `origin`, `turn`,
+`snapshot`), so a session receipt and any number of supplements for the same execution are
+counted once, and an execution listed twice in the receipt is rejected with `ValueError`. A
+`confirmed_present` supplement replaces a receipt snapshot that is not `complete`, the latest
+confirmed supplement wins, and an `unverified` read never displaces a confirmed one or changes the
+status it covers. `status` is `reported`, `zero_reported` (the receipt reported zero tokens and
+zero cost without confirmation), `confirmed_absent`, `unresolved` (only an `unverified` read
+exists), or `missing` (no record, or a record without counts), and these statuses are the same on
+every rerun with the same inputs. `reconciled_total(entries)` sums only `reported` entries and
+lowers a `complete` total to `partial` when any entry is `zero_reported`, `unresolved`, or
+`missing`, so an endpoint that returned zero with unverified event presence never raises
+completeness. Because reconciliation keys on `execution_id` alone, `reconciled_total` returns
+`None` for more than one reported execution unless every one records `includes_children: false`,
+since a session total may already contain a child execution listed beside it. A `confirmed_absent` supplement for an execution whose receipt reports usage is a
+conflict and raises `ValueError`.

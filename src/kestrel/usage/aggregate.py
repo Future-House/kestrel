@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from kestrel.models.usage import (
     ChildOverlap,
     Completeness,
     CostAmount,
     CostKind,
+    EventPresence,
+    ExecutionUsageStatus,
+    ReconciledExecution,
     TokenCounts,
+    TurnAttribution,
     UsageSnapshot,
     UsageSource,
+    UsageSupplement,
 )
 
 
@@ -152,3 +159,90 @@ def sum_snapshots(
         cost=cost,
         notes="sum of snapshot tokens/cost; elapsed is kept only for a single snapshot",
     )
+
+
+def _receipt_status(snap: UsageSnapshot) -> ExecutionUsageStatus:
+    tokens = token_subtotal(snap.tokens)
+    usd = snap.cost.amount if snap.cost is not None else None
+    if tokens is None and usd is None:
+        return ExecutionUsageStatus.MISSING
+    if (tokens or 0) == 0 and (usd or 0) == 0:
+        return ExecutionUsageStatus.ZERO_REPORTED
+    return ExecutionUsageStatus.REPORTED
+
+
+def _latest_supplement(found: list[UsageSupplement]) -> UsageSupplement:
+    # A confirmed read is never displaced by a later unverified one.
+    confirmed = [x for x in found if x.presence != EventPresence.UNVERIFIED]
+    return max(confirmed or found, key=lambda x: datetime.fromisoformat(x.read_at))
+
+
+def reconcile_execution_usage(
+    receipt: list[UsageSnapshot],
+    supplements: list[UsageSupplement],
+    expected: list[str] = (),
+) -> list[ReconciledExecution]:
+    """One entry per execution_id across a session receipt and late replica supplements.
+
+    The receipt is never re-collected. A confirmed_present supplement replaces a receipt
+    snapshot that is not complete; an unverified supplement changes nothing it covers. Zero
+    reports and missing executions keep those statuses; only ``reported`` entries are summed.
+    """
+    by_receipt: dict[str, UsageSnapshot] = {}
+    for snap in dedupe_snapshots(receipt):
+        eid = snap.query.execution_id
+        if not eid:
+            raise ValueError("receipt snapshot has no execution_id")
+        if eid in by_receipt:
+            raise ValueError(f"execution {eid} appears more than once in the receipt")
+        by_receipt[eid] = snap
+    by_supplement: dict[str, list[UsageSupplement]] = {}
+    for x in supplements:
+        by_supplement.setdefault(x.execution_id, []).append(x)
+
+    out = []
+    for eid in dict.fromkeys([*expected, *by_receipt, *by_supplement]):
+        snap = by_receipt.get(eid)
+        status = _receipt_status(snap) if snap is not None else ExecutionUsageStatus.MISSING
+        entry = ReconciledExecution(
+            execution_id=eid,
+            status=status,
+            origin="receipt" if snap is not None else None,
+            turn=snap.turn if snap is not None else TurnAttribution(),
+            snapshot=snap,
+        )
+        late = _latest_supplement(by_supplement[eid]) if eid in by_supplement else None
+        if late is None or late.presence == EventPresence.UNVERIFIED:
+            if late is not None and snap is None:
+                entry.status = ExecutionUsageStatus.UNRESOLVED
+        elif late.presence == EventPresence.CONFIRMED_ABSENT:
+            if status == ExecutionUsageStatus.REPORTED:
+                raise ValueError(f"execution {eid}: receipt reports usage, supplement absent")
+            entry.status, entry.origin = ExecutionUsageStatus.CONFIRMED_ABSENT, "supplement"
+        elif not (
+            status == ExecutionUsageStatus.REPORTED and snap.completeness == Completeness.COMPLETE
+        ):
+            entry.status, entry.origin = ExecutionUsageStatus.REPORTED, "supplement"
+            entry.snapshot = late.snapshot
+            if snap is None:
+                entry.turn = late.snapshot.turn
+        out.append(entry)
+    return out
+
+
+def reconciled_total(entries: list[ReconciledExecution]) -> UsageSnapshot | None:
+    """Sum reported executions once each; any unresolved, zero-reported or missing one
+    keeps the total below complete.
+
+    Returns None for several executions unless each records ``includes_children=False``,
+    because a parent total may already contain a child execution listed beside it.
+    """
+    reported = [e.snapshot for e in entries if e.status == ExecutionUsageStatus.REPORTED]
+    if len(reported) > 1 and any(s.includes_children is not False for s in reported):
+        return None
+    total = sum_snapshots(reported)
+    settled = {ExecutionUsageStatus.REPORTED, ExecutionUsageStatus.CONFIRMED_ABSENT}
+    gaps = any(e.status not in settled for e in entries)
+    if total is not None and gaps and total.completeness == Completeness.COMPLETE:
+        total = total.model_copy(update={"completeness": Completeness.PARTIAL})
+    return total

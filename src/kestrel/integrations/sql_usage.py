@@ -16,12 +16,14 @@ from kestrel.models.usage import (
     Completeness,
     CostAmount,
     CostKind,
+    EventPresence,
     ModelBreakdown,
     TokenCounts,
     UsageQuery,
     UsageScope,
     UsageSnapshot,
     UsageSource,
+    UsageSupplement,
 )
 from kestrel.usage.collect import UsageCollector
 from kestrel.usage.watch import BudgetThresholds, WatchStatus, evaluate_budget
@@ -264,6 +266,25 @@ class SqlUsageCollector:
                 },
             },
         )
+
+
+def replica_supplement(collector: SqlUsageCollector, query: UsageQuery) -> UsageSupplement:
+    """Read one execution from the replica as a supplement to an earlier receipt.
+
+    Events found give ``confirmed_present``. Zero events give ``unverified``: replica lag and
+    unposted usage look the same, so this read never asserts ``confirmed_absent``.
+    """
+    snap = collector.collect(query)
+    if snap is None:
+        raise SqlUsageError("A replica supplement requires an execution UUID.")
+    present = bool(snap.extra.get("llm_event_count"))
+    return UsageSupplement(
+        execution_id=snap.query.execution_id,
+        read_at=snap.collected_at,
+        query_scope=snap.query,
+        presence=EventPresence.CONFIRMED_PRESENT if present else EventPresence.UNVERIFIED,
+        snapshot=snap if present else None,
+    )
 
 
 def poll_sql_usage(

@@ -310,3 +310,17 @@ def test_cli_queries_explicit_trace_ids_without_attributing_them(monkeypatch):
         (EXECUTION, "SESSION"),
         (CHILD, "TRAJECTORY"),
     ]
+
+
+def test_replica_supplement_confirms_events_and_never_asserts_absence():
+    from kestrel.integrations.sql_usage import replica_supplement
+    from kestrel.models.usage import EventPresence
+
+    eid = "00000000-0000-0000-0000-0000000000aa"
+    query = UsageQuery(execution_id=eid, execution_type="session")
+    found = replica_supplement(SqlUsageCollector(FakeReader(event())), query)
+    assert found.presence == EventPresence.CONFIRMED_PRESENT
+    assert found.source == "replica" and found.query_scope.execution_type == "session"
+    assert found.snapshot.tokens.input == 4 and found.read_at == found.snapshot.collected_at
+    empty = replica_supplement(SqlUsageCollector(FakeReader()), query)
+    assert empty.presence == EventPresence.UNVERIFIED and empty.snapshot is None

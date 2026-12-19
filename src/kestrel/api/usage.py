@@ -241,6 +241,7 @@ def _snapshot(snapshot: Json | None) -> Json | None:
                 "completeness",
                 "includes_children",
                 "child_overlap",
+                "turn",
                 "tokens",
                 "child_tokens",
             )

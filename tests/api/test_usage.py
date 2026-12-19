@@ -195,6 +195,7 @@ def test_bench_usage_keeps_snapshot_scopes_and_redacts_payloads(runs_dir: Path):
     reference, variant = detail["groups"][0]["results"]
     assert reference["status"] == "incomplete"
     assert reference["usage"]["elapsed_seconds"] == 2.5
+    assert reference["usage"]["turn"] == {"boundary": "unknown", "turn_index": None}
     assert reference["usage"]["cost"]["kind"] == "estimate"
     assert reference["usage"]["by_model"][0]["tokens"]["input"] == 1
     assert reference["tasks"][0]["usage"] is None
