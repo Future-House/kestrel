@@ -10,14 +10,12 @@ from kestrel.installation import discover_project, pi_extension
 from kestrel.reports.trajectory_cli import trajectory_command
 from kestrel.verification import Project, audit
 from kestrel.verification.builtins import BUILTINS, project_registry
-from kestrel.verification.first_check import app as first_check_app
 
 app = typer.Typer(help="Verify selected scientific obligations against local artifacts.")
 
 
 app.command("pi-extension")(pi_extension)
 app.command("trajectory")(trajectory_command)
-app.add_typer(first_check_app, name="first-check")
 
 
 @app.command("audit")
