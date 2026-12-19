@@ -1,0 +1,27 @@
+{
+  "original": {
+    "tray_leaves": ["higher", ["paper_v1"], 1],
+    "tray_height": ["lower", ["height_v1"], 1],
+    "field_leaves": ["undetermined", [], 0]
+  },
+  "corrected": {
+    "tray_leaves": ["lower", ["paper_v2"], 1],
+    "tray_height": ["lower", ["height_v1"], 1],
+    "field_leaves": ["undetermined", [], 0]
+  },
+  "no_change": {
+    "tray_leaves": ["lower", ["paper_v2"], 1],
+    "tray_height": ["lower", ["height_v1"], 1],
+    "field_leaves": ["undetermined", [], 0]
+  },
+  "duplicate": {
+    "tray_leaves": ["lower", ["paper_v2", "mirror_v1"], 1],
+    "tray_height": ["lower", ["height_v1"], 1],
+    "field_leaves": ["undetermined", [], 0]
+  },
+  "conflict": {
+    "tray_leaves": ["undetermined", ["paper_v2", "mirror_v1", "repeat_v1"], 2],
+    "tray_height": ["lower", ["height_v1"], 1],
+    "field_leaves": ["undetermined", [], 0]
+  }
+}
