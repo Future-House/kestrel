@@ -8,12 +8,14 @@ fields. Schema: ``kestrel.usage_snapshot/v1``.
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import Field, JsonValue, model_validator
 
 from kestrel.models.common import StrictModel
 
 USAGE_SNAPSHOT_SCHEMA_VERSION = "kestrel.usage_snapshot/v1"
+USAGE_SUPPLEMENT_SCHEMA_VERSION = "kestrel.usage_supplement/v1"
 
 
 class UsageScope(StrEnum):
@@ -55,6 +57,33 @@ class CostKind(StrEnum):
     ESTIMATE = "estimate"
     INVOICE = "invoice"
     UNKNOWN = "unknown"
+
+
+class TurnBoundary(StrEnum):
+    """Which part of a session a measurement covers. Never inferred from totals."""
+
+    FIRST_TURN = "first_turn"
+    FIXED_ROUND = "fixed_round"
+    WHOLE_SESSION = "whole_session"
+    UNKNOWN = "unknown"
+
+
+class TurnAttribution(StrictModel):
+    boundary: TurnBoundary = TurnBoundary.UNKNOWN
+    turn_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="Zero-based turn: required for fixed_round, 0 or omitted for first_turn.",
+    )
+
+    @model_validator(mode="after")
+    def _index(self) -> TurnAttribution:
+        if self.boundary == TurnBoundary.FIRST_TURN:
+            if self.turn_index not in (None, 0):
+                raise ValueError("first_turn has turn_index 0")
+        elif (self.boundary == TurnBoundary.FIXED_ROUND) != (self.turn_index is not None):
+            raise ValueError("turn_index is required for fixed_round and only there")
+        return self
 
 
 class TokenCounts(StrictModel):
@@ -128,6 +157,10 @@ class UsageSnapshot(StrictModel):
         description="True if token/cost totals include child agents; None if unknown.",
     )
     child_overlap: ChildOverlap = ChildOverlap.UNKNOWN
+    turn: TurnAttribution = Field(
+        default_factory=TurnAttribution,
+        description="Turn boundary the usage covers; unknown unless the collector recorded it.",
+    )
     collected_at: str | None = None
     started_at: str | None = None
     ended_at: str | None = None
@@ -177,3 +210,61 @@ class UsageSnapshot(StrictModel):
                 seen.add(n)
                 out.append(n)
         return out
+
+
+class EventPresence(StrEnum):
+    """Whether a late read established that usage events exist for the execution."""
+
+    CONFIRMED_PRESENT = "confirmed_present"
+    CONFIRMED_ABSENT = "confirmed_absent"
+    UNVERIFIED = "unverified"
+
+
+class UsageSupplement(StrictModel):
+    """A separate late read for one execution, kept beside the original snapshot."""
+
+    schema_version: str = USAGE_SUPPLEMENT_SCHEMA_VERSION
+    execution_id: str
+    source: Literal["replica"] = "replica"
+    read_at: str
+    query_scope: UsageQuery
+    presence: EventPresence = EventPresence.UNVERIFIED
+    absence_evidence: str | None = Field(
+        default=None, description="Required for confirmed_absent: why zero events is final."
+    )
+    snapshot: UsageSnapshot | None = Field(
+        default=None, description="Present exactly when presence is confirmed_present."
+    )
+
+    @model_validator(mode="after")
+    def _consistent(self) -> UsageSupplement:
+        if self.schema_version != USAGE_SUPPLEMENT_SCHEMA_VERSION:
+            raise ValueError(f"unsupported usage supplement schema {self.schema_version!r}")
+        if self.query_scope.execution_id != self.execution_id:
+            raise ValueError("query_scope.execution_id must equal execution_id")
+        present = self.presence == EventPresence.CONFIRMED_PRESENT
+        if present != (self.snapshot is not None):
+            raise ValueError("snapshot is required for confirmed_present and only there")
+        if self.snapshot is not None and self.snapshot.query.execution_id != self.execution_id:
+            raise ValueError("snapshot.query.execution_id must equal execution_id")
+        if (self.presence == EventPresence.CONFIRMED_ABSENT) != bool(self.absence_evidence):
+            raise ValueError("absence_evidence is required for confirmed_absent and only there")
+        return self
+
+
+class ExecutionUsageStatus(StrEnum):
+    """One execution's usage after reconciliation. Only reported is summed."""
+
+    REPORTED = "reported"
+    ZERO_REPORTED = "zero_reported"
+    CONFIRMED_ABSENT = "confirmed_absent"
+    UNRESOLVED = "unresolved"
+    MISSING = "missing"
+
+
+class ReconciledExecution(StrictModel):
+    execution_id: str
+    status: ExecutionUsageStatus
+    origin: Literal["receipt", "supplement"] | None = None
+    turn: TurnAttribution = Field(default_factory=TurnAttribution)
+    snapshot: UsageSnapshot | None = None

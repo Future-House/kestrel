@@ -17,6 +17,8 @@ from kestrel.usage.aggregate import (
     add_token_counts,
     combine_parent_and_child,
     dedupe_snapshots,
+    reconcile_execution_usage,
+    reconciled_total,
     sum_snapshots,
     token_subtotal,
 )
@@ -78,6 +80,8 @@ __all__ = [
     "evaluate_budget",
     "iter_execution_rows",
     "join_spans_to_usage",
+    "reconcile_execution_usage",
+    "reconciled_total",
     "resolve_aut_usd_cap",
     "sum_snapshots",
     "token_subtotal",
