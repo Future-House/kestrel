@@ -1,6 +1,7 @@
 """CLI rendering for saved session reports."""
 
 import json
+import subprocess
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -8,6 +9,7 @@ from typing import Annotated
 import typer
 from pydantic import TypeAdapter, ValidationError
 
+from kestrel.integrations.git_trailers import TRAILER, commit_findings
 from kestrel.integrations.session_inputs import (
     ClaudeInput,
     CodexInput,
@@ -32,15 +34,27 @@ def findings_command(
     codex: CodexInput = False,
     gemini: GeminiInput = False,
     opencode: OpenCodeInput = False,
+    commits: Annotated[
+        str | None,
+        typer.Option(
+            help="Git revision range whose Kestrel-Session trailers link commits to findings."
+        ),
+    ] = None,
 ) -> None:
     """Review historical findings saved by Kestrel, including corrected findings."""
     try:
         selected = read_saved_sessions(
             sessions, claude=claude, codex=codex, gemini=gemini, opencode=opencode, separate=True
         )
-        findings = build_research_record(selected)["findings"]
-    except (OSError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        record = build_research_record(selected)
+        findings = record["findings"]
+        linked = commit_findings(record, Path.cwd(), commits) if commits else None
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        raise typer.BadParameter(detail.strip()) from exc
+    if linked is not None:
+        _show_commits(linked, json_output)
+        return
     if json_output:
         typer.echo(json.dumps(findings, indent=2))
     elif findings:
@@ -48,6 +62,36 @@ def findings_command(
             typer.echo(f"{finding['subject_id']}: {finding['status']} — {finding['detail']}")
     else:
         typer.echo("No recorded findings in the selected sessions. This is not a passing audit.")
+
+
+def _show_commits(commits: list[dict], json_output: bool) -> None:
+    if json_output:
+        typer.echo(json.dumps(commits, indent=2))
+        return
+    if not commits:
+        typer.echo(f"No commits in the range carry a {TRAILER} trailer.")
+        return
+    typer.echo(
+        f"{TRAILER} trailers record sessions Kestrel saw active when each commit was made. "
+        "They do not establish that a commit contains the checked bytes."
+    )
+    for commit in commits:
+        typer.echo(f"{commit['commit'][:12]} {commit['subject']}")
+        typer.echo(f"  sessions: {', '.join(commit['sessions'])}")
+        if commit["missing_sessions"]:
+            typer.echo(f"  not selected: {', '.join(commit['missing_sessions'])}")
+        if commit["open_failures"]:
+            typer.echo(
+                f"  {len(commit['open_failures'])} failed check(s) without a passing recheck "
+                "before this commit:"
+            )
+            for ref in commit["open_failures"]:
+                typer.echo(f"    {ref}")
+        if commit["unordered_findings"]:
+            typer.echo(
+                f"  {len(commit['unordered_findings'])} finding(s) lack a timestamp "
+                "and were not ordered against the commit."
+            )
 
 
 class TraceRole(StrEnum):

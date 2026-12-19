@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -36,6 +37,22 @@ class Agent(StrEnum):
 
 AgentOption = Annotated[Agent, typer.Option(help="Agent to configure.")]
 ApplyOption = Annotated[bool, typer.Option(help="Authorize the displayed configuration change.")]
+TrailersOption = Annotated[
+    bool,
+    typer.Option(
+        help="Manage the git hook that adds Kestrel-Session trailers for recently active sessions."
+    ),
+]
+
+
+def _commit_trailers(action: str, *, apply: bool = False) -> None:
+    from kestrel.integrations.git_trailers import manage
+
+    try:
+        for line in manage(action, Path.cwd(), apply=apply):
+            typer.echo(line)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        _abort(error)
 
 
 def pi_extension() -> None:
@@ -415,8 +432,14 @@ def init(
     draft_protocol: Annotated[
         bool, typer.Option(help="Ask Claude Code to draft a protocol before starting research.")
     ] = False,
+    commit_trailers: TrailersOption = False,
 ) -> None:
     """Preview or install the selected agent's adapter."""
+    if commit_trailers:
+        if project or advisory or draft_protocol:
+            _abort(ValueError("--commit-trailers is a separate repository setup step."))
+        _commit_trailers("install", apply=apply)
+        return
     if draft_protocol and (agent != Agent.claude or project or advisory):
         _abort(ValueError("--draft-protocol is a separate Claude Code setup mode."))
     if advisory and agent == Agent.pi:
@@ -480,8 +503,11 @@ def init(
 
 
 @app.command()
-def status(agent: AgentOption = Agent.pi) -> None:
+def status(agent: AgentOption = Agent.pi, commit_trailers: TrailersOption = False) -> None:
     """Report adapter installation, executable paths, and the nearest verification manifest."""
+    if commit_trailers:
+        _commit_trailers("status")
+        return
     if agent != Agent.pi:
         label = _HARNESS_LABELS[agent]
         executable = shutil.which(_EXECUTABLES[agent])
@@ -526,8 +552,15 @@ def status(agent: AgentOption = Agent.pi) -> None:
 
 
 @app.command()
-def uninstall(agent: AgentOption = Agent.pi, apply: ApplyOption = False) -> None:
+def uninstall(
+    agent: AgentOption = Agent.pi,
+    apply: ApplyOption = False,
+    commit_trailers: TrailersOption = False,
+) -> None:
     """Preview or remove the unmodified managed adapter."""
+    if commit_trailers:
+        _commit_trailers("remove", apply=apply)
+        return
     try:
         if agent != Agent.pi:
             manifest = discover_project(Path.cwd())
