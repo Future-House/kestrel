@@ -91,6 +91,8 @@ Once the hook is installed, each delivery to a Claude Code, Codex, Gemini CLI, o
 
 `findings --commits` reads trailers from the given revision range and links each tagged commit to the selected sessions. A failure counts as open at a commit when the latest finding for the same protocol, subject, and requirement in that session failed and was recorded at or before the committer date. Findings without a timestamp are listed separately as unordered. Sessions named in a trailer but not supplied on the command line are reported as not selected. A trailer is an association that Kestrel recorded while the session was active. It does not establish that the commit contains the bytes a check examined.
 
+To ask an agent why an artifact or commit looks the way it does, give it the bundled [`provenance-explanation` skill](../src/kestrel/skills/provenance_explanation/SKILL.md). It works read-only from trailers, `research.json`, and review coverage files, and it checks every recorded hash against the current file before citing a finding.
+
 ### Draft a protocol at Claude Code startup
 
 Run `kestrel init --agent claude-code --draft-protocol --apply` from the study
