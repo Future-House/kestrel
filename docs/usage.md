@@ -77,6 +77,20 @@ Complete totals require explicit token counts for all captured assistant message
 
 The reader covers all branches saved in a Pi v3 file. By default, even `--private` includes paths, findings, and recorded model and tool labels without copying raw messages or tool payloads. Observations link to source line numbers and digests, and the source-prefix digest covers complete lines only. Re-run after an unterminated final line finishes; a malformed complete line is rejected. Aggregate outputs omit individual findings, but fingerprints and small counts can still identify a session. Review any export before sharing.
 
+### Link commits to captured sessions
+
+```sh
+kestrel init --commit-trailers            # preview
+kestrel init --commit-trailers --apply
+kestrel findings --claude /path/to/session.jsonl --commits main..HEAD
+```
+
+Run `init --commit-trailers` inside the study repository. It installs a `prepare-commit-msg` hook in the directory Git uses, including one set by `core.hooksPath`. An existing hook is moved to `prepare-commit-msg.kestrel-previous` and runs first. A failure in that hook still stops the commit, while Kestrel's own step always exits successfully. Kestrel refuses to change a hook file that is tracked by Git. `kestrel status --commit-trailers` reports the hook. `kestrel uninstall --commit-trailers --apply` restores the previous hook and deletes the session markers. Trailers already in history remain.
+
+Once the hook is installed, each delivery to a Claude Code, Codex, Gemini CLI, or OpenCode command hook records its session ID under `$(git rev-parse --git-path kestrel/sessions)`. The Pi extension does not record session markers. The commit hook adds one `Kestrel-Session: <session id>` trailer for each session recorded in the last 12 hours, so concurrent sessions each get a trailer.
+
+`findings --commits` reads trailers from the given revision range and links each tagged commit to the selected sessions. A failure counts as open at a commit when the latest finding for the same protocol, subject, and requirement in that session failed and was recorded at or before the committer date. Findings without a timestamp are listed separately as unordered. Sessions named in a trailer but not supplied on the command line are reported as not selected. A trailer is an association that Kestrel recorded while the session was active. It does not establish that the commit contains the bytes a check examined.
+
 ### Draft a protocol at Claude Code startup
 
 Run `kestrel init --agent claude-code --draft-protocol --apply` from the study
