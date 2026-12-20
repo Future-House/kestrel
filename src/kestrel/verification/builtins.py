@@ -11,6 +11,7 @@ from typing import Annotated
 from pydantic import Field
 
 from kestrel.models.common import StrictModel
+from kestrel.models.scoped_evidence import ScopedProposal
 from kestrel.verification import Result, Span, Status, Text, Verifier
 from kestrel.verification.scientific import SCIENTIFIC
 
@@ -21,6 +22,14 @@ ASCII_ID_RULE = "matching after removing ASCII hyphens and uppercasing ASCII let
 
 class Quotation(StrictModel):
     quote: Text
+
+
+def _scoped_proposal(inputs: Mapping[str, bytes]) -> Result:
+    try:
+        ScopedProposal.model_validate_json(inputs["proposal"])
+    except ValueError:
+        return Result(status=Status.FAILED, detail="Proposal does not match the scoped schema.")
+    return Result(status=Status.PASSED, detail="Proposal matches the scoped schema.")
 
 
 class Cohorts(StrictModel):
@@ -143,6 +152,9 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
             ("inventory", "splits"),
             "Covers exact IDs in the supplied inventory CSV and split JSON only.",
             _inventory_split,
+        ),
+        "scoped_proposal/v1": Verifier(
+            "deterministic", ("proposal",), "Validates proposal structure only.", _scoped_proposal,
         ),
         "split_disjoint/v1": Verifier(
             "deterministic",

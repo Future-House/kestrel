@@ -617,6 +617,48 @@ function HandoffIndex() {
   );
 }
 
+function ScopedDecisionDetails({decision}: {
+  decision: NonNullable<(typeof deliveries)[number]["scoped_decision"]>;
+}) {
+  const {disposition, reason, request, assessment, audit} = decision;
+  const outcome = {accepted: "Accepted for downstream use", review_required: "Review required",
+    failed: "Submission failed"}[disposition];
+  const scopedReasons: Record<string, string> = {
+    applicable_supporting_evidence: "Applicable evidence supports the claim.",
+    applicable_conflicting_evidence: "Applicable evidence conflicts with the claim.",
+    only_out_of_scope_evidence: "Relevant evidence comes from outside the declared context.",
+    no_active_relevant_evidence: "The selected snapshot contains no relevant evidence.",
+  };
+  const proposal = request?.proposal;
+  return <div className="submission-check">
+    <h5>{outcome}</h5>
+    <p>{scopedReasons[reason] ?? reason}</p>
+    <p>Proposed artifact <code>{decision.artifact_sha256}</code></p>
+    {proposal && <p>{proposal.claim.id} reports {proposal.claim.outcome} as {proposal.value}
+      {" "}in {proposal.claim.context}.</p>}
+    {request && <p>{request.settings.system}
+      {request.settings.perturbation && <> under {request.settings.perturbation}</>}
+      {request.settings.control && <> compared with {request.settings.control}</>}.</p>}
+    {assessment && <p>{assessment.engine} found {Object.keys(assessment.supporting_groups).length}
+      {" "}supporting and {Object.keys(assessment.conflicting_groups).length} conflicting independent groups.</p>}
+    {request?.evidence.map(item => {
+      const check = audit?.findings.find(finding => finding.subject_id === item.id);
+      const supports = Object.values(assessment?.supporting_groups ?? {}).some(ids => ids.includes(item.id));
+      const conflicts = Object.values(assessment?.conflicting_groups ?? {}).some(ids => ids.includes(item.id));
+      const relation = supports ? "Supports" : conflicts ? "Conflicts" :
+        assessment?.excluded.includes(item.id) ? "Excluded from assessment" : "Assessment unavailable";
+      return <details key={item.id}>
+        <summary>{item.id} — {relation}</summary>
+        <p>{item.outcome} reported as {item.value} in {item.context}. Group {item.group}.</p>
+        {item.attributed_to && <p>Interpretation by {item.attributed_to}</p>}
+        <p>{item.source.uri} <code>{item.source.sha256}</code> at byte {item.start}</p>
+        <blockquote>{item.quote}</blockquote>
+        {check && <p>{check.detail}</p>}
+      </details>;
+    })}
+  </div>;
+}
+
 function SubmissionIndex() {
   if (!index.submissions.length && !deliveries.length) return null;
   return (
@@ -629,6 +671,7 @@ function SubmissionIndex() {
         <CardContent>
           <h4>{delivery.artifact}</h4>
           <p>Receipt recorded <time>{delivery.recorded_at}</time></p>
+          {delivery.scoped_decision && <ScopedDecisionDetails decision={delivery.scoped_decision} />}
           <SubmissionEvidence result={versions.deliveries[i]} />
         </CardContent>
       </Card>)}

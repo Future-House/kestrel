@@ -7,12 +7,14 @@ from magpie import (
     Relation,
     analyze_revision_impact,
     context,
-    evidence,
     hypothesis,
     independent_evidence_lines,
-    provenance,
 )
 from receipt import DIRECTIONS
+
+from kestrel.integrations.magpie import add_observation
+from kestrel.models.evidence import EvidenceRef
+from kestrel.models.scoped_evidence import SourceAssertion
 
 direction_observed = Relation("direction_observed")
 direction_reported = Relation("direction_reported")
@@ -41,21 +43,15 @@ def compile_model(active, dossier, review, versions):
 
     for source_id in active:
         item = review["observations"][source_id]
-        model.add_evidence(
-            evidence(
-                source_id,
-                cite=source_id,
-                context=item["context"],
-                assay=item["outcome"],
-                observes=direction_observed(item["outcome"], item["direction"]),
-                source_group=item["group"],
-                study_design={"intervention": "interventional"}[item["study_design"]],
-                provenance=provenance(
-                    quote=dossier["sources"][source_id]["text"],
-                    artifact_ref=f"{source_id}.txt",
-                    content_hash=versions[source_id],
-                ),
-            )
+        add_observation(
+            model, direction_observed,
+            SourceAssertion(
+                id=source_id,
+                source=EvidenceRef(uri=f"{source_id}.txt", sha256=versions[source_id]),
+                context=item["context"], outcome=item["outcome"], value=item["direction"],
+                group=item["group"], quote=dossier["sources"][source_id]["text"], start=0,
+            ),
+            study_design={"intervention": "interventional"}[item["study_design"]],
         )
     return model.build()
 

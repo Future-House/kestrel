@@ -324,6 +324,12 @@ def _compliance(
         [*versions["submissions"], *versions["deliveries"]],
         strict=True,
     ):
+        if (
+            isinstance(item, SubmissionReceipt)
+            and item.scoped_decision is not None
+            and item.scoped_decision.disposition != "accepted"
+        ):
+            continue
         if item.check is None:
             continue
         audit = _audit_for(item.check, links, receipt)
@@ -564,6 +570,10 @@ def write_review(
                 raise ValueError(
                     "Submission receipt does not identify an available completion finding."
                 )
+        config = receipt.project.scoped_handoff if receipt and receipt.project else None
+        is_scoped = config is not None and config.artifact == delivery.artifact
+        if is_scoped != (delivery.scoped_decision is not None):
+            raise ValueError("Submission receipt does not match the run's scoped handoff policy.")
         deliveries.append(delivery)
 
     known = available | children.keys()

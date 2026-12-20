@@ -137,7 +137,18 @@ export type Payload = {
     submissions: SubmissionVersion[];
     deliveries: SubmissionVersion[];
   };
-  deliveries: {artifact: string; recorded_at: string}[];
+  deliveries: {artifact: string; recorded_at: string; scoped_decision?: {
+    disposition: "accepted" | "review_required" | "failed"; reason: string; artifact_sha256: string;
+    request?: {settings: {system: string; perturbation?: string; control?: string};
+      proposal: {claim: {id: string; context: string; outcome: string}; value: string};
+      evidence: {id: string; source: {uri: string; sha256: string}; context: string;
+        outcome: string; value: string; group: string; quote: string; start: number;
+        attributed_to?: string | null}[]} | null;
+    audit?: {findings: AuditFinding[]} | null;
+    assessment?: {engine: string; status: string; reason: string;
+      supporting_groups: Record<string, string[]>;
+      conflicting_groups: Record<string, string[]>; excluded: string[]} | null;
+  } | null}[];
   follow_ups: {findings: AuditFinding[]}[];
   compliance: {
     passed: number; failed: number; unresolved: number; applicable: number;

@@ -9,6 +9,13 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from kestrel.models.evidence import EvidenceRef
+from kestrel.models.scoped_evidence import (
+    ClaimScope,
+    ObservationSettings,
+    ScopedHandoff,
+    ScopedProposal,
+    SourceAssertion,
+)
 from kestrel.verification import Project, Requirement, Status, Subject, audit
 from kestrel.verification.builtins import BUILTINS
 from kestrel.verification.protocols import evidence_protocol
@@ -68,6 +75,46 @@ def stage_sources(root, sources):
         protocol=protocol,
         subjects=subjects,
     )
+
+
+def stage_handoff(root, dossier, review, snapshot, claim_id, value):
+    """Prepare the approved-input proposal and verification project for one cress handoff."""
+    root.mkdir()
+    active = {key: dossier["sources"][key] for key in dossier["snapshots"][snapshot]}
+    project = stage_sources(root, active)
+    claim = review["conclusions"][claim_id]
+    scope = ClaimScope(id=claim_id, context=claim["context"], outcome=claim["outcome"])
+    artifact = "proposal.json"
+    project.outputs = [artifact]
+    project.scoped_handoff = ScopedHandoff(
+        artifact=artifact, claim=scope,
+        settings=ObservationSettings(
+            system="NCBITaxon:33125", perturbation="blue shade", control="clear covers",
+        ),
+        evidence=[
+            SourceAssertion(
+                id=key,
+                source=EvidenceRef(uri=f"{key}.txt", sha256=digest(item["text"].encode())),
+                context=review["observations"][key]["context"],
+                outcome=review["observations"][key]["outcome"],
+                value=review["observations"][key]["direction"],
+                group=review["observations"][key]["group"],
+                quote=item["text"], start=0, attributed_to=review["reviewer"],
+            )
+            for key, item in active.items()
+        ],
+    )
+    project.subjects.append(Subject(
+        id=claim_id, kind="proposal", evidence={"proposal": artifact},
+    ))
+    project.protocol.requirements.append(Requirement(
+        id="proposal-structure", applies_to="proposal", verifier="scoped_proposal/v1",
+        obligation="The handoff must contain a typed scoped proposal.",
+    ))
+    (root / artifact).write_text(ScopedProposal(claim=scope, value=value).model_dump_json())
+    project_path = root / "kestrel.verify.json"
+    project_path.write_text(project.model_dump_json(indent=2))
+    return project_path
 
 
 def verified_sources(project, root):
@@ -206,6 +253,7 @@ def make_receipt(dossier, review, *, use_magpie=False, audit_dir=None, timings=N
             review_and_reasoning_seconds=perf_counter() - audit_finished - encoding_seconds,
         )
     return {
+        "schema_version": "kestrel.cress_revision_receipt/v1",
         "dossier_id": dossier["id"],
         "method": "magpie_typed_evidence" if use_magpie else "native_rules",
         "recorded_sources": {
@@ -232,7 +280,17 @@ def main():
         "--audit-dir", type=Path, help="Export an audit project to a new directory."
     )
     parser.add_argument("--timing-file", type=Path, help="Write separate runtime measurements.")
+    parser.add_argument("--stage-handoff", type=Path, help="Prepare a new handoff workspace.")
+    parser.add_argument("--snapshot", default="original")
+    parser.add_argument("--claim", default="tray_leaves")
+    parser.add_argument("--value", default="higher", choices=DIRECTIONS)
     args = parser.parse_args()
+    if args.stage_handoff is not None:
+        print(stage_handoff(
+            args.stage_handoff, load("dossier.json"), load("review.json"),
+            args.snapshot, args.claim, args.value,
+        ))
+        return
     timings = {}
     result = make_receipt(
         load("dossier.json"),
