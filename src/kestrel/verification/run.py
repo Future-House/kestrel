@@ -21,10 +21,13 @@ from kestrel.verification import (
     Audit,
     Disposition,
     Project,
+    Status,
     Verdict,
+    _capture,
     audit,
 )
 from kestrel.verification.builtins import BUILTINS
+from kestrel.verification.scoped_gate import ScopedDecision, decide
 
 app = typer.Typer(help="Start and review protocol-scoped Pi runs.", no_args_is_help=True)
 Manifest = Annotated[Path, typer.Option(help="Project manifest, at the root of the Pi workspace.")]
@@ -96,11 +99,22 @@ class SubmissionReceipt(StrictModel):
     run_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     protocol_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     recorded_at: datetime
+    scoped_decision: ScopedDecision | None = None
 
     @model_validator(mode="after")
     def validate_check_record(self):
         if isinstance(self.check, Check) != (self.check_record_sha256 is not None):
             raise ValueError("A Pi check requires its record fingerprint.")
+        decision = self.scoped_decision
+        if decision is not None:
+            if decision.artifact_sha256 != "sha256:" + self.sha256:
+                raise ValueError("Scoped decision does not identify the delivered artifact.")
+            if decision.disposition == "accepted" and (
+                decision.request is None
+                or decision.assessment is None
+                or decision.assessment.status != "supported"
+            ):
+                raise ValueError("An accepted submission requires a bound support assessment.")
         return self
 
 
@@ -482,6 +496,14 @@ def disposition(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _current_project(path: Path, receipt: Run) -> bool:
+    try:
+        current, version = project_version(path)
+    except (OSError, ValueError):
+        return False
+    return current == receipt.project and version == receipt.protocol
+
+
 def _write_new_receipt(out: Path, contents: str) -> None:
     with NamedTemporaryFile(mode="w", dir=out.parent, encoding="utf-8") as stream:
         stream.write(contents + "\n")
@@ -507,7 +529,7 @@ def submit(
         str | None, typer.Option(help="SHA-256 of the run receipt containing the completion audit.")
     ] = None,
 ) -> None:
-    """Record exact delivered bytes and designate a retained Kestrel check."""
+    """Record delivered bytes and apply any approved scoped acceptance check."""
     from kestrel.integrations.pi_session import read_pi_session
 
     try:
@@ -551,9 +573,19 @@ def submit(
         if checked_digest is None:
             raise ValueError("The designated check must capture one version of the artifact.")
 
+        config = receipt.project.scoped_handoff if receipt.project else None
+        scoped = config is not None and path.as_posix() == config.artifact
+        if scoped and out.exists():
+            raise ValueError("Submission receipt already exists. Select a new receipt for a retry.")
         with delivered.open("rb") as stream:
             before = os.fstat(stream.fileno())
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if scoped:
+                raw = stream.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise ValueError("Scoped proposal exceeds one MiB.")
+                digest = hashlib.sha256(raw).hexdigest()
+            else:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
             after = os.fstat(stream.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size,
@@ -561,6 +593,42 @@ def submit(
             after.st_ctime_ns,
         ):
             raise ValueError("Delivered file changed while its fingerprint was being captured.")
+        decision = None
+        if scoped:
+            assert config is not None
+            failure = None
+            completion_report = completion_audit(receipt)
+            if (
+                receipt.mode != Mode.CONFIRM or receipt.exit_code != 0
+                or receipt.approval is None or receipt.approval.protocol != receipt.protocol
+                or receipt.project_drift_at_exit
+                or completion_report is None
+                or completion_report.protocol_sha256 != receipt.protocol.protocol_sha256
+                or any(row.status != Status.PASSED for row in completion_report.findings
+                       if row.requirement.level == "required")
+                or audit.findings[finding].status != Status.PASSED
+            ):
+                failure = "The approved confirmation and designated required checks must pass."
+            elif digest != checked_digest:
+                failure = "Delivered artifact differs from the version captured by the check."
+            elif not _current_project(project, receipt):
+                failure = "The approved project or evidence selection changed since confirmation."
+            decision = decide(
+                config, project.parent, raw, receipt.protocol.project_sha256,
+                prerequisite_failure=failure,
+            )
+            if decision.disposition == "accepted":
+                # Recheck the mutable delivery and project before publishing the decision.
+                current, _ = _capture(delivered.parent, delivered.name)
+                changed = current.sha256 != digest or not _current_project(project, receipt)
+                for item in config.evidence:
+                    source, _ = _capture(project.parent.resolve(), item.source.uri)
+                    changed |= source.sha256 != item.source.sha256[7:]
+                if changed:
+                    decision = decision.model_copy(update={
+                        "disposition": "failed",
+                        "reason": "The delivery, project, or evidence changed during assessment.",
+                    })
         submission = SubmissionReceipt(
             artifact=str(path),
             sha256=digest,
@@ -569,9 +637,21 @@ def submit(
             run_sha256=run_sha256,
             protocol_sha256=receipt.protocol.protocol_sha256,
             recorded_at=datetime.now(UTC),
+            scoped_decision=decision,
         )
-        _write_new_receipt(out, submission.model_dump_json(indent=2, exclude_none=True))
-        typer.echo(f"Submission receipt recorded for {path} at {out}.")
+        contents = (
+            submission.model_dump_json(indent=2, exclude_none=True)
+            if decision is None
+            else submission.model_dump_json(indent=2)
+        )
+        _write_new_receipt(out, contents)
+        if decision is not None:
+            typer.echo(f"Submission {decision.disposition.replace('_', ' ')} at {out}.")
+            if decision.disposition != "accepted":
+                typer.echo(decision.reason, err=True)
+                raise typer.Exit(1)
+        else:
+            typer.echo(f"Submission receipt recorded for {path} at {out}.")
         if digest != checked_digest:
             typer.echo("Submitted version differs from checked version.", err=True)
     except (OSError, ValueError) as exc:

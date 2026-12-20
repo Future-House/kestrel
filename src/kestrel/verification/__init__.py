@@ -17,6 +17,7 @@ from typing import Annotated, Literal
 from pydantic import Field, FiniteFloat, model_validator
 
 from kestrel.models.common import StrictModel
+from kestrel.models.scoped_evidence import ScopedHandoff
 
 Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
 _MAX_EVIDENCE_BYTES = 1_048_576
@@ -132,12 +133,16 @@ class Project(StrictModel):
         description="Workspace-relative scientific deliverables declared before confirmation.",
     )
 
+    scoped_handoff: ScopedHandoff | None = None
+
     @model_validator(mode="after")
     def consistent_scope(self) -> Project:
         if len({s.id for s in self.subjects}) != len(self.subjects):
             raise ValueError("subject IDs must be unique")
         if {s.kind for s in self.subjects} != {r.applies_to for r in self.protocol.requirements}:
             raise ValueError("subject kinds must match the kinds named by requirements")
+        if self.scoped_handoff and self.scoped_handoff.artifact not in (self.outputs or []):
+            raise ValueError("The scoped handoff must name a declared project output.")
         return self
 
 
