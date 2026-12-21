@@ -15,6 +15,7 @@ from kestrel.models.scoped_evidence import ScopedProposal
 from kestrel.verification import Result, Span, Status, Text, Verifier
 from kestrel.verification.design import BATCH_CONFOUNDING
 from kestrel.verification.scientific import SCIENTIFIC
+from kestrel.verification.subset import SUBSET_FRACTION
 from kestrel.verification.tabular import CSV_ROW_COUNT, ROW_COUNT_ID
 
 _ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "-")
@@ -137,6 +138,7 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
     {
         **SCIENTIFIC,
         "batch_confounding/v1": BATCH_CONFOUNDING,
+        "subset_fraction/v1": SUBSET_FRACTION,
         ROW_COUNT_ID: CSV_ROW_COUNT,
         "exact_quote/v1": Verifier(
             "deterministic",

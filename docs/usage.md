@@ -33,6 +33,21 @@ The rule tests one declared factor. It does not judge other batch effects, ident
 unknown assignments, or scan arbitrary prose for scientific errors. Run the audit
 on the frozen report and evidence at submission to leave exploratory drafts alone.
 
+## Check a reported subset denominator
+
+Use `subset_fraction/v1` at handoff with a UTF-8 methods `report` and a trusted
+JSON `projection`. The projection supplies `labels` such as `modeled repeat
+keys`, plus `numerator` and `denominator`, each with `count` and `sha256`.
+Generate each count with `kestrel.verification.subset.project_subset_count`
+from the frozen CSV, its unique key column, and a regular expression describing
+the intended subset. This binds the counts to the examined versions even when
+the tables exceed the normal audit file-size limit.
+
+The rule checks explicit statements such as “73 of 1,169 modeled repeat keys.”
+It highlights a mismatch and reports the reproduced counts. The observer selects
+the intended cohort and tables. Reports without a recognized fraction receive
+`not_applicable`.
+
 ## Check a tabular handoff
 
 Run the following commands from the Kestrel checkout to check the local Python stage at handoff.
