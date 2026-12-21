@@ -14,6 +14,58 @@ Change the example quotation's count from `32` to `33` for a failed finding. Rem
 
 In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
+## Check a tabular handoff
+
+Run the following commands from the Kestrel checkout to check the local Python stage at handoff.
+[Table-profile example](../examples/pipelines/table-profile)
+
+```sh
+run_dir=$(mktemp -d)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=examples/pipelines/table-profile/files/scripts \
+  kestrel pipeline run-stage examples/pipelines/table-profile profile-table \
+    --executor python:table_workflow:profile_stage --output-dir "$run_dir" \
+    --csv-row-count measurements.csv column_profile.json
+
+kestrel run review "$run_dir/review.html" \
+  --stage-run "$run_dir/profile-table/log/stage_run.json"
+```
+
+`--csv-row-count INPUT OUTPUT` selects a named stage input and a declared output.
+The check runs at handoff and records a finding in `stage_run.json` alongside
+the executor identity, execution ID, and input and output checksums. The
+output is checked from the frozen handoff. Use a fresh stage log directory
+for each attempt so earlier output cannot be attributed to a new execution.
+Repeat `--stage-run` in the review command to see the original and repaired runs together.
+
+`csv_row_count/v1` independently counts data records in a rectangular UTF-8 CSV
+with a unique, nonempty header. Empty lines are skipped and quoted multiline
+fields count as one record. A JSON profile must report `n_rows` as a nonnegative
+integer. The comparison uses exact equality in rows. Missing or unsupported
+evidence leaves the result `unverified`. Unavailable evidence, including a
+version that changed since runner capture, produces `error`. A verified
+mismatch produces `failed` without affecting the stage exit status. Add
+`--advisory` to print repair advice to stderr for an agent invoking the command.
+
+The check trusts the local runner and its retained receipts. It records the
+input supplied to the stage and the output frozen at handoff. It cannot
+establish what the executor read, attribute how a number was produced, or
+follow arbitrary analysis or sensitivity variants. A passing count covers
+the selected table and profile, and exploratory work needs no analysis plan.
+Keep the receipt and assessed files together to retain their exact versions.
+Standalone audits can also use `csv_row_count/v1` with `table` and `profile`
+roles. In that mode, a pass establishes correspondence between the two
+supplied artifacts.
+
+The check supports independent computational reproduction and leaves exploratory
+work available without preregistration. [TOP 2025](https://www.cos.io/initiatives/top-guidelines),
+[COS preregistration guidance](https://www.cos.io/initiatives/prereg)
+
+Interpreting statistical tests requires full reporting. This runner cannot assess that coverage.
+[ASA statement on p-values](https://www.amstat.org/asa/files/pdfs/P-ValueStatement.pdf)
+
+Findings describe observable discrepancies. Misconduct determinations require additional evidence.
+[ORI federal policy](https://ori.hhs.gov/federal-research-misconduct-policy)
+
 ## Record Pi activity
 
 With Pi 1.8 and `kestrel` on the same `PATH`, run `kestrel init --project` in the study directory to preview approval, then repeat with `--apply` and restart Pi. Managed approval follows the manifest's absolute path, not its contents, and requires Pi project trust. Installing without `--project` grants no manifest approvals. To select a project for one session without installing, use `pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json`. The explicit flag or `KESTREL_PROJECT` overrides managed discovery.

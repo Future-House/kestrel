@@ -437,6 +437,7 @@ function CheckEvidence({id, finding}: {id: string; finding: AuditFinding}) {
         key: role,
         cells: [statusName(role), item.path ?
           <>{item.path}{item.state !== "read" && <> ({statusName(item.state)})</>}
+            {item.sha256 && <small className="block">SHA-256 {item.sha256}</small>}
             {item.detail && <small className="block">{item.detail}</small>}
             {views[role] && <small className="block">{viewNames[views[role]]}</small>}</> :
           statusName(item.state)],
@@ -470,10 +471,11 @@ function ReviewCoverage() {
 function FollowUpChecks() {
   if (!followUpChecks.size) return null;
   return (
-    <Disclosure title="Follow-up checks" defaultOpen>
-      <EvidenceTable headings={["Check added after the run", "Result"]} rows={[...followUpChecks].map(([ref, finding]) => ({
+    <Disclosure title="Additional checks" defaultOpen>
+      <EvidenceTable headings={["Check and subject", "Result"]} rows={[...followUpChecks].map(([ref, finding]) => ({
         key: ref,
-        cells: [<a href={hrefFor(ref)}>{finding.requirement.obligation}</a>,
+        cells: [<><a href={hrefFor(ref)}>{finding.requirement.obligation}</a>
+          <small className="block">{finding.subject_id}</small></>,
           <span className={finding.status}>{statusName(finding.status)}</span>],
       }))} />
     </Disclosure>
@@ -1078,11 +1080,12 @@ function Review() {
   let title = "Selected node";
   let details: ReactNode;
   if (followUp) {
-    title = "Follow-up check";
+    title = followUp.requirement.id;
     details = <>
       <p><FindingOutcome finding={followUp} /></p>
       <p>{followUp.requirement.obligation}</p>
       <p>{followUp.detail}</p>
+      {followUp.next_action && <p>{followUp.next_action}</p>}
       <CheckedSpans finding={followUp} />
       <MetricComparison finding={followUp} />
       <CheckEvidence id={ref} finding={followUp} />

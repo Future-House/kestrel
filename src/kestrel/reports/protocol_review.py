@@ -478,6 +478,7 @@ def write_review(
     label: str | None = None,
     submissions: list[Path] | None = None,
     follow_ups: list[Path] | None = None,
+    stage_runs: list[Path] | None = None,
     experiment: Experiment | None = None,
     coverage: Path | None = None,
 ) -> None:
@@ -493,8 +494,17 @@ def write_review(
         else:
             missing_root = True
     other_sessions = bool(claude_sessions or codex_sessions or antigravity_sessions)
-    if not paths and not run and not other_sessions and not experiment:
+    if not (paths or run or other_sessions or experiment or stage_runs):
         raise ValueError("Supply a run receipt or at least one recorded session.")
+    audits = [Audit.model_validate_json(path.read_bytes()) for path in follow_ups or []]
+    if stage_runs:
+        from kestrel.pipelines.stage_runner import StageRunRecord
+
+        for path in stage_runs:
+            stage = StageRunRecord.model_validate_json(path.read_bytes())
+            if stage.handoff_audit is None:
+                raise ValueError(f"No handoff audit recorded in {path}.")
+            audits.append(stage.handoff_audit)
     if other_sessions and (run or paths or submissions):
         raise ValueError("Other agent transcripts do not accept Pi runs, sessions, or submissions.")
     indexed = [read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths)]
@@ -638,10 +648,7 @@ def write_review(
         "versions": versions,
         "compliance": _compliance(receipt, index, links, versions, deliveries),
         "deliveries": [delivery.model_dump(mode="json") for delivery in deliveries],
-        "follow_ups": [
-            Audit.model_validate_json(path.read_bytes()).model_dump(mode="json")
-            for path in follow_ups or []
-        ],
+        "follow_ups": [report.model_dump(mode="json") for report in audits],
         "coverage": viewed
         and {
             "viewed": viewed.model_dump(mode="json")["viewed"],

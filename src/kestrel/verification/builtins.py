@@ -14,6 +14,7 @@ from kestrel.models.common import StrictModel
 from kestrel.models.scoped_evidence import ScopedProposal
 from kestrel.verification import Result, Span, Status, Text, Verifier
 from kestrel.verification.scientific import SCIENTIFIC
+from kestrel.verification.tabular import CSV_ROW_COUNT, ROW_COUNT_ID
 
 _ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "-")
 EXACT_ID_RULE = "exact matching with case and hyphens significant"
@@ -134,6 +135,7 @@ def _inventory_split(inputs: Mapping[str, bytes]) -> Result:
 BUILTINS: Mapping[str, Verifier] = MappingProxyType(
     {
         **SCIENTIFIC,
+        ROW_COUNT_ID: CSV_ROW_COUNT,
         "exact_quote/v1": Verifier(
             "deterministic",
             ("citation", "source"),

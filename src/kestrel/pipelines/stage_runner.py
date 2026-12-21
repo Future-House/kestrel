@@ -69,6 +69,8 @@ from kestrel.pipelines.package import (
 from kestrel.pipelines.stage_task import StageTask, build_stage_task
 from kestrel.stages.promote import HANDOFF_FILENAME, sha256_file
 from kestrel.usage.timing import overlay_wall_clock, wall_clock_snapshot
+from kestrel.verification import Audit
+from kestrel.verification.tabular import audit_stage_row_count
 
 STAGE_RUN_SCHEMA_VERSION = "kestrel.pipeline_stage_run/v1"
 PIPELINE_RUN_SCHEMA_VERSION = "kestrel.pipeline_run/v1"
@@ -237,6 +239,7 @@ class StageRunRecord(StrictModel):
     handoff_path: str | None = None
     handoff_sha256: str | None = None
     output_checksums: dict[str, str] = Field(default_factory=dict)
+    handoff_audit: Audit | None = None
     cost_usd: float | None = Field(default=None, ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
@@ -543,6 +546,7 @@ def run_pipeline_stage(
     finalize_state: Path | None = None,
     handoff_continuation: HandoffContinuationPolicy | None = None,
     no_follow_up: bool = False,
+    csv_row_count: tuple[str, str] | None = None,
 ) -> StageRunRecord:
     """Execute or recover one stage and write its receipt and verified handoff.
 
@@ -680,6 +684,15 @@ def run_pipeline_stage(
             f"Executor {type(resolved).__name__} does not support handoff-gated continuation"
         )
     stage_kind: StageKind = "python" if isinstance(resolved, PythonStageExecutor) else "agent"
+
+    if csv_row_count is not None:
+        table_name, profile_name = csv_row_count
+        if stage_kind != "python":
+            raise PipelineError("CSV row count capture requires a local Python stage")
+        if table_name not in stage_task.input_checksums or profile_name not in stage.produces:
+            raise PipelineError("CSV row count needs a stage input and declared output")
+        # Claim a fresh log so a stale, directly authored profile cannot stand in for execution.
+        log_dir.mkdir(parents=True, exist_ok=False)
 
     started_at = _utc_now()
     t0 = time.monotonic()
@@ -943,6 +956,17 @@ def run_pipeline_stage(
             status = "failed"
             error = str(exc)
 
+    handoff_audit = None
+    if csv_row_count is not None:
+        table_name, profile_name = csv_row_count
+        handoff_audit = audit_stage_row_count(
+            f"{manifest.pipeline_id}/{stage_id}/{rid}",
+            _stage_attachment_paths(stage_task)[table_name],
+            stage_task.input_checksums[table_name],
+            handoff_path.parent / profile_name if handoff_path is not None else None,
+            output_checksums.get(profile_name),
+        )
+
     cost_usd, inp_tok, out_tok, tot_tok = _usage_scalars(usage)
     record = StageRunRecord(
         pipeline_id=manifest.pipeline_id,
@@ -964,6 +988,7 @@ def run_pipeline_stage(
         handoff_path=str(handoff_path) if handoff_path is not None else None,
         handoff_sha256=handoff_sha,
         output_checksums=output_checksums,
+        handoff_audit=handoff_audit,
         cost_usd=cost_usd,
         input_tokens=inp_tok,
         output_tokens=out_tok,

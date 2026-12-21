@@ -691,6 +691,9 @@ def review(
         list[Path] | None,
         typer.Option(help="Harness submission receipts. Repeat for each check."),
     ] = None,
+    stage_run: Annotated[
+        list[Path] | None, typer.Option(help="Pipeline stage receipts with saved handoff checks.")
+    ] = None,
     coverage: Annotated[
         Path | None,
         typer.Option(help="Review coverage JSON downloaded from an earlier review page."),
@@ -711,6 +714,7 @@ def review(
             label=label,
             submissions=submission,
             follow_ups=follow_up,
+            stage_runs=stage_run,
             coverage=coverage,
         )
     except (OSError, ValueError) as exc:
