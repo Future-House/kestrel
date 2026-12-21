@@ -14,6 +14,25 @@ Change the example quotation's count from `32` to `33` for a failed finding. Rem
 
 In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
+## Check a batch-confounding claim
+
+At handoff, a project can use `batch_confounding/v1` with three evidence roles.
+Use `methods` for the submitted UTF-8 report, `samples` for the CSV assignments
+for the analyzed samples, and `contrast` for operator-selected JSON with
+`condition_column`, two distinct `groups`, and `batch_column`. Bind the contrast
+to the batch variable meant by the report and to the analyzed cohort.
+
+The verifier looks for stand-alone categorical assertions such as “Condition is
+fully confounded with batch.” It retains the sentence location in the finding.
+Missing assignments produce `unverified`. With complete assignments, a shared
+batch level across both groups contradicts complete confounding for that variable.
+Separate levels support the claim for the supplied two-group contrast. An audit
+without a recognized assertion is `not_applicable`.
+
+The rule tests one declared factor. It does not judge other batch effects, identify
+unknown assignments, or scan arbitrary prose for scientific errors. Run the audit
+on the frozen report and evidence at submission to leave exploratory drafts alone.
+
 ## Check a tabular handoff
 
 Run the following commands from the Kestrel checkout to check the local Python stage at handoff.
