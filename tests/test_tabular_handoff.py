@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -29,12 +30,13 @@ def test_cli_row_count_and_repair(tmp_path, monkeypatch):
 
     runner = CliRunner()
 
-    def invoke(case, *, advisory=False):
+    def invoke(case, *, advisory=False, auto_review=False):
         out = tmp_path / case
         result = runner.invoke(app, [
             "pipeline", "run-stage", str(PACKAGE), "profile-table",
             "--output-dir", str(out), "--executor", "python:table_workflow:profile_stage",
             "--csv-row-count", TABLE, PROFILE, *(["--advisory"] if advisory else []),
+            *(["--review"] if auto_review else []),
         ])
         assert result.exit_code == 0, result.output
         record = json.loads(_receipt(out).read_bytes())
@@ -51,7 +53,9 @@ def test_cli_row_count_and_repair(tmp_path, monkeypatch):
         return result, finding
 
     original = table_workflow.profile_stage
-    _, clean = invoke("clean")
+    _, clean = invoke("clean", auto_review=True)
+    auto_review = _receipt(tmp_path / "clean").with_name("review.html")
+    assert clean["subject_id"] in auto_review.read_text()
     assert clean["status"] == "passed"
 
     def exploratory(context):
@@ -93,7 +97,14 @@ def test_cli_row_count_and_repair(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     html = review.read_text()
     assert mismatch["evidence"]["profile"]["sha256"] in html
-    assert all(finding["subject_id"] in html for finding in (clean, mismatch, repaired))
+    payload = json.loads(re.search(r'<script[^>]*id="payload"[^>]*>(.*?)</script>', html, re.S)[1])
+    rows = payload["experiment"]["runs"]
+    assert [row["final_check"] for row in rows] == ["passed", "failed", "passed"]
+    assert [row["arm"] for row in rows] == ["record-only", "advisory", "record-only"]
+    assert [row["id"] for row in rows] == [
+        finding["subject_id"] for finding in (clean, mismatch, repaired)
+    ]
+    assert all(row["wall_seconds"] is not None and row["session"] is None for row in rows)
 
 
 @pytest.mark.parametrize(

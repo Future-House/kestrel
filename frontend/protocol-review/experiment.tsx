@@ -1,6 +1,6 @@
 import {useState, type CSSProperties, type MouseEventHandler} from "react";
 import {
-  experiment, findings, monitorLabel, sessions, sessionByRef, statusName,
+  experiment, findings, followUpChecks, monitorLabel, sessions, sessionByRef, statusName,
   type ExperimentRun,
 } from "./record";
 
@@ -17,7 +17,7 @@ export type ExperimentFilters = {
   arm: ExperimentRun["arm"] | "";
 };
 export const defaultExperimentFilters: ExperimentFilters = {
-  group: "arm", scenario: "", agent: "", arm: "",
+  group: allRuns.length && allRuns.every(run => !run.session) ? "scenario" : "arm", scenario: "", agent: "", arm: "",
 };
 
 export function includesRun(filters: ExperimentFilters, run: ExperimentRun) {
@@ -58,8 +58,12 @@ export function experimentGroupKeys(runs: ExperimentRun[], group: ExperimentFilt
   return keys.filter(key => runs.some(run => run[group] === key));
 }
 const hash = (ref: string) => "#" + encodeURIComponent(ref);
-const runRef = (run: ExperimentRun) => "worker/" + run.session;
-const seconds = (value: number | null) => value == null ? "Unavailable" : value.toFixed(1) + " s";
+function runRef(run: ExperimentRun) {
+  if (run.session) return "worker/" + run.session;
+  return [...followUpChecks].find(([, finding]) => finding.subject_id === run.id)?.[0];
+}
+const seconds = (value: number | null) => value == null ? "Unavailable" :
+  value < 1 ? (value * 1000).toFixed(2) + " ms" : value.toFixed(1) + " s";
 const currency = (value: number, code: string, digits = 4) => new Intl.NumberFormat("en", {
   style: "currency", currency: code, maximumFractionDigits: digits,
 }).format(value);
@@ -67,8 +71,11 @@ type Jump = MouseEventHandler<HTMLAnchorElement>;
 
 export function runEvidence(run: ExperimentRun) {
   const entries = run.session ? sessions.get(run.session) ?? [] : [];
-  const checks = [...findings.values()].filter(f => f.observation_ref &&
-    sessionByRef.get(f.observation_ref) === run.session);
+  const checks = run.session
+    ? [...findings.values()].filter(f => f.observation_ref &&
+      sessionByRef.get(f.observation_ref) === run.session)
+    : [...followUpChecks].filter(([, finding]) => finding.subject_id === run.id)
+      .map(([ref, finding]) => ({...finding, ref, observation_ref: null}));
   const audits = run.expected_checks.map(expected => {
     const matches = checks.filter(f => f.subject_id === expected.subject &&
       f.requirement.id === expected.requirement);
@@ -130,7 +137,7 @@ function RunRow({run, selectRun, selected}: {
   run: ExperimentRun; selectRun: (session: string) => void; selected: boolean;
 }) {
   const evidence = runEvidence(run);
-  const audited = run.arm !== "alone" && !!run.session;
+  const audited = run.arm !== "alone" && !!runRef(run);
   const tokens = runTokens(run);
   const minimum = evidence.audits.reduce((sum, audit) => sum + audit.minimum_events, 0);
   const observed = evidence.audits.reduce((sum, audit) =>
@@ -139,7 +146,8 @@ function RunRow({run, selectRun, selected}: {
     evidence.gaps ? "Coverage gap (" + observed + "/" + minimum + ")" : minimum ?
     observed + " of " + minimum + " observed" : "No checks declared";
   const session = run.session;
-  const activate = session ? () => selectRun(session) : undefined;
+  const ref = runRef(run);
+  const activate = session ? () => selectRun(session) : ref ? () => { location.hash = hash(ref); } : undefined;
   const unresolved = evidence.unresolved.length + evidence.unavailable.length;
   return <tr data-run={run.id} data-selected={selected || undefined} data-has-trace={!!session}
     style={agentLinkStyle(run.agent)} tabIndex={activate ? 0 : undefined}
@@ -174,7 +182,7 @@ function RunRow({run, selectRun, selected}: {
     <td className={audited ? "table-evidence" : undefined}>{coverage}
       {run.trace_issue && <small>{run.trace_issue}</small>}
     </td>
-    <td className={evidence.advice.length ? "table-evidence" : undefined}>{audited ? evidence.advice.length : "—"}</td>
+    <td className={evidence.advice.length ? "table-evidence" : undefined}>{audited && session ? evidence.advice.length : "—"}</td>
     <td className="measure" title={tokenBreakdown(tokens) || undefined}>
       {tokens.total?.toLocaleString("en") ?? "Unavailable"}
     </td>
@@ -258,13 +266,14 @@ function RunPlot({runs, group, selected, jump, metric, setMetric}: {
                 const measurement = cost ? runCostText(run) : metric === "tokens" ?
                   tokenBreakdown(runTokens(run)) : seconds(value);
                 const description = [run.scenario, run.agent, arms[run.arm], measurement].join(", ");
+                const ref = runRef(run);
                 const props = {
                   title: description, "aria-label": description, "data-point-run": run.id,
-                  "aria-current": !!selected && selected === run.session || undefined,
+                  "aria-current": !!selected && (selected === run.session || selected === ref) || undefined,
                   className: "chart-point",
                   style: {bottom: height(value), backgroundColor: agentColor(run.agent)},
                 };
-                return run.session ? <a key={run.id} {...props} href={hash(runRef(run))} onClick={jump} /> :
+                return ref ? <a key={run.id} {...props} href={hash(ref)} onClick={jump} /> :
                   <span key={run.id} {...props} />;
               })}
             </div>
@@ -319,7 +328,10 @@ export function ExperimentOverview({group, visible, selected, selectRun, selectP
   group: ExperimentFilters["group"]; visible: ExperimentRun[]; selected?: string;
   selectRun: (session: string) => void; selectPoint: Jump;
 }) {
-  const [metric, setMetric] = useState<PlotMetric>(allRuns.some(run => runTokens(run).total != null) ? "tokens" : "cost");
+  const [metric, setMetric] = useState<PlotMetric>(
+    allRuns.some(run => runTokens(run).total != null) ? "tokens" :
+      allRuns.some(run => run.cost) ? "cost" : "time",
+  );
   const values = experimentGroupKeys(visible, group);
   const recorded = visible.filter(run => run.scientific_acceptance !== "pending");
   return <section className="experiment-overview" aria-label="Experiment results">
@@ -347,7 +359,8 @@ export function ExperimentOverview({group, visible, selected, selectRun, selectP
           <thead><tr>{["Agent", "Scenario", "Arm", "Completion", "Final machine check", "Observed deviations", "Unresolved checks",
             "Audit coverage", "Advice", "Tokens", "Wall time", "Cost"].map(heading => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
           <tbody>
-            {visible.map(row => <RunRow key={row.id} run={row} selectRun={selectRun} selected={!!selected && row.session === selected} />)}
+            {visible.map(row => <RunRow key={row.id} run={row} selectRun={selectRun}
+              selected={!!selected && (selected === row.session || selected === runRef(row))} />)}
           </tbody>
         </table>
       </div>

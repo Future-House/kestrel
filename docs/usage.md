@@ -35,7 +35,9 @@ The check runs at handoff and records a finding in `stage_run.json` alongside
 the executor identity, execution ID, and input and output checksums. The
 output is checked from the frozen handoff. Use a fresh stage log directory
 for each attempt so earlier output cannot be attributed to a new execution.
-Repeat `--stage-run` in the review command to see the original and repaired runs together.
+Repeat `--stage-run` to plot the original and repaired runs together. Select a plot point
+to inspect its saved finding. Add `--review` to the stage command to write
+`review.html` beside `stage_run.json` automatically on each run.
 
 `csv_row_count/v1` independently counts data records in a rectangular UTF-8 CSV
 with a unique, nonempty header. Empty lines are skipped and quoted multiline

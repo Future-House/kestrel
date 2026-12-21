@@ -16,9 +16,9 @@ from kestrel.integrations.codex_session import read_codex_sessions
 from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation
-from kestrel.reports.experiment import Experiment
+from kestrel.reports.experiment import ExpectedCheck, Experiment, ExperimentRun
 from kestrel.reports.provenance import build_research_record, observation_ref
-from kestrel.verification import Audit, Finding, Verdict
+from kestrel.verification import Audit, Finding, Status, Verdict
 from kestrel.verification.run import (
     Check,
     CompletionCheck,
@@ -497,14 +497,39 @@ def write_review(
     if not (paths or run or other_sessions or experiment or stage_runs):
         raise ValueError("Supply a run receipt or at least one recorded session.")
     audits = [Audit.model_validate_json(path.read_bytes()) for path in follow_ups or []]
+    stage_experiment_runs: list[ExperimentRun] = []
     if stage_runs:
         from kestrel.pipelines.stage_runner import StageRunRecord
 
-        for path in stage_runs:
+        for path in dict.fromkeys(path.resolve() for path in stage_runs):
             stage = StageRunRecord.model_validate_json(path.read_bytes())
-            if stage.handoff_audit is None:
+            if stage.handoff_audit is None or not stage.handoff_audit.findings:
                 raise ValueError(f"No handoff audit recorded in {path}.")
             audits.append(stage.handoff_audit)
+            if experiment is None and not (paths or run or other_sessions):
+                findings = stage.handoff_audit.findings
+                statuses = {finding.status for finding in findings}
+                stage_experiment_runs.append(ExperimentRun(
+                    id=findings[0].subject_id,
+                    scenario=stage.stage_id,
+                    agent="Local Python",
+                    arm="advisory" if stage.handoff_advisory else "record-only",
+                    status="completed" if stage.status == "completed" else "unfinished",
+                    final_check="failed" if Status.FAILED in statuses else (
+                        "passed" if statuses == {Status.PASSED} else "unavailable"
+                    ),
+                    wall_seconds=stage.elapsed_seconds,
+                    expected_checks=[
+                        ExpectedCheck(
+                            subject=finding.subject_id, requirement=finding.requirement.id
+                        )
+                        for finding in findings
+                    ],
+                ))
+    if stage_experiment_runs:
+        experiment = Experiment(
+            title=label or "Pipeline handoff review", runs=stage_experiment_runs
+        )
     if other_sessions and (run or paths or submissions):
         raise ValueError("Other agent transcripts do not accept Pi runs, sessions, or submissions.")
     indexed = [read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths)]

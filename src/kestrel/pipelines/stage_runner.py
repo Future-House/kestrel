@@ -240,6 +240,7 @@ class StageRunRecord(StrictModel):
     handoff_sha256: str | None = None
     output_checksums: dict[str, str] = Field(default_factory=dict)
     handoff_audit: Audit | None = None
+    handoff_advisory: bool = False
     cost_usd: float | None = Field(default=None, ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
@@ -547,6 +548,7 @@ def run_pipeline_stage(
     handoff_continuation: HandoffContinuationPolicy | None = None,
     no_follow_up: bool = False,
     csv_row_count: tuple[str, str] | None = None,
+    handoff_advisory: bool = False,
 ) -> StageRunRecord:
     """Execute or recover one stage and write its receipt and verified handoff.
 
@@ -989,6 +991,7 @@ def run_pipeline_stage(
         handoff_sha256=handoff_sha,
         output_checksums=output_checksums,
         handoff_audit=handoff_audit,
+        handoff_advisory=handoff_audit is not None and handoff_advisory,
         cost_usd=cost_usd,
         input_tokens=inp_tok,
         output_tokens=out_tok,
