@@ -343,7 +343,7 @@ The command requires a fresh `--out` directory and writes `comparison.json` (`ke
 
 ## Compare several models with one reference
 
-`kestrel compare-models` reports how far each arm of a model comparison departs from one reference arm, and what each arm cost. The input is a `kestrel.model_comparison/v1` JSON file with a value and an optional cost for every arm, case and measure, where lower values are better. See [the annotated example and a seqforge importer](../examples/model-comparison).
+`kestrel compare-models` reports how far each arm of a model comparison departs from one reference arm, and what each arm cost. The input is a `kestrel.model_comparison/v1` JSON file with a value and an optional cost for every arm, case and measure, where lower values are better. See [an example input and a seqforge importer](../examples/model-comparison).
 
 ```sh
 kestrel compare-models --input comparison-input.json --out path/to/new_dir
