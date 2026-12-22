@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 import socket
 from dataclasses import replace
@@ -140,7 +141,9 @@ def test_astra_rejects_private_and_trace_modes(workflow, tmp_path, mode):
     dest = tmp_path / "rejected"
     result = _report("--astra", mode, "--out", dest, source)
     assert result.exit_code != 0
-    assert "--astra requires" in result.output
+    message = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--astra requires" in message
+    assert "aggregate report" in message
     assert not dest.exists()
 
 
