@@ -632,6 +632,101 @@ def compare_report(
     typer.echo(output)
 
 
+@app.command("compare-models")
+def compare_models(
+    input_path: Annotated[
+        Path,
+        typer.Option(
+            "--input", help="kestrel.model_comparison/v1 JSON, or a file --importer reads."
+        ),
+    ],
+    out: Annotated[
+        Path, typer.Option("--out", help="New output directory for report and figures.")
+    ],
+    importer: Annotated[
+        str | None,
+        typer.Option(help="Explicitly import trusted code that reads --input: MODULE:ATTRIBUTE."),
+    ] = None,
+    no_figures: Annotated[
+        bool,
+        typer.Option("--no-figures", help="Write comparison.json and report.md without plots."),
+    ] = False,
+) -> None:
+    """Compare any number of arms with one reference against a non-inferiority margin."""
+    from pydantic import ValidationError
+
+    from kestrel.reports.model_comparison import report
+
+    try:
+        output = report(input_path, out, importer=importer, render_figures=not no_figures)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            location = ".".join(map(str, error["loc"])) or "comparison"
+            typer.echo(f"{location}: {error['msg']}", err=True)
+        raise typer.Exit(1) from exc
+    except ImportError as exc:
+        hint = "" if (exc.name or "") != "matplotlib" else "Install fhkestrel[reports]. "
+        typer.echo(f"Error: {hint}{exc}", err=True)
+        raise typer.Exit(1) from exc
+    except (AttributeError, TypeError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(output)
+
+
+@app.command("watch-tasks")
+def watch_tasks(
+    plan: Annotated[Path, typer.Argument(help="kestrel.task_watch/v1 JSON.")],
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="New directory, or that of an earlier watch of this plan."),
+    ],
+    once: Annotated[bool, typer.Option("--once", help="Read the tasks once and exit.")] = False,
+    interval: Annotated[
+        float, typer.Option("--interval", min=1, help="Seconds between polls.")
+    ] = 30,
+    importer: Annotated[
+        str | None,
+        typer.Option(
+            help="Explicitly import trusted code that reads the comparison: MODULE:ATTRIBUTE."
+        ),
+    ] = None,
+    no_figures: Annotated[
+        bool, typer.Option("--no-figures", help="Make the comparison report without plots.")
+    ] = False,
+) -> None:
+    """Check labllm tasks against a plan while they run, without writing to them."""
+    from pydantic import ValidationError
+
+    from kestrel.integrations.labllm_watch import Change, Watcher, watch
+
+    def tell(change: Change) -> None:
+        finding = change.finding
+        status = finding.status.value.replace("_", " ")
+        typer.echo(
+            f"{finding.requirement.applies_to}  {finding.subject_id}  {finding.requirement.id}: "
+            f"{status}. {finding.detail}"
+        )
+
+    try:
+        watcher = Watcher(plan, out, importer=importer, figures=not no_figures)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            location = ".".join(map(str, error["loc"])) or "plan"
+            typer.echo(f"{location}: {error['msg']}", err=True)
+        raise typer.Exit(1) from exc
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    try:
+        watch(watcher, interval=interval, once=once, tell=tell)
+    except KeyboardInterrupt:
+        typer.echo("The watch ended. The tasks were not affected.")
+    finally:
+        watcher.close()
+    typer.echo(out)
+
+
 @bench_app.command("report")
 def bench_report(
     run: Annotated[str, typer.Option(help="Run id or run directory.")],
@@ -3152,6 +3247,16 @@ def pipeline_run_stage(
             ),
         ),
     ] = None,
+    csv_row_count: Annotated[
+        tuple[str, str] | None,
+        typer.Option(help="Check a CSV input and JSON profile output at a local Python handoff."),
+    ] = None,
+    review: Annotated[
+        bool, typer.Option(help="Write review.html beside the checked stage receipt.")
+    ] = False,
+    advisory: Annotated[
+        bool, typer.Option(help="Print repair advice for a failed handoff check.")
+    ] = False,
 ) -> None:
     """Execute, resume, or finalize one stage and freeze its verified handoff.
 
@@ -3159,8 +3264,13 @@ def pipeline_run_stage(
     turn timeout and sandbox TTL. Without --max-wall-s, supply --handoff-source.
     """
     from kestrel.pipelines import PipelineError, run_pipeline_stage
+    from kestrel.verification import Status
 
     try:
+        if review and csv_row_count is None:
+            raise ValueError("--review requires --csv-row-count")
+        if csv_row_count is not None and not (executor or "").startswith("python:"):
+            raise ValueError("--csv-row-count requires a local Python executor")
         if finalize is not None:
             if allow_paid_api or any(v is not None for v in (
                 executor, resume_state, continuation, observation_timeout_s, ttl_seconds,
@@ -3215,7 +3325,21 @@ def pipeline_run_stage(
             resume_state=resume_state,
             continuation=continuation,
             finalize_state=finalize,
+            csv_row_count=csv_row_count,
+            handoff_advisory=advisory,
         )
+        if record.handoff_advisory and record.handoff_audit:
+            for finding in record.handoff_audit.findings:
+                if finding.status == Status.FAILED:
+                    typer.echo(f"{finding.detail} {finding.next_action}", err=True)
+        if review and record.log_dir:
+            from kestrel.reports.protocol_review import write_review
+
+            log_dir = Path(record.log_dir)
+            try:
+                write_review(log_dir / "review.html", stage_runs=[log_dir / "stage_run.json"])
+            except (OSError, ValueError) as exc:
+                typer.echo(f"Could not export stage review: {exc}", err=True)
         typer.echo(record.model_dump_json(indent=2))
         if record.status != "completed":
             raise typer.Exit(1)
