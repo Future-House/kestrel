@@ -10,4 +10,6 @@
 - ``kestrel.integrations.kosmos_logs``: raw GET harvest into gitignored ``data/kosmos_logs/``.
 - ``kestrel.integrations.kosmos_monitor``: passive read-only reattachment to an existing
   Aries session (``kestrel kosmos monitor``; optional local observation timeout only).
+- ``kestrel.integrations.labllm_tasks`` and ``labllm_watch``: read-only checks of labllm task
+  folders against a plan (``kestrel watch-tasks``). They do not import labllm.
 """

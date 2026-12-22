@@ -493,8 +493,8 @@ def write_review(
         else:
             missing_root = True
     other_sessions = bool(claude_sessions or codex_sessions or antigravity_sessions)
-    if not paths and not run and not other_sessions and not experiment:
-        raise ValueError("Supply a run receipt or at least one recorded session.")
+    if not any((paths, run, other_sessions, experiment, follow_ups)):
+        raise ValueError("Supply a run receipt, a recorded session, or an audit.")
     if other_sessions and (run or paths or submissions):
         raise ValueError("Other agent transcripts do not accept Pi runs, sessions, or submissions.")
     indexed = [read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths)]

@@ -1,0 +1,26 @@
+{
+  "schema_version": "kestrel.task_watch/v1",
+  "objective": "Compare a cheaper writer with the reference writer on three studies",
+  "kind": "study-reading",
+  "kind_version": "2026.12.2",
+  "cases": ["STUDY-1", "STUDY-2", "STUDY-3"],
+  "arms": {
+    "reference": {
+      "models": {"writer": "provider/large-model", "jev": "provider/decision-model"},
+      "tasks": ["tasks/reference-r1", "tasks/reference-r2"],
+      "ceiling_usd_per_pass": 2.0
+    },
+    "candidate": {
+      "models": {"writer": "provider/small-model", "jev": "provider/decision-model"},
+      "tasks": ["tasks/candidate-r1", "tasks/candidate-r2"],
+      "ceiling_usd_per_pass": 0.5
+    }
+  },
+  "allowed_models": {"jev": ["provider/decision-model"]},
+  "stall_after_seconds": 900,
+  "registration": {
+    "path": "registration.md",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "comparison": "compare.json"
+}

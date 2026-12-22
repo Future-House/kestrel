@@ -25,3 +25,14 @@ The importer passes on seqforge's own means, intervals and `non_inferior` flags.
 - `strict` counts reworded values as different. `meaning` needs a judge, and is absent when none ran.
 - Costs are what the answers cost when first paid. They include provider prompt-cache discounts, so they can be lower than list price.
 - The file has no breakdown by label, so the report has no breakdown figure.
+
+## Watch the seqforge passes first
+
+[`seqforge-watch.json`](seqforge-watch.json) is a template for `kestrel watch-tasks`. Replace its cases, models, folders and versions, and set `registration.sha256` to the digest of your registration file. Start the watch before the first pass, because only then can it record that the registration came before every outcome.
+
+```sh
+PYTHONPATH=examples/model-comparison kestrel watch-tasks path/to/plan.json \
+  --out path/to/watch_dir --importer seqforge_compare:read
+```
+
+The watch does not run `seqforge study compare`, because its judge costs money. Run that yourself and write its output to the plan's `comparison` path. The watch then writes the report to `comparison/` in its own directory.

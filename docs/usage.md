@@ -359,6 +359,37 @@ The new directory holds `comparison.json` with SHA-256 checksums of the input an
 
 The values measure distance from a reference arm. They are not error rates, because the reference can be wrong too. The interval covers variation between cases only; it does not cover variation between replicates beyond what each case's mean already contains.
 
+## Watch labllm tasks while they run
+
+`kestrel watch-tasks` checks the task folders that labllm writes, such as those of seqforge passes, against a plan made beforehand. It polls because these passes write from their own process, where agent hooks do not see them.
+
+```sh
+kestrel watch-tasks plan.json --out path/to/watch_dir
+```
+
+The plan is `kestrel.task_watch/v1` JSON. It names the task kind and version, the cases, the task folders of each arm with one folder per replicate, the model for each role, the only models a restricted role may use, a ceiling per pass, a stall time, and the path and SHA-256 of a registration file. See [the plan template](../examples/model-comparison/seqforge-watch.json). Relative paths start at the plan's directory.
+
+The command polls every 30 seconds, or every `--interval` seconds, until every planned case has an ending and no process holds a task. `--once` polls one time. To continue after a restart, pass the same plan and `--out`.
+
+Findings come in three groups. `harness` covers models, versions, spend, stopped passes, missing or unexpected cases, and stalls. `results` lists refused and unsettled cases and failed answer checks, which are outcomes to review and not harness failures. `study` covers version differences between tasks, the registration and the comparison report.
+
+The output directory holds these files:
+
+- `findings.jsonl` has one line each time a finding's status or detail changes, with the time of the poll.
+- `audit.json` has all current findings. `kestrel run review review.html --follow-up path/to/watch_dir/audit.json` opens them in the review dashboard.
+- `snapshots/` has the small JSON files that were checked, without answers. They keep the first 300 characters of reasons and failed-check messages, which can quote source text. Inspect them before sharing.
+- `kestrel.verify.json` repeats the checks with `kestrel audit --registry kestrel.integrations.labllm_watch:REGISTRY`.
+
+If the plan names a `comparison` file, the watch makes the `compare-models` report once, after every task has finished and the file can be read. `--importer` works as it does for `compare-models`. Only the command line can name an importer, because it runs code with your privileges. The watch never makes the comparison file itself.
+
+The watch opens each database read-only, in one short transaction per poll, and never stops, repairs or writes to a run. These limits follow from what labllm records:
+
+- The database has no times. The registration is shown to precede the outcomes only if the watch saw the planned file while no task had an outcome. Otherwise the order cannot be established.
+- A pass records its spend when it ends. Until then the spend is reported as unknown, not zero.
+- A held task without new outcomes for the stall time is reported as possibly stalled. One slow case looks the same.
+- Models are compared by provider and name, not by settings such as effort.
+- Only database layout 3 is read. A database with another layout, one that is busy, one left in the middle of a write, and a deleted folder each get their own finding.
+
 ## Read existing run records
 
 `kestrel.models.run.load_bench_run()` validates decoded `run.json`, and `kestrel.api.store.RunStore` opens saved runs. `kestrel.api.usage.UsageStore` projects saved measurements, and `kestrel.api.run_review.run_review()` links execution and evidence records that may contain excerpts. Keep these projections private unless cleared for disclosure. See [pipeline packages](pipelines.md) for stage execution and recovery. To reproduce software retired from a frozen study, use the pinned historical revision and environment rather than substituting a new method.

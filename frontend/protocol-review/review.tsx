@@ -473,7 +473,7 @@ function FollowUpChecks() {
     <Disclosure title="Follow-up checks" defaultOpen>
       <EvidenceTable headings={["Check added after the run", "Result"]} rows={[...followUpChecks].map(([ref, finding]) => ({
         key: ref,
-        cells: [<a href={hrefFor(ref)}>{finding.requirement.obligation}</a>,
+        cells: [<><a href={hrefFor(ref)}>{finding.requirement.obligation}</a><br /><span className="muted">{finding.subject_id}</span></>,
           <span className={finding.status}>{statusName(finding.status)}</span>],
       }))} />
     </Disclosure>

@@ -674,6 +674,59 @@ def compare_models(
     typer.echo(output)
 
 
+@app.command("watch-tasks")
+def watch_tasks(
+    plan: Annotated[Path, typer.Argument(help="kestrel.task_watch/v1 JSON.")],
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="New directory, or that of an earlier watch of this plan."),
+    ],
+    once: Annotated[bool, typer.Option("--once", help="Read the tasks once and exit.")] = False,
+    interval: Annotated[
+        float, typer.Option("--interval", min=1, help="Seconds between polls.")
+    ] = 30,
+    importer: Annotated[
+        str | None,
+        typer.Option(
+            help="Explicitly import trusted code that reads the comparison: MODULE:ATTRIBUTE."
+        ),
+    ] = None,
+    no_figures: Annotated[
+        bool, typer.Option("--no-figures", help="Make the comparison report without plots.")
+    ] = False,
+) -> None:
+    """Check labllm tasks against a plan while they run, without writing to them."""
+    from pydantic import ValidationError
+
+    from kestrel.integrations.labllm_watch import Change, Watcher, watch
+
+    def tell(change: Change) -> None:
+        finding = change.finding
+        status = finding.status.value.replace("_", " ")
+        typer.echo(
+            f"{finding.requirement.applies_to}  {finding.subject_id}  {finding.requirement.id}: "
+            f"{status}. {finding.detail}"
+        )
+
+    try:
+        watcher = Watcher(plan, out, importer=importer, figures=not no_figures)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            location = ".".join(map(str, error["loc"])) or "plan"
+            typer.echo(f"{location}: {error['msg']}", err=True)
+        raise typer.Exit(1) from exc
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    try:
+        watch(watcher, interval=interval, once=once, tell=tell)
+    except KeyboardInterrupt:
+        typer.echo("The watch ended. The tasks were not affected.")
+    finally:
+        watcher.close()
+    typer.echo(out)
+
+
 @bench_app.command("report")
 def bench_report(
     run: Annotated[str, typer.Option(help="Run id or run directory.")],
