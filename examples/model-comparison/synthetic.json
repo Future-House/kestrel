@@ -1,0 +1,247 @@
+{
+  "schema_version": "kestrel.model_comparison/v1",
+  "title": "Synthetic model comparison",
+  "reference": "large",
+  "cases": [
+    "case-1",
+    "case-2",
+    "case-3",
+    "case-4",
+    "case-5",
+    "case-6"
+  ],
+  "measures": [
+    {
+      "id": "strict",
+      "label": "strict disagreement"
+    }
+  ],
+  "margin": 0.05,
+  "cost_basis": "synthetic list price",
+  "arms": [
+    {
+      "id": "large",
+      "label": "Large model",
+      "models": {
+        "writer": "example/large"
+      },
+      "replicates": 2,
+      "cases": {
+        "case-1": {
+          "values": {
+            "strict": 0.04
+          },
+          "cost_usd": 0.06
+        },
+        "case-2": {
+          "values": {
+            "strict": 0.02
+          },
+          "cost_usd": 0.06
+        },
+        "case-3": {
+          "values": {
+            "strict": 0.03
+          },
+          "cost_usd": 0.06
+        },
+        "case-4": {
+          "values": {
+            "strict": 0.05
+          },
+          "cost_usd": 0.06
+        },
+        "case-5": {
+          "values": {
+            "strict": 0.02
+          },
+          "cost_usd": 0.06
+        },
+        "case-6": {
+          "values": {
+            "strict": 0.04
+          },
+          "cost_usd": 0.06
+        }
+      },
+      "replicate_noise": {
+        "strict": 0.0333
+      },
+      "differences": {
+        "counts": {
+          "value": 4,
+          "unit": 1
+        },
+        "comparisons": 6
+      }
+    },
+    {
+      "id": "medium",
+      "label": "Medium model",
+      "models": {
+        "writer": "example/medium"
+      },
+      "replicates": 2,
+      "cases": {
+        "case-1": {
+          "values": {
+            "strict": 0.05
+          },
+          "cost_usd": 0.02
+        },
+        "case-2": {
+          "values": {
+            "strict": 0.04
+          },
+          "cost_usd": 0.02
+        },
+        "case-3": {
+          "values": {
+            "strict": 0.03
+          },
+          "cost_usd": 0.02
+        },
+        "case-4": {
+          "values": {
+            "strict": 0.06
+          },
+          "cost_usd": 0.02
+        },
+        "case-5": {
+          "values": {
+            "strict": 0.05
+          },
+          "cost_usd": 0.02
+        },
+        "case-6": {
+          "values": {
+            "strict": 0.06
+          },
+          "cost_usd": 0.02
+        }
+      },
+      "replicate_noise": {
+        "strict": 0.03
+      },
+      "differences": {
+        "counts": {
+          "value": 20,
+          "unit": 6
+        },
+        "comparisons": 24
+      }
+    },
+    {
+      "id": "small",
+      "label": "Small model",
+      "models": {
+        "writer": "example/small"
+      },
+      "replicates": 2,
+      "cases": {
+        "case-1": {
+          "values": {
+            "strict": 0.06
+          },
+          "cost_usd": null
+        },
+        "case-2": {
+          "values": {
+            "strict": 0.11
+          },
+          "cost_usd": null
+        },
+        "case-3": {
+          "values": {
+            "strict": 0.03
+          },
+          "cost_usd": null
+        },
+        "case-4": {
+          "values": {
+            "strict": 0.09
+          },
+          "cost_usd": null
+        },
+        "case-5": {
+          "values": {
+            "strict": 0.14
+          },
+          "cost_usd": null
+        },
+        "case-6": {
+          "values": {
+            "strict": 0.07
+          },
+          "cost_usd": null
+        }
+      },
+      "replicate_noise": {
+        "strict": 0.06
+      },
+      "differences": {
+        "counts": {
+          "value": 44,
+          "unit": 15
+        },
+        "comparisons": 24
+      }
+    },
+    {
+      "id": "tiny",
+      "label": "Tiny model",
+      "models": {
+        "writer": "example/tiny"
+      },
+      "replicates": 2,
+      "cases": {
+        "case-1": {
+          "values": {
+            "strict": 0.16
+          },
+          "cost_usd": 0.004
+        },
+        "case-2": {
+          "values": {
+            "strict": 0.11
+          },
+          "cost_usd": 0.004
+        },
+        "case-3": {
+          "values": {
+            "strict": 0.18
+          },
+          "cost_usd": 0.004
+        },
+        "case-4": {
+          "values": {
+            "strict": 0.15
+          },
+          "cost_usd": 0.004
+        },
+        "case-5": {
+          "values": {
+            "strict": 0.14
+          },
+          "cost_usd": 0.004
+        }
+      },
+      "replicate_noise": {
+        "strict": 0.08
+      },
+      "differences": {
+        "counts": {
+          "value": 90,
+          "unit": 31
+        },
+        "comparisons": 20
+      },
+      "missing": {
+        "case-6": "settled, not_run"
+      }
+    }
+  ],
+  "notes": [
+    "Every number in this file is invented to show the format."
+  ]
+}

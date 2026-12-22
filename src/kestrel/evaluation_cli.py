@@ -632,6 +632,48 @@ def compare_report(
     typer.echo(output)
 
 
+@app.command("compare-models")
+def compare_models(
+    input_path: Annotated[
+        Path,
+        typer.Option(
+            "--input", help="kestrel.model_comparison/v1 JSON, or a file --importer reads."
+        ),
+    ],
+    out: Annotated[
+        Path, typer.Option("--out", help="New output directory for report and figures.")
+    ],
+    importer: Annotated[
+        str | None,
+        typer.Option(help="Explicitly import trusted code that reads --input: MODULE:ATTRIBUTE."),
+    ] = None,
+    no_figures: Annotated[
+        bool,
+        typer.Option("--no-figures", help="Write comparison.json and report.md without plots."),
+    ] = False,
+) -> None:
+    """Compare any number of arms with one reference against a non-inferiority margin."""
+    from pydantic import ValidationError
+
+    from kestrel.reports.model_comparison import report
+
+    try:
+        output = report(input_path, out, importer=importer, render_figures=not no_figures)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False):
+            location = ".".join(map(str, error["loc"])) or "comparison"
+            typer.echo(f"{location}: {error['msg']}", err=True)
+        raise typer.Exit(1) from exc
+    except ImportError as exc:
+        hint = "" if (exc.name or "") != "matplotlib" else "Install fhkestrel[reports]. "
+        typer.echo(f"Error: {hint}{exc}", err=True)
+        raise typer.Exit(1) from exc
+    except (AttributeError, TypeError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(output)
+
+
 @bench_app.command("report")
 def bench_report(
     run: Annotated[str, typer.Option(help="Run id or run directory.")],

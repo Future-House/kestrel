@@ -341,6 +341,24 @@ kestrel compare-report --input path/to/comparison_out/comparison.json --out path
 
 The command requires a fresh `--out` directory and writes `comparison.json` (`kestrel.ab_comparison/v1`, with SHA-256 output checksums), `report.md`, and paired `*.svg` / `*.png` figures (`overlap_and_anchor`, `deterministic_checks`, `blinded_support`, and `cost_and_yield`, each generated when its corresponding input section is present). Pass `--no-figures` to write only `comparison.json` and `report.md` without Matplotlib. Working-anchor agreement metrics (recall, precision, F1, Jaccard, and overlap concordance) measure concordance against a reference set rather than primary-source ground truth, so supply `--audit` for blinded primary-source support rates with 95% Wilson score confidence intervals. Unposted spend remains `null` in `comparison.json` and is never plotted at `$0` in `cost_and_yield`; lower-bound, upper-bound, multi-turn, and incomplete child-usage caveats are carried through to both the Markdown table and figure annotations.
 
+## Compare several models with one reference
+
+`kestrel compare-models` reports how far each arm of a model comparison departs from one reference arm, and what each arm cost. The input is a `kestrel.model_comparison/v1` JSON file with a value and an optional cost for every arm, case and measure, where lower values are better. See [the annotated example and a seqforge importer](../examples/model-comparison).
+
+```sh
+kestrel compare-models --input comparison-input.json --out path/to/new_dir
+```
+
+Add `--importer MODULE:ATTRIBUTE` to read another format. The attribute receives the file's bytes and returns a `ModelComparison`. This option runs Python code with your privileges, so name only code you trust. `--no-figures` writes the JSON and Markdown without Matplotlib; otherwise install `fhkestrel[reports]`.
+
+An arm's excess is its value minus the reference's value on the same case. The interval on the mean excess comes from redrawing whole cases, with the draws, seed and quantiles given in the input. The default quantiles are 5% and 95%, so the upper end is a one-sided 95% bound and the pair is not a 95% confidence interval. With a margin, an arm is non-inferior when the upper end is below it, beyond the margin when the lower end is above it, and inconclusive otherwise. An arm that lacks a case gets no verdict. Each measure keeps its own verdict.
+
+Kestrel computes these results itself. If the input also reports them, a difference above 1e-9 stops the command before it writes anything.
+
+The new directory holds `comparison.json` with SHA-256 checksums of the input and outputs, `report.md`, and paired SVG and PNG figures: `excess_by_arm`, `cost_and_excess`, one `case_excess_N` per arm, and `differences_by_kind` or `breakdown` when the input supplies them. Passing the written `comparison.json` back as `--input` renders it again and checks its saved results. `report.md` names each figure that was left out and why. An arm's cost is unknown when any of its completed cases has no cost, and unknown cost is never drawn as $0. The cost basis comes from the input and is printed on the figure.
+
+The values measure distance from a reference arm. They are not error rates, because the reference can be wrong too. The interval covers variation between cases only; it does not cover variation between replicates beyond what each case's mean already contains.
+
 ## Read existing run records
 
 `kestrel.models.run.load_bench_run()` validates decoded `run.json`, and `kestrel.api.store.RunStore` opens saved runs. `kestrel.api.usage.UsageStore` projects saved measurements, and `kestrel.api.run_review.run_review()` links execution and evidence records that may contain excerpts. Keep these projections private unless cleared for disclosure. See [pipeline packages](pipelines.md) for stage execution and recovery. To reproduce software retired from a frozen study, use the pinned historical revision and environment rather than substituting a new method.
