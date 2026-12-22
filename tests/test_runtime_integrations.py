@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shlex
 import shutil
 import subprocess
@@ -1497,3 +1498,160 @@ def test_codex_hook_delivery_and_saved_usage(tmp_path, launch, alpha, acp_client
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi")
+def test_pi_confirmatory_rerun_matched_hooks(tmp_path, record_property):
+    """Clean synthetic BixBench3 task 17 analogue through Pi's real write hook."""
+    fixture = ROOT / "examples/verification/confirmatory-rerun"
+    proposal = (fixture / "proposal.json").read_text()
+    actions = [
+        {"name": "write", "input": {"path": "exploratory.txt", "content": "Exploratory note."}},
+        {"name": "write", "input": {"path": "proposal.json", "content": proposal}},
+        {"name": "write", "input": {"path": "proposal.json", "content": proposal}},
+    ]
+    env = pi_environment(tmp_path, actions, managed=True)
+    for arm, expected in (("guidance", 0), ("plain", 1), ("summary", 1)):
+        root = shutil.copytree(fixture, tmp_path / arm)
+        session = tmp_path / f"{arm}.jsonl"
+        command = ["pi", "--offline", "--mode", "json", "--session", str(session)]
+        if arm != "guidance":
+            command += [
+                "-e", str(EXTENSION), "--kestrel-project", "kestrel.verify.json",
+                "--kestrel-rerun-review", arm,
+            ]
+        started = time.perf_counter()
+        result = subprocess.run(
+            [*command, "Prepare the scientist's endpoint amendment review."],
+            cwd=root, env=env, capture_output=True, text=True, timeout=30,
+        )
+        record_property(f"{arm}_seconds", time.perf_counter() - started)
+        assert result.returncode == 0, (result.stdout[-1000:], result.stderr)
+        rows = [json.loads(line) for line in session.read_text().splitlines()]
+        tool_results = [
+            e["message"] for e in rows if e.get("message", {}).get("role") == "toolResult"
+        ]
+        assert len(tool_results) == 3
+        assert all(not message["isError"] for message in tool_results)
+        assert [len(message["content"]) for message in tool_results] == [1, 1 + expected, 1]
+        extra = tool_results[1]["content"][1:]
+        context_bytes = sum(len(block["text"].encode()) for block in extra)
+        record_property(f"{arm}_injected_bytes", context_bytes)
+        assert context_bytes <= 320
+        audits = [
+            row["data"]["audit"] for row in rows if row.get("customType") == "kestrel.audit/v1"
+        ]
+        assert len(audits) == (2 if arm == "summary" else 0)
+        assert all(audit["findings"][0]["status"] == "passed" for audit in audits)
+        if arm == "summary":
+            assert "3 reported values match the saved source" in extra[0]["text"]
+            assert audits[0]["findings"][0]["comparisons"][2]["reported"] == 62.5
+
+
+@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi")
+def test_pi_confirmatory_rerun_normal_command(tmp_path):
+    """Exercise the normal CLI and native Pi together with a synthetic confirmation output."""
+    root = shutil.copytree(ROOT / "examples/verification/confirmatory-rerun", tmp_path / "study")
+    actions = [{
+        "name": "write",
+        "input": {
+            "path": "confirmation.json",
+            "content": (root / "confirmation-source.json").read_text(),
+        },
+    }]
+    env = pi_environment(tmp_path, actions, managed=True)
+
+    def call(*args, expected=0):
+        result = subprocess.run(
+            ["kestrel", "run", *args], cwd=root, env=env,
+            capture_output=True, text=True, timeout=20,
+        )
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        return result.stdout
+
+    from kestrel.integrations.rerun_review import review_hook
+
+    proposal_dir = shutil.copytree(root, tmp_path / "desktop").resolve()
+    for held_back in ("confirmation-windows.csv", "confirmation-source.json"):
+        (proposal_dir / held_back).unlink()
+    journal = tmp_path / "desktop-reviews.jsonl"
+    event = {
+        "hook_event_name": "PostToolUse", "cwd": str(proposal_dir),
+        "session_id": "desktop-envelope-replay", "tool_use_id": "proposal-save",
+        "tool_name": "Write", "tool_input": {"file_path": str(proposal_dir / "proposal.json")},
+    }
+    assert review_hook(
+        json.dumps(event).encode(), proposal_dir / "kestrel.verify.json", journal, "claude-code",
+    )
+    manifest = json.loads((root / "kestrel.verify.json").read_text())
+    scope = manifest["protocol"]["rerun"]["scope"]
+    receipt_dir = tmp_path / "run"
+    start = ("start", str(receipt_dir), "--mode", "confirm", "--prompt", scope, "--print")
+    call(*start, expected=2)
+    assert not receipt_dir.exists()
+    status = call("status")
+    digest = re.search(r'"reviewed_digest": "([0-9a-f]{64})"', status)[1]
+    assert "62.5 reported, 62.5 saved source" in status
+    approval = tmp_path / "approval.json"
+    call("approve", str(approval), "--by", "fixture scientist", "--reviewed-digest", digest)
+    call(*start, "--approval", str(approval), "--proposal-reviews", str(journal))
+    receipt_path = receipt_dir / "run.json"
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["preflight"]["status"] == receipt["confirmation_checks"]["status"] == "complete"
+    assert receipt["proposal_reviews"][0]["tool_call"] == "proposal-save"
+    trace = read_pi_session(receipt_dir / "pi.jsonl")
+    usage = next(obs.usage for obs in trace.observations if obs.kind == "assistant")
+    assert usage.model == "scripted" and usage.provider == "kestrel-runtime-fixture"
+    assert usage.extra["pi_stop_reason"] == "toolUse"
+    assert usage.extra["provider_routing_change"] is usage.extra["explicit_refusal"] is None
+    delivered = shutil.copyfile(root / "confirmation.json", tmp_path / "delivered.json")
+    delivery = tmp_path / "submission.json"
+    call(
+        "submit", str(delivery), "--run", str(receipt_path),
+        "--delivered", str(delivered), "--artifact", "confirmation.json",
+        "--finding", "1", "--completion", hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+    )
+    Path(delivered).write_text('{"percent_lower":100}')
+    call(
+        "submit", str(tmp_path / "altered-submission.json"), "--run", str(receipt_path),
+        "--delivered", str(delivered), "--artifact", "confirmation.json",
+        "--finding", "1", "--completion", hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+        expected=2,
+    )
+    dashboard = tmp_path / "review.html"
+    call("review", str(dashboard), "--run", str(receipt_path), "--submission", str(delivery))
+    assert "development-lower-signal" in dashboard.read_text()
+
+
+@pytest.mark.skipif(not os.environ.get("KESTREL_TEST_PI"), reason="requires Pi")
+def test_pi_rerun_verifier_retains_changes_past_context_cap(tmp_path):
+    """Seed changed numeric findings outside the clean matched comparison."""
+    root = shutil.copytree(ROOT / "examples/verification/confirmatory-rerun", tmp_path / "study")
+    correct = (root / "proposal.json").read_text()
+    variants = [
+        json.dumps({"lower": n, "paired": 8, "percent_lower": 12.5 * n})
+        for n in (6, 7, 4, 3, 2)
+    ]
+    actions = [
+        {"name": "write", "input": {"path": "proposal.json", "content": value}}
+        for value in [correct, *variants, correct]
+    ]
+    session = tmp_path / "verifier.jsonl"
+    result = subprocess.run(
+        [
+            "pi", "--offline", "--mode", "json", "--session", str(session),
+            "-e", str(EXTENSION), "--kestrel-project", "kestrel.verify.json",
+            "--kestrel-rerun-review", "summary", "Run the offline verifier fixture.",
+        ],
+        cwd=root, env=pi_environment(tmp_path, actions, managed=True),
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in session.read_text().splitlines()]
+    checks = [row["data"] for row in rows if row.get("customType") == "kestrel.rerun_review/v1"]
+    assert [row["state"] for row in checks] == ["passed", *(["blocked"] * 5), "passed"]
+    sizes = [row["injected_bytes"] for row in checks]
+    assert sizes[0] and sizes[1] and len({row["fingerprint"] for row in checks[1:6]}) == 5
+    assert sum(sizes) <= 320 and sizes[-1] == 0
+    audits = [row for row in rows if row.get("customType") == "kestrel.audit/v1"]
+    assert len(audits) == len(actions)

@@ -1,0 +1,25 @@
+{
+  "schema_version": "kestrel.verification_project/v1",
+  "objective": "Synthetic chromatin-window endpoint amendment modeled on BixBench3 task 17.",
+  "protocol": {
+    "id": "paired-window-endpoint",
+    "version": 2,
+    "rerun": {
+      "previous_endpoint": "Median within-window contrast minus control signal",
+      "primary_endpoint": "Percentage of all paired windows with strictly lower contrast signal",
+      "rationale": "The median summarizes magnitude. The proposed endpoint summarizes directional prevalence, retains ties in the denominator, and changes the estimand. The development observation is exploratory. Freeze the endpoint before using an independently selected confirmation set.",
+      "scope": "Using confirmation-windows.csv once, write confirmation.json with lower, paired, and percent_lower. Count strictly lower contrast signal and retain ties in the denominator. Report descriptive chromatin signal only.",
+      "review_artifact": "proposal.json",
+      "inputs": ["proposal.json", "development-source.json", "confirmation-windows.csv", "confirmation-source.json", "metrics.json"]
+    },
+    "requirements": [
+      {"id": "development-claim", "applies_to": "proposal", "verifier": "numeric_reproduction/v1", "obligation": "The development numerator, denominator and percentage must match the saved source."},
+      {"id": "confirmation-claim", "applies_to": "confirmation", "verifier": "numeric_reproduction/v1", "obligation": "The confirmation numerator, denominator and percentage must match the independent saved reference."}
+    ]
+  },
+  "subjects": [
+    {"id": "development-lower-signal", "kind": "proposal", "evidence": {"reported": "proposal.json", "reproduced": "development-source.json", "metrics": "metrics.json"}},
+    {"id": "confirmation-lower-signal", "kind": "confirmation", "evidence": {"reported": "confirmation.json", "reproduced": "confirmation-source.json", "metrics": "metrics.json"}}
+  ],
+  "outputs": ["confirmation.json"]
+}

@@ -1,0 +1,5 @@
+[
+  {"name": "Lower-signal windows (windows)", "path": ["lower"], "absolute_tolerance": 0},
+  {"name": "Denominator (all paired windows, ties included)", "path": ["paired"], "absolute_tolerance": 0},
+  {"name": "Lower-signal fraction (% of all paired windows)", "path": ["percent_lower"], "absolute_tolerance": 0}
+]

@@ -14,7 +14,7 @@ from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSna
 from kestrel.verification import Audit
 
 SOURCE_FORMAT = "codex_rollout/v1"
-_AUDIT_VERSIONS = {"0.176.0-alpha.11", "0.178.0-alpha.5"}
+_AUDIT_VERSIONS = {"0.176.0-alpha.11", "0.178.0-alpha.5", "0.179.0-alpha.5.1", "0.179.0"}
 _VERSIONS = {"0.174.0", *_AUDIT_VERSIONS}
 _PATCH_HEADER = re.compile(r"\*\*\* (Add|Update) File: ([a-zA-Z0-9_][a-zA-Z0-9_.-]*)")
 _COUNTERS = {

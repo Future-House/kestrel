@@ -1,7 +1,7 @@
 """Live verification hooks for Claude Code, Codex, Gemini CLI and OpenCode.
 
 Run ``python -m kestrel.integrations.command_hooks --help`` for the hook command.
-This module never installs hooks or replaces tool results.
+Project-local settings install these adapters through Kestrel.
 """
 
 from __future__ import annotations
@@ -276,12 +276,16 @@ def protocol_draft_hook(raw: bytes, project: Path) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--harness", choices=("claude-code", "codex", "gemini", "opencode"), required=True
+        "--harness", choices=("claude-code", "codex", "gemini", "opencode", "antigravity"),
+        required=True,
     )
-    parser.add_argument("--project", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--project", type=Path)
+    source.add_argument("--proposal-registry", type=Path)
     parser.add_argument("--require-project-cwd", action="store_true")
     parser.add_argument("--draft-protocol", action="store_true")
     parser.add_argument("--approval", type=Path)
+    parser.add_argument("--proposal-reviews", type=Path)
     parser.add_argument(
         "--mode",
         choices=("record", "advisory"),
@@ -294,6 +298,30 @@ def main() -> None:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
             raise ValueError("hook input exceeds limit")
+        if args.proposal_registry is not None:
+            from kestrel.integrations.codex_proposals import dispatch
+
+            try:
+                response = dispatch(raw, args.proposal_registry) if args.harness == "codex" else {}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                print("Kestrel proposal review unavailable. Inspect the native hook log.",
+                      file=sys.stderr)
+                response = {}
+            print(json.dumps(response))
+            return
+        if args.proposal_reviews is not None:
+            from kestrel.integrations.rerun_review import review_hook
+
+            if args.harness not in {"claude-code", "codex", "antigravity"}:
+                raise ValueError("Unsupported desktop proposal review harness.")
+            try:
+                response = review_hook(raw, args.project, args.proposal_reviews, args.harness)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                print("Kestrel proposal review unavailable. Inspect the native hook log.",
+                      file=sys.stderr)
+                response = {}
+            print(json.dumps(response))
+            return
         if args.approval is not None and (
             args.harness not in {"claude-code", "codex"} or args.draft_protocol
         ):

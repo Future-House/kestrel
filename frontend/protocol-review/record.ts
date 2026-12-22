@@ -115,6 +115,13 @@ export type Payload = {
     ended_at: string | null;
     exit_code: number | null;
     project_drift_at_exit: boolean | null;
+    proposal_reviews?: {
+      harness: "codex" | "claude-code" | "antigravity";
+      checks: {status: string; detail: string | null; audit: {findings: AuditFinding[]} | null};
+      feedback: "emitted" | "unchanged" | "budget" | "unavailable";
+      context_bytes: number;
+      delivery?: "unverified" | "recorded" | "missing";
+    }[];
     confirmation_checks?: {
       status: "complete" | "incomplete";
       detail: string | null;
@@ -190,6 +197,11 @@ type Message = {content?: string | Block[]};
 
 export const {experiment, run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups, coverage}: Payload =
   JSON.parse(document.getElementById("payload")!.textContent!);
+export const proposalChecks = new Map(
+  (run?.proposal_reviews ?? []).flatMap((review, i) =>
+    (review.checks.audit?.findings ?? []).map((finding, j) =>
+      ["proposal/" + i + "/" + j, finding] as const))
+);
 export const followUpChecks = new Map(
   (follow_ups ?? []).flatMap((audit, i) =>
     audit.findings.map((finding, j) => ["follow-up/" + i + "/" + j, finding] as const)
