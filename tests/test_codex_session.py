@@ -36,10 +36,11 @@ def response(usage, **overrides):
     )
 
 
-def test_codex_complete_prefix_and_missing_measurements(tmp_path):
+@pytest.mark.parametrize("version", [b"0.174.0", b"0.179.0"])
+def test_codex_complete_prefix_and_missing_measurements(tmp_path, version):
     path = tmp_path / "selected.jsonl"
     path.write_bytes(
-        HEADER
+        HEADER.replace(b"0.174.0", version)
         + response({"input_tokens": 0}) * 2
         + response(None, response_id="unmeasured")
         + response({"total_tokens": 42}, thread_id="another", response_id="other")

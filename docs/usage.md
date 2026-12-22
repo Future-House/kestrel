@@ -14,6 +14,123 @@ Change the example quotation's count from `32` to `33` for a failed finding. Rem
 
 In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
+## Check a batch-confounding claim
+
+At handoff, a project can use `batch_confounding/v1` with three evidence roles.
+Use `methods` for the submitted UTF-8 report, `samples` for the CSV assignments
+for the analyzed samples, and `contrast` for operator-selected JSON with
+`condition_column`, two distinct `groups`, and `batch_column`. Bind the contrast
+to the batch variable meant by the report and to the analyzed cohort.
+
+The verifier looks for stand-alone categorical assertions such as “Condition is
+fully confounded with batch.” It retains the sentence location in the finding.
+Missing assignments produce `unverified`. With complete assignments, a shared
+batch level across both groups contradicts complete confounding for that variable.
+Separate levels support the claim for the supplied two-group contrast. An audit
+without a recognized assertion is `not_applicable`.
+
+The rule tests one declared factor. It does not judge other batch effects, identify
+unknown assignments, or scan arbitrary prose for scientific errors. Run the audit
+on the frozen report and evidence at submission to leave exploratory drafts alone.
+
+## Check a reported subset denominator
+
+Use `subset_fraction/v1` at handoff with a UTF-8 methods `report` and a trusted
+JSON `projection`. The projection supplies `labels` such as `modeled repeat
+keys`, plus `numerator` and `denominator`, each with `count` and `sha256`.
+Generate each count with `kestrel.verification.subset.project_subset_count`
+from the frozen CSV, its unique key column, and a regular expression describing
+the intended subset. This binds the counts to the examined versions even when
+the tables exceed the normal audit file-size limit.
+
+The rule checks explicit statements such as “73 of 1,169 modeled repeat keys.”
+It highlights a mismatch and reports the reproduced counts. The observer selects
+the intended cohort and tables. Reports without a recognized fraction receive
+`not_applicable`.
+
+## Check a directional-balance claim
+
+Use `paired_direction_balance/v1` to check a statement that lower and higher
+paired observations are about even after allocating ties equally. Supply the
+frozen UTF-8 `report`, a `table` CSV, and operator-authored JSON `binding`:
+
+```json
+{
+  "claim": "If the ties are split evenly, the lower/higher split is about even.",
+  "row_column": "class",
+  "row_value": "Background",
+  "lower_column": "n_lower",
+  "higher_column": "n_higher",
+  "tie_column": "n_ties",
+  "total_column": "n_paired",
+  "tolerance_pp": 5
+}
+```
+
+Select the full assertion in its original context. Bind the row and the tolerance
+to the scientific claim and define the tolerance in percentage points from
+50%. The check confirms that the three counts sum to the paired total, splits
+the ties equally, and reports the reproduced shares and the original sentence
+location. If the selected assertion is absent, the requirement is
+`not_applicable`. Ambiguous matches or insufficient count evidence are
+`unverified`. The verifier checks internal consistency with the supplied table.
+The researcher or observer still selects the correct evidence and independently
+validates how the table was calculated when necessary.
+
+## Check a tabular handoff
+
+Run the following commands from the Kestrel checkout to check the local Python stage at handoff.
+[Table-profile example](../examples/pipelines/table-profile)
+
+```sh
+run_dir=$(mktemp -d)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=examples/pipelines/table-profile/files/scripts \
+  kestrel pipeline run-stage examples/pipelines/table-profile profile-table \
+    --executor python:table_workflow:profile_stage --output-dir "$run_dir" \
+    --csv-row-count measurements.csv column_profile.json
+
+kestrel run review "$run_dir/review.html" \
+  --stage-run "$run_dir/profile-table/log/stage_run.json"
+```
+
+`--csv-row-count INPUT OUTPUT` selects a named stage input and a declared output.
+The check runs at handoff and records a finding in `stage_run.json` alongside
+the executor identity, execution ID, and input and output checksums. The
+output is checked from the frozen handoff. Use a fresh stage log directory
+for each attempt so earlier output cannot be attributed to a new execution.
+Repeat `--stage-run` to plot the original and repaired runs together. Select a plot point
+to inspect its saved finding. Add `--review` to the stage command to write
+`review.html` beside `stage_run.json` automatically on each run.
+
+`csv_row_count/v1` independently counts data records in a rectangular UTF-8 CSV
+with a unique, nonempty header. Empty lines are skipped and quoted multiline
+fields count as one record. A JSON profile must report `n_rows` as a nonnegative
+integer. The comparison uses exact equality in rows. Missing or unsupported
+evidence leaves the result `unverified`. Unavailable evidence, including a
+version that changed since runner capture, produces `error`. A verified
+mismatch produces `failed` without affecting the stage exit status. Add
+`--advisory` to print repair advice to stderr for an agent invoking the command.
+
+The check trusts the local runner and its retained receipts. It records the
+input supplied to the stage and the output frozen at handoff. It cannot
+establish what the executor read, attribute how a number was produced, or
+follow arbitrary analysis or sensitivity variants. A passing count covers
+the selected table and profile, and exploratory work needs no analysis plan.
+Keep the receipt and assessed files together to retain their exact versions.
+Standalone audits can also use `csv_row_count/v1` with `table` and `profile`
+roles. In that mode, a pass establishes correspondence between the two
+supplied artifacts.
+
+The check supports independent computational reproduction and leaves exploratory
+work available without preregistration. [TOP 2025](https://www.cos.io/initiatives/top-guidelines),
+[COS preregistration guidance](https://www.cos.io/initiatives/prereg)
+
+Interpreting statistical tests requires full reporting. This runner cannot assess that coverage.
+[ASA statement on p-values](https://www.amstat.org/asa/files/pdfs/P-ValueStatement.pdf)
+
+Findings describe observable discrepancies. Misconduct determinations require additional evidence.
+[ORI federal policy](https://ori.hhs.gov/federal-research-misconduct-policy)
+
 ## Record Pi activity
 
 With Pi 1.8 and `kestrel` on the same `PATH`, run `kestrel init --project` in the study directory to preview approval, then repeat with `--apply` and restart Pi. Managed approval follows the manifest's absolute path, not its contents, and requires Pi project trust. Installing without `--project` grants no manifest approvals. To select a project for one session without installing, use `pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json`. The explicit flag or `KESTREL_PROJECT` overrides managed discovery.

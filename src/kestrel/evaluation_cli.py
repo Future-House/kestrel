@@ -3247,6 +3247,16 @@ def pipeline_run_stage(
             ),
         ),
     ] = None,
+    csv_row_count: Annotated[
+        tuple[str, str] | None,
+        typer.Option(help="Check a CSV input and JSON profile output at a local Python handoff."),
+    ] = None,
+    review: Annotated[
+        bool, typer.Option(help="Write review.html beside the checked stage receipt.")
+    ] = False,
+    advisory: Annotated[
+        bool, typer.Option(help="Print repair advice for a failed handoff check.")
+    ] = False,
 ) -> None:
     """Execute, resume, or finalize one stage and freeze its verified handoff.
 
@@ -3254,8 +3264,13 @@ def pipeline_run_stage(
     turn timeout and sandbox TTL. Without --max-wall-s, supply --handoff-source.
     """
     from kestrel.pipelines import PipelineError, run_pipeline_stage
+    from kestrel.verification import Status
 
     try:
+        if review and csv_row_count is None:
+            raise ValueError("--review requires --csv-row-count")
+        if csv_row_count is not None and not (executor or "").startswith("python:"):
+            raise ValueError("--csv-row-count requires a local Python executor")
         if finalize is not None:
             if allow_paid_api or any(v is not None for v in (
                 executor, resume_state, continuation, observation_timeout_s, ttl_seconds,
@@ -3310,7 +3325,21 @@ def pipeline_run_stage(
             resume_state=resume_state,
             continuation=continuation,
             finalize_state=finalize,
+            csv_row_count=csv_row_count,
+            handoff_advisory=advisory,
         )
+        if record.handoff_advisory and record.handoff_audit:
+            for finding in record.handoff_audit.findings:
+                if finding.status == Status.FAILED:
+                    typer.echo(f"{finding.detail} {finding.next_action}", err=True)
+        if review and record.log_dir:
+            from kestrel.reports.protocol_review import write_review
+
+            log_dir = Path(record.log_dir)
+            try:
+                write_review(log_dir / "review.html", stage_runs=[log_dir / "stage_run.json"])
+            except (OSError, ValueError) as exc:
+                typer.echo(f"Could not export stage review: {exc}", err=True)
         typer.echo(record.model_dump_json(indent=2))
         if record.status != "completed":
             raise typer.Exit(1)

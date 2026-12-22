@@ -437,6 +437,7 @@ function CheckEvidence({id, finding}: {id: string; finding: AuditFinding}) {
         key: role,
         cells: [statusName(role), item.path ?
           <>{item.path}{item.state !== "read" && <> ({statusName(item.state)})</>}
+            {item.sha256 && <small className="block">SHA-256 {item.sha256}</small>}
             {item.detail && <small className="block">{item.detail}</small>}
             {views[role] && <small className="block">{viewNames[views[role]]}</small>}</> :
           statusName(item.state)],
@@ -470,10 +471,11 @@ function ReviewCoverage() {
 function FollowUpChecks() {
   if (!followUpChecks.size) return null;
   return (
-    <Disclosure title="Follow-up checks" defaultOpen>
-      <EvidenceTable headings={["Check added after the run", "Result"]} rows={[...followUpChecks].map(([ref, finding]) => ({
+    <Disclosure title="Additional checks" defaultOpen>
+      <EvidenceTable headings={["Check and subject", "Result"]} rows={[...followUpChecks].map(([ref, finding]) => ({
         key: ref,
-        cells: [<><a href={hrefFor(ref)}>{finding.requirement.obligation}</a><br /><span className="muted">{finding.subject_id}</span></>,
+        cells: [<><a href={hrefFor(ref)}>{finding.requirement.obligation}</a>
+          <small className="block">{finding.subject_id}</small></>,
           <span className={finding.status}>{statusName(finding.status)}</span>],
       }))} />
     </Disclosure>
@@ -969,7 +971,9 @@ function Review() {
       filters: filtersForSelection(defaultExperimentFilters, selection),
     };
   });
-  const [inspectorOpen, setInspectorOpen] = useState(!experiment || !!navigation.selection.session);
+  const receiptOnly = !!experiment && experiment.runs.every(run => !run.session) && followUpChecks.size > 0;
+  const [inspectorOpen, setInspectorOpen] = useState(receiptOnly || !experiment ||
+    !!navigation.selection.session || followUpChecks.has(navigation.selection.ref));
   const [folding, setFolding] = useState(true);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const [marks, setMarks] = useState<readonly Mark[]>(() => coverage?.viewed ?? []);
@@ -1042,7 +1046,8 @@ function Review() {
   const followUp = followUpChecks.get(ref);
   useEffect(() => {
     if (inspectorBodyRef.current) inspectorBodyRef.current.scrollTop = 0;
-  }, [ref]);
+    if (receiptOnly && followUpChecks.has(ref)) document.getElementById("selection")?.scrollIntoView();
+  }, [ref, receiptOnly]);
   useEffect(() => {
     const active = treePaneRef.current?.querySelector(".step[aria-current=true]");
     const canvas = active?.closest(".canvas");
@@ -1078,11 +1083,12 @@ function Review() {
   let title = "Selected node";
   let details: ReactNode;
   if (followUp) {
-    title = "Follow-up check";
+    title = followUp.requirement.id;
     details = <>
       <p><FindingOutcome finding={followUp} /></p>
       <p>{followUp.requirement.obligation}</p>
       <p>{followUp.detail}</p>
+      {followUp.next_action && <p>{followUp.next_action}</p>}
       <CheckedSpans finding={followUp} />
       <MetricComparison finding={followUp} />
       <CheckEvidence id={ref} finding={followUp} />
@@ -1141,9 +1147,9 @@ function Review() {
       </div>
       {experiment && <>
         <ExperimentControls filters={filters} changeFilters={changeFilters} />
-        <ExperimentOverview group={filters.group} visible={visible} selected={session}
+        <ExperimentOverview group={filters.group} visible={visible} selected={session ?? ref}
           selectRun={selectRunFromTable} selectPoint={selectTreeNode} />
-        <h2 id="trajectory-heading">Recorded trajectory</h2>
+        {!receiptOnly && <h2 id="trajectory-heading">Recorded trajectory</h2>}
       </>}
       {!experiment && index.stages.length > 1 && (
         <nav id="stages" aria-label="Recorded stages">
@@ -1154,8 +1160,9 @@ function Review() {
           ))}
         </nav>
       )}
-      <div className="workspace" data-inspector={inspectorOpen ? "open" : "closed"}>
-        <section aria-label="Recorded trajectory" className="tree-pane" ref={treePaneRef}>
+      <div className={receiptOnly ? "workspace receipt-review" : "workspace"}
+        data-inspector={inspectorOpen ? "open" : "closed"}>
+        {!receiptOnly && <section aria-label="Recorded trajectory" className="tree-pane" ref={treePaneRef}>
           {(foldedCount > 0 || !folding || unfolded.size > 0) && <div className="fold-bar">
             {foldedCount > 0 && <small>{foldedCount} passing {foldedCount === 1 ? "result" : "results"} folded</small>}
             <Button type="button" variant="ghost" size="sm" onClick={() => {
@@ -1165,7 +1172,9 @@ function Review() {
           </div>}
           {experiment ? <>
             {!experimentTrees.length && <p className="muted">No matching runs to show in the tree.</p>}
-            {experimentTrees.map(tree => <section className="experiment-tree"
+            {experimentTrees.length > 0 && experimentTrees.every(tree => !tree.recorded) &&
+              <p className="muted">These runs contain handoff receipts. Select a plot point to inspect its check.</p>}
+            {(experimentTrees.some(tree => tree.recorded) ? experimentTrees : []).map(tree => <section className="experiment-tree"
               aria-label={tree.name} key={tree.name}>
               <h3>{tree.name}</h3>
               {tree.recorded !== tree.count && <p className="muted">
@@ -1187,7 +1196,7 @@ function Review() {
               expanded={expanded} onToggle={toggleWorker} onSelect={selectTreeNode}
               onUnfold={unfold} />
           </div>}
-        </section>
+        </section>}
         <Collapsible asChild open={inspectorOpen} onOpenChange={setInspectorOpen}>
           <aside className="inspector" aria-label="Review inspector"
             style={agentLinkStyle(experimentRunsBySession.get(session ?? "")?.agent)}>
@@ -1201,7 +1210,7 @@ function Review() {
                   </>}
                   <ReviewCoverage />
                 </div>
-                <CollapsibleTrigger asChild>
+                {!receiptOnly && <CollapsibleTrigger asChild>
                   <Button id="inspector-toggle" type="button"
                     variant={inspectorOpen ? "ghost" : "outline"} size={inspectorOpen ? "icon" : "sm"}
                     aria-label={inspectorOpen ? "Close sidebar" : undefined}
@@ -1209,7 +1218,7 @@ function Review() {
                     {inspectorOpen ? <RightPanelClose aria-hidden="true" /> :
                       <><RightPanelOpen aria-hidden="true" /><span>Open sidebar</span></>}
                   </Button>
-                </CollapsibleTrigger>
+                </CollapsibleTrigger>}
               </CardHeader>
               <CollapsibleContent className="inspector-body" ref={inspectorBodyRef} forceMount>
                 <CardContent id="selection" aria-live="polite">
