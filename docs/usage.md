@@ -315,6 +315,10 @@ kestrel report --private --trace-project "$PROJECT" --trace-role user \
 
 A trace report includes `trace.json` alongside `research.json`, both pinned by `manifest.json`. It omits tool arguments and results, images, reasoning blocks, compaction summaries, and raw error payloads. Findings and recorded failure flags remain in `research.json`. Ordinary reports do not retain these text blocks. See [provenance exports](../examples/provenance/README.md#retaining-and-sharing-trace-text) for the schema, externally scheduled snapshots, and a reviewed HTTPS handoff.
 
+### Evaluate trajectory text and build a dataset
+
+Use the [scientific trajectory workflow](trajectory-evaluation.md) for local evidence-linked datasets, optional Raven evaluation, and researcher-approved collection.
+
 ### Claude Code and Gemini CLI session import
 
 ```sh
