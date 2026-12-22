@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import re
 import shutil
 import socket
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from kestrel.cli import app
@@ -105,6 +107,44 @@ def workflow(tmp_path):
 
 def _report(*args):
     return CliRunner().invoke(app, ["report", *map(str, args)])
+
+
+def test_astra_indexes_only_unchanged_aggregate_files(workflow, tmp_path):
+    source, _ = workflow
+    native, supplement = tmp_path / "native", tmp_path / "astra"
+    result = _report("--out", native, source)
+    assert result.exit_code == 0, result.output
+    result = _report("--astra", "--out", supplement, source)
+    assert result.exit_code == 0, result.output
+
+    declaration = (supplement / "astra.yaml").read_bytes()
+    analysis = yaml.safe_load(declaration)
+    assert set(analysis) == {"spec_version", "label", "description", "inputs"}
+    assert analysis["spec_version"] == "0.1.0"
+    paths = {entry["path"] for entry in analysis["inputs"].values()}
+    assert paths == {"publication.json", "summary.csv", "methods.md"}
+    assert {file.name for file in supplement.iterdir()} == paths | {"astra.yaml", "manifest.json"}
+    assert not (native / "astra.yaml").exists()
+    for path in paths:
+        assert (supplement / path).read_bytes() == (native / path).read_bytes()
+    manifest = json.loads((supplement / "manifest.json").read_bytes())
+    assert manifest["files"]["astra.yaml"] == hashlib.sha256(declaration).hexdigest()
+
+    result = _report("--astra", "--out", supplement, source)
+    assert result.exit_code != 0
+    assert (supplement / "astra.yaml").read_bytes() == declaration
+
+
+@pytest.mark.parametrize("mode", ["--private", "--preview"])
+def test_astra_rejects_private_and_trace_modes(workflow, tmp_path, mode):
+    source, _ = workflow
+    dest = tmp_path / "rejected"
+    result = _report("--astra", mode, "--out", dest, source)
+    assert result.exit_code != 0
+    message = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--astra requires" in message
+    assert "aggregate report" in message
+    assert not dest.exists()
 
 
 def test_trace_is_opt_in_and_linked(workflow, tmp_path, monkeypatch):

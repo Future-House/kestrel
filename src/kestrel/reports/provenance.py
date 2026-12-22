@@ -362,15 +362,19 @@ def write_research_export(
     max_artifact_bytes: int = 1_048_576,
     trace: dict | None = None,
     trajectory_html: bool = False,
+    astra: bool = False,
 ) -> Path:
     """Atomically publish a new local directory; never overwrite or upload.
 
     Aggregate output is default. Private output additionally contains linked records,
     caller annotations and optionally allowlisted artifact bytes or selected trace text.
+    Set astra=True to index the aggregate files as ASTRA 0.1.0 inputs.
     No raw log is copied. Use a controlled, gitignored destination.
     """
     if (preserve_paths or trace is not None or trajectory_html) and not private:
         raise ValueError("artifact, trace, or trajectory output requires private=True")
+    if astra and (private or notes):
+        raise ValueError("ASTRA export requires an aggregate report without notes")
     sessions = _sessions(sessions)
     record = build_research_record(sessions, notes=notes)
     with _new_directory(destination) as out:
@@ -448,6 +452,23 @@ def write_research_export(
         if trace is not None:
             (out / "trace.json").write_text(
                 json.dumps(trace, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        if astra:
+            (out / "astra.yaml").write_text(
+                'spec_version: "0.1.0"\n'
+                "label: Kestrel research observation supplement\n"
+                "description: Aggregate disclosures from selected saved research sessions.\n"
+                "inputs:\n"
+                "  publication:\n"
+                "    label: Accounting and coverage\n"
+                "    path: publication.json\n"
+                "  summary:\n"
+                "    label: Saved activity counts\n"
+                "    path: summary.csv\n"
+                "  methods:\n"
+                "    label: Methods disclosure draft\n"
+                "    path: methods.md\n",
+                encoding="utf-8",
             )
         files = sorted(p for p in out.rglob("*") if p.is_file())
         (out / "manifest.json").write_text(
