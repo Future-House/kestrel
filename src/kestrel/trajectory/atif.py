@@ -55,9 +55,64 @@ class Anchor(StrictModel):
     text_sha256: Digest
 
 
+class SourceLink(StrictModel):
+    """Map an exported value to an exact value or text span in a local source."""
+
+    path: list[PathPart] = Field(min_length=1)
+    file: Text
+    sha256: Digest
+    source_path: list[PathPart] = Field(default_factory=list)
+    line: int | None = Field(default=None, ge=1)
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=1)
+    observation_ref: str | None = None
+    decode_json: bool = False
+
+    def resolve(self, state: dict, citation: Citation):
+        if citation.path[: len(self.path)] != self.path:
+            raise ValueError("citation does not match the local evidence address")
+        file = Path(self.file)
+        if not file.is_file():
+            raise ValueError("local evidence file is unavailable")
+        if self.line is None:
+            data = file.read_bytes()
+        else:
+            with file.open("rb") as stream:
+                data = next((raw for index, raw in enumerate(stream, 1) if index == self.line), b"")
+        if "sha256:" + hashlib.sha256(data).hexdigest() != self.sha256:
+            raise ValueError("local evidence no longer matches its digest")
+        value = (
+            resolve_value(json.loads(data), Citation(path=self.source_path))
+            if (self.source_path)
+            else data.decode()
+        )
+        if self.decode_json:
+            value = json.loads(value)
+        if self.start is not None or self.end is not None:
+            if (
+                not isinstance(value, str)
+                or self.start is None
+                or self.end is None
+                or not 0 <= self.start < self.end <= len(value)
+            ):
+                raise ValueError("local evidence excerpt is outside the source")
+            value = value[self.start : self.end]
+        if canonical_json(value) != canonical_json(resolve_value(state, Citation(path=self.path))):
+            raise ValueError("local evidence differs from the approved value")
+        return resolve_value(
+            {"value": value},
+            Citation(
+                path=["value", *citation.path[len(self.path) :]],
+                start=citation.start,
+                end=citation.end,
+            ),
+        )
+
+
 class EvidenceLocation(StrictModel):
     citation: Citation
     anchor: Anchor | None = None
+    source: SourceLink | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +121,7 @@ class Projection:
     # Keys are zero-based positions in state.steps. Local-only source map.
     anchors: dict[int, Anchor]
     limitations: tuple[str, ...]
+    sources: tuple[SourceLink, ...] = ()
 
     def locate(self, citation: Citation) -> EvidenceLocation:
         path = citation.path
@@ -73,9 +129,12 @@ class Projection:
             raise ValueError("citation is outside analyzed steps")
         resolve_value(self.state, citation)
         anchor = self.anchors.get(path[1])
-        if self.anchors and (anchor is None or path != ["steps", path[1], "message"]):
-            raise ValueError("citation does not map to a retained message")
-        return EvidenceLocation(citation=citation, anchor=anchor)
+        if path != ["steps", path[1], "message"]:
+            anchor = None
+        source = next((link for link in self.sources if path[: len(link.path)] == link.path), None)
+        if (self.anchors or self.sources) and anchor is None and source is None:
+            raise ValueError("citation does not map to reviewed source evidence")
+        return EvidenceLocation(citation=citation, anchor=anchor, source=source)
 
 
 def load_trace_export(directory: Path) -> tuple[dict, dict]:

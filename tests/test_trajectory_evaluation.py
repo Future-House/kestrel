@@ -282,3 +282,74 @@ def test_dataset_gates_versions_reproducibility_and_split_overlap(synthetic):
     assert output["decisions"][1]["target"]["revises"] == annotation.id
     assert output["decisions"][1]["target"]["origin"] == "model_weak_supervision"
     assert len(output["inputs"]) == 1
+
+
+def test_pi_cli_export_links_native_messages(synthetic, monkeypatch):
+    from typer.testing import CliRunner
+
+    from kestrel.cli import app
+
+    root, dataset = synthetic
+    case = dataset["manifest"]["cases"][0]
+    user, tip = (item["observation_ref"] for item in case["source_map"].values())
+    selection = root / "selection.json"
+    selection.write_text(json.dumps({"tip_ref": tip, "blocks": [[user, 0], [tip, 0]]}))
+    questions = root / "questions.json"
+    questions.write_text(json.dumps([dataset["decisions"][0]["question"]]))
+    exported, plan = root / "reviewed", root / "plan"
+    runner = CliRunner()
+
+    def invoke(*args):
+        result = runner.invoke(app, ["raven", *map(str, args), "--json"])
+        return result.exit_code, json.loads(result.stdout)
+
+    assert invoke("export", root / "private-report", selection, exported)[0] == 0
+    code, preview = invoke(
+        "prepare",
+        exported / "atif.json",
+        questions,
+        plan,
+        "--source-map",
+        exported / "source-map.json",
+    )
+    assert code == 0
+    question = dataset["decisions"][0]["question"]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "mock")
+    monkeypatch.setattr(
+        raven,
+        "_post",
+        lambda *_: {
+            "answers": {
+                question["id"]: {
+                    "type": "noul",
+                    "noul": 0.8,
+                    "evidence": [{"sources": [{"path": ["steps", 1, "message"]}]}],
+                }
+            }
+        },
+    )
+    assert (
+        invoke(
+            "approve",
+            plan,
+            "--request-sha256",
+            preview["request_sha256"],
+            "--scope-sha256",
+            preview["scope_sha256"],
+            "--consent-ref",
+            "test-consent",
+        )[0]
+        == 0
+    )
+    assert invoke("run", plan)[0] == 0
+    code, doc = invoke("inspect", plan)
+    assert code == 0
+    evidence = doc["evidence"][0]
+    assert evidence["native_status"] == "resolved"
+    assert evidence["anchor"]["observation_ref"] == tip
+    assert evidence["value"].startswith("Quoted result")
+    (root / "synthetic-session.jsonl").unlink()
+    code, doc = invoke("inspect", plan)
+    assert code == 1
+    assert doc["status"] == "unavailable_evidence"
+    assert doc["evidence"][0]["native_status"] == "unavailable"

@@ -1,0 +1,74 @@
+[
+  {
+    "accession": "GSM7147946",
+    "day": 6,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "BW25113",
+    "replicate": null
+  },
+  {
+    "accession": "GSM7147950",
+    "day": 6,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "delta lon",
+    "replicate": null
+  },
+  {
+    "accession": "GSM7147955",
+    "day": 14,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "OP50",
+    "replicate": null
+  },
+  {
+    "accession": "GSM7147958",
+    "day": 6,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "OP50",
+    "replicate": null
+  },
+  {
+    "accession": "GSM7147960",
+    "day": 6,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "HT115",
+    "replicate": null
+  },
+  {
+    "accession": "GSM8029693",
+    "day": 6,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "OP50",
+    "replicate": 2
+  },
+  {
+    "accession": "GSM8029694",
+    "day": 6,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "OP50",
+    "replicate": 3
+  },
+  {
+    "accession": "GSM8029695",
+    "day": 14,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "OP50",
+    "replicate": 2
+  },
+  {
+    "accession": "GSM8029696",
+    "day": 14,
+    "phase": "unspecified",
+    "genotype": "N2",
+    "food": "OP50",
+    "replicate": 3
+  }
+]

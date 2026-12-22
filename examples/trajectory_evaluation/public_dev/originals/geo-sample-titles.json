@@ -1,0 +1,51 @@
+{
+  "source": "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE229nnn/GSE229022/soft/GSE229022_family.soft.gz",
+  "gzip_sha256": "sha256:92d70b7b05b8173396d9a412367c8350c5183111643d1800ffea92108537f202",
+  "sample_titles": [
+    {
+      "accession": "GSM7147946",
+      "title": "Day6 Wild-type(N2) feed with E. coli K-12 BW25113",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM7147950",
+      "title": "Day6 Wild-type(N2) feed with E. coli delta lon(Keio collection)",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM7147955",
+      "title": "Day14 Wild-type(N2) feed with E. coli OP50",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM7147958",
+      "title": "Day6 Wild-type(N2) feed with E. coli OP50",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM7147960",
+      "title": "Day6 Wild-type(N2) feed with E. coli HT115",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM8029693",
+      "title": "Day6 Wild-type(N2) feed with E. coli OP50, replicate 2",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM8029694",
+      "title": "Day6 Wild-type(N2) feed with E. coli OP50, replicate 3",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM8029695",
+      "title": "Day14 Wild-type(N2) feed with E. coli OP50, replicate 2",
+      "organism": "Caenorhabditis elegans"
+    },
+    {
+      "accession": "GSM8029696",
+      "title": "Day14 Wild-type(N2) feed with E. coli OP50, replicate 3",
+      "organism": "Caenorhabditis elegans"
+    }
+  ]
+}

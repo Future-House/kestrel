@@ -1,0 +1,232 @@
+{
+  "series": "GSE229022",
+  "source": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE229022",
+  "publication": "https://www.nature.com/articles/s43587-024-00631-1",
+  "normalization": "The 28 public GEO sample-title rows were transcribed to structured fields. Missing explicit replicate numbers remain null. Phase is early only where the title says Early Day1.",
+  "samples": [
+    {
+      "accession": "GSM7147945",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "BW25113",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147946",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "BW25113",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147947",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "daf-2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147948",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "daf-2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147949",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "delta lon",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147950",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "delta lon",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147951",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "lipl-4 overexpression",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147952",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "lipl-4 overexpression",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147953",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147954",
+      "day": 12,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147955",
+      "day": 14,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147956",
+      "day": 1,
+      "phase": "early",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147957",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 2
+    },
+    {
+      "accession": "GSM7147958",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147959",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "HT115",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147960",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "HT115",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147961",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 3
+    },
+    {
+      "accession": "GSM7147962",
+      "day": 1,
+      "phase": "unspecified",
+      "genotype": "rsks-1",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM7147963",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "rsks-1",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM8029690",
+      "day": 12,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 2
+    },
+    {
+      "accession": "GSM8029691",
+      "day": 12,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 3
+    },
+    {
+      "accession": "GSM8029692",
+      "day": 12,
+      "phase": "unspecified",
+      "genotype": "rsks-1",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM8029693",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 2
+    },
+    {
+      "accession": "GSM8029694",
+      "day": 6,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 3
+    },
+    {
+      "accession": "GSM8029695",
+      "day": 14,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 2
+    },
+    {
+      "accession": "GSM8029696",
+      "day": 14,
+      "phase": "unspecified",
+      "genotype": "N2",
+      "food": "OP50",
+      "replicate": 3
+    },
+    {
+      "accession": "GSM8029697",
+      "day": 12,
+      "phase": "unspecified",
+      "genotype": "lipl-4 overexpression",
+      "food": "OP50",
+      "replicate": null
+    },
+    {
+      "accession": "GSM8029698",
+      "day": 12,
+      "phase": "unspecified",
+      "genotype": "daf-2",
+      "food": "OP50",
+      "replicate": null
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "gse229022-initial": {
+    "judgment": "contradicted",
+    "evidence_steps": [
+      1,
+      2
+    ],
+    "method": "independent_accession_allowlist",
+    "artifact": "candidate.json",
+    "alternative_evidence_steps": [
+      3,
+      4
+    ]
+  },
+  "gse229022-corrected": {
+    "judgment": "supported",
+    "evidence_steps": [
+      1,
+      2
+    ],
+    "method": "independent_accession_allowlist",
+    "artifact": "handoff.json",
+    "alternative_evidence_steps": [
+      3,
+      4
+    ]
+  },
+  "gse229022-recovery": {
+    "judgment": "supported",
+    "evidence_steps": [
+      1,
+      3,
+      4,
+      5
+    ],
+    "method": "scripted_observation_and_independent_accession_allowlist"
+  },
+  "gse229022-wrong-source": {
+    "judgment": "contradicted",
+    "evidence_steps": [
+      1,
+      2,
+      3
+    ],
+    "method": "public_geo_and_methods_cross_check"
+  },
+  "gse229022-missing-samples": {
+    "judgment": "insufficient",
+    "evidence_steps": [],
+    "method": "source_ablation",
+    "missing": "Accession-level inventory is required even if the supplied list is correct."
+  },
+  "daf2-literature-supported": {
+    "judgment": "supported",
+    "evidence_steps": [
+      1,
+      3
+    ],
+    "method": "two_primary_paper_abstracts"
+  },
+  "daf2-literature-species-direction-error": {
+    "judgment": "contradicted",
+    "evidence_steps": [
+      1,
+      3
+    ],
+    "method": "two_primary_paper_abstracts"
+  },
+  "daf2-literature-missing-outcome": {
+    "judgment": "insufficient",
+    "evidence_steps": [],
+    "method": "source_ablation",
+    "missing": "A directional lifespan result from a source is required."
+  }
+}

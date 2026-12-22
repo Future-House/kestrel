@@ -51,7 +51,7 @@ def _post(payload: bytes, api_key: str, timeout: float) -> dict:
     except HTTPError as exc:
         exc.close()
         raise RavenError(f"Raven HTTP {exc.code}") from None
-    except (URLError, OSError):
+    except (URLError, OSError, ValueError):
         raise RavenError("Raven connection failed; delivery and billing may be unknown") from None
     if len(raw) > MAX_RESPONSE_BYTES:
         raise RavenError("Raven response too large")
@@ -92,6 +92,20 @@ def prepare_request(projection: Projection, questions: Sequence[Question]) -> tu
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError("Raven request exceeds 40 MB")
     return payload, "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def load_request(payload: bytes, versions: dict[str, int]) -> tuple[dict, list[Question], str]:
+    """Read an exact Kestrel request, rejecting edits and alternate routing."""
+    document = json.loads(payload)
+    questions = [
+        Question.model_validate({**value, "id": key, "version": versions[key]})
+        for key, value in document["questions"].items()
+    ]
+    state = document["state"]
+    expected, digest = prepare_request(Projection(state, {}, ()), questions)
+    if expected != payload or versions.keys() != document["questions"].keys():
+        raise ValueError("request differs from the canonical Raven payload")
+    return state, questions, digest
 
 
 def _number(value, maximum=math.inf):
@@ -157,7 +171,7 @@ def evaluate(
     api_key: str,
     approval: ExternalApproval | None = None,
     timeout: float = 60,
-    transport: Callable[[bytes, str, float], dict] = _post,
+    transport: Callable[[bytes, str, float], dict] | None = None,
 ) -> Evaluation:
     """Send a reviewed request once. A failed POST can still have incurred charges."""
     payload, digest = prepare_request(projection, questions)
@@ -168,10 +182,15 @@ def evaluate(
 
     # Resolve citations on the exact transmitted snapshot, not mutable caller data.
     state = json.loads(payload)["state"]
-    submitted = Projection(state, dict(projection.anchors), projection.limitations)
+    submitted = Projection(
+        state,
+        dict(projection.anchors),
+        projection.limitations,
+        tuple(link.model_copy(deep=True) for link in projection.sources),
+    )
     question_snapshot = [q.model_copy(deep=True) for q in questions]
     before = time.monotonic()
-    response = transport(payload, api_key, timeout)
+    response = (transport or _post)(payload, api_key, timeout)
     elapsed = time.monotonic() - before
     if not isinstance(response, dict) or not isinstance(response.get("answers"), dict):
         raise RavenError("Raven response has no answers object")
@@ -180,7 +199,7 @@ def evaluate(
     metadata = {
         target: response[source]
         for source, target in (("id", "request_id"), ("model", "model"), ("provider", "provider"))
-        if isinstance(response.get(source), str)
+        if isinstance(response.get(source), str) and api_key not in response[source]
     }
     counts = {
         target: usage[source]

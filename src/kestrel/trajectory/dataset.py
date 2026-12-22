@@ -85,6 +85,11 @@ class DatasetCase:
                     i: anchor.model_dump(mode="json")
                     for i, anchor in self.projection.anchors.items()
                 },
+                **(
+                    {"source_links": [s.model_dump(mode="json") for s in self.projection.sources]}
+                    if self.projection.sources
+                    else {}
+                ),
                 "limitations": self.projection.limitations,
                 "annotations": [a.model_dump(mode="json") for a in self.annotations],
             }
@@ -189,6 +194,11 @@ def build_dataset(
                     a.purpose: a.consent_ref for a in (export, training) if a is not None
                 },
                 "limitations": list(projection.limitations),
+                **(
+                    {"source_links": [s.model_dump(mode="json") for s in projection.sources]}
+                    if projection.sources
+                    else {}
+                ),
                 "source_map": {
                     str(i): a.model_dump(mode="json") for i, a in projection.anchors.items()
                 },
