@@ -14,7 +14,7 @@ import {
   addMarks, coverage, coverageDocument, coverageSummary, evidenceMarks, viewState, type Mark, type ViewState,
   checkStatus, linearSessions, completionFindings,
   earlierFailure, entryRef, experiment, findingGroups, findings,
-  compliance, deliveries, findingsAt, followUpChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
+  compliance, deliveries, findingsAt, followUpChecks, proposalChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
   recordedText, run, runNodes, sessionByRef, sessions, stageBySession, toolTargets,
   verdictName, workerHealth, workerName, workerNodes, workers, type Finding, type Observation,
@@ -464,6 +464,38 @@ function ReviewCoverage() {
         {stale > 0 && <>; {stale} viewed only at a different checksum</>}</p>
       <Button type="button" variant="outline" size="sm" onClick={download}>Download review coverage</Button>
     </section>
+  );
+}
+
+function ProposalReviews() {
+  const reviews = run?.proposal_reviews;
+  if (!reviews?.length) return null;
+  const harness = {codex: "Codex", "claude-code": "Claude Code", antigravity: "Antigravity App"};
+  const feedback = {
+    emitted: "Returned by hook", unchanged: "Unchanged", budget: "Context allowance used",
+    unavailable: "Feedback unavailable",
+  };
+  return (
+    <Disclosure title="Desktop proposal reviews" defaultOpen>
+      <EvidenceTable headings={["Harness", "Audit", "Model context"]} rows={reviews.map((row, i) => ({
+        key: String(i),
+        cells: [
+          harness[row.harness],
+          <>
+            {row.checks.detail ?? (row.checks.status === "complete" ? "Complete" : "Incomplete")}
+            {row.checks.audit?.findings.map((finding, j) =>
+              <div key={j}><a href={hrefFor("proposal/" + i + "/" + j)}>
+                {finding.requirement.obligation}
+              </a> <span className={finding.status}>{statusName(finding.status)}</span></div>
+            )}
+          </>,
+          <>{feedback[row.feedback]} ({row.context_bytes} bytes)
+            {row.delivery === "recorded" && <div>Recorded in native trace</div>}
+            {row.delivery === "missing" && <div>Missing from supplied native trace</div>}
+          </>,
+        ],
+      }))} />
+    </Disclosure>
   );
 }
 
@@ -1039,7 +1071,8 @@ function Review() {
     location.hash = hrefFor(target.ref);
   }
 
-  const followUp = followUpChecks.get(ref);
+  const proposal = proposalChecks.get(ref);
+  const followUp = proposal ?? followUpChecks.get(ref);
   useEffect(() => {
     if (inspectorBodyRef.current) inspectorBodyRef.current.scrollTop = 0;
   }, [ref]);
@@ -1078,7 +1111,7 @@ function Review() {
   let title = "Selected node";
   let details: ReactNode;
   if (followUp) {
-    title = "Follow-up check";
+    title = proposal ? "Desktop proposal check" : "Follow-up check";
     details = <>
       <p><FindingOutcome finding={followUp} /></p>
       <p>{followUp.requirement.obligation}</p>
@@ -1219,6 +1252,7 @@ function Review() {
                     {details ?? <p className="muted">Select a node to see its details.</p>}
                   </div>
                 </CardContent>
+                <ProposalReviews />
                 <FollowUpChecks />
                 <SubmissionIndex />
                 {!experiment && <FindingIndex />}

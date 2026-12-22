@@ -102,13 +102,33 @@ class Requirement(StrictModel):
     level: Literal["required", "recommended"] = "required"
 
 
+class ConfirmatoryRerun(StrictModel):
+    """A material endpoint amendment and the exact task it authorizes."""
+
+    previous_endpoint: Text
+    primary_endpoint: Text
+    rationale: Text
+    scope: Text
+    review_artifact: Text
+    inputs: Annotated[list[Text], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def endpoint_changed(self) -> ConfirmatoryRerun:
+        if self.previous_endpoint == self.primary_endpoint:
+            raise ValueError("A primary endpoint amendment must change the endpoint.")
+        return self
+
+
 class Protocol(StrictModel):
     id: Text
     version: Annotated[int, Field(strict=True, ge=1)]
     requirements: Annotated[list[Requirement], Field(min_length=1)]
 
+    rerun: ConfirmatoryRerun | None = None
+
     def digest(self) -> str:
-        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+        data = self.model_dump_json(exclude={"rerun"} if self.rerun is None else None)
+        return hashlib.sha256(data.encode()).hexdigest()
 
     @model_validator(mode="after")
     def unique_requirements(self) -> Protocol:
