@@ -80,6 +80,7 @@ See the [usage guide](docs/usage.md) for configuration, saved-session imports, a
 - [Pipeline packages](docs/pipelines.md) cover stage definitions, handoffs, and workflow variants.
 - [Inventory split review](examples/inventory-review) compares a checked artifact with a delivered version.
 - [Provenance exports](examples/provenance) explain how to retain and share research records.
+- [ASTRA publication supplements](examples/provenance#astra-publication-supplement) show how to reference saved aggregate evidence from MyST.
 - [Issues](https://github.com/Future-House/kestrel/issues) is the place to report a bug or propose a change.
 
 **Citation.** If you use Kestrel in research, cite [this repository](https://github.com/Future-House/kestrel) and record the commit SHA you ran.

@@ -116,6 +116,52 @@ Export uses the existing staged-directory helper and a final rename. Ordinary ex
 
 Use `kestrel report` for a CLI export. Use `--private --notes` or the Python `notes` argument to attach annotations. Use `write_research_export()` in Python to preserve selected artifact bytes. The private and aggregate JSON projections are versioned as `kestrel.research_record/v1` and `kestrel.research_publication/v1`, respectively.
 
+## ASTRA publication supplement
+
+Add `--astra` to an aggregate `kestrel report` export, or pass `astra=True` to
+`write_research_export()`. Kestrel writes an ASTRA 0.1.0 declaration next to the
+native files and records its SHA-256 in `manifest.json`. ASTRA, MySTRA, and
+Lightcone CLI are optional tools. Report generation uses the installed Kestrel
+and its existing dependencies.
+
+```sh
+kestrel report --astra --out "$SUPPLEMENT" "$SESSION"
+```
+
+The declaration indexes `publication.json`, `summary.csv`, and `methods.md` as
+inputs to a publication supplement. Each describes the selected saved sessions.
+The export generates no ASTRA recipes, result provenance, decisions, or
+scientific claims. Keep human-authored rationale and alternatives in the
+author's ASTRA analysis, with their own evidence. Preserve detailed
+observations and audit receipts in the native research record. This flag is
+available for aggregate reporting only.
+
+After reviewing the aggregate for sensitive fingerprints or measurements,
+track the files in the supplement's own local Git repository. ASTRA validates
+from the root of a repository. For an existing analysis, review and declare the
+supplement as a sub-analysis at a suitable path, keeping the input files beside
+its declaration.
+
+```sh
+git -C "$SUPPLEMENT" init
+git -C "$SUPPLEMENT" add -- astra.yaml publication.json summary.csv methods.md manifest.json
+git -C "$SUPPLEMENT" commit -m "Record reviewed research supplement"
+uvx --with astra-spec==0.1.0 --from astra-tools==0.3.0 \
+  astra validate --offline "$SUPPLEMENT"
+```
+
+In a [MySTRA 0.1.0 report](https://github.com/astra-project/MySTRA/tree/v0.1.0)
+rooted at the supplement, use the inputs by address.
+
+```markdown
+:::{astra} inputs.publication
+:::
+```
+
+The ASTRA validator checks the declaration and its references. Compare the
+exported bytes with the native manifest for integrity. Retain the separately
+recorded evidence and check results for protocol and scientific review.
+
 ## Retaining and sharing trace text
 
 [Select roles and preview the scope](../../docs/usage.md#retain-selected-pi-message-text) before exporting. The separate `kestrel.research_trace/v1` file, `trace.json`, uses the same source format, session ID and complete-prefix digest as the private report. Each event has the source line and SHA-256 and joins `research.json` by `observation_ref`. Use the private record for parent links, timestamps, failure flags, usage and audits. `text_blocks` and `tool_calls` preserve native content indexes; `null` means no supported block was recorded for that field. Unselected roles do not get trace events. Text is recorded content, not verified fact or an inferred correction. The export is a partial research record, not a complete notebook or a record of work outside the saved session.

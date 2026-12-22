@@ -132,11 +132,16 @@ def report_command(
     notes: Annotated[
         Path | None, typer.Option(help="Local JSON array of scientific notes for a private export.")
     ] = None,
+    astra: Annotated[
+        bool, typer.Option(help="Index aggregate report files as ASTRA 0.1.0 inputs.")
+    ] = False,
 ) -> None:
     """Export recorded research and a methods disclosure draft for review."""
     try:
         if (trajectory_html or notes is not None) and not private:
             raise ValueError("--trajectory-html and --notes require --private")
+        if astra and private:
+            raise ValueError("--astra requires an aggregate report without --private")
         if (
             trace_role
             or trace_project is not None
@@ -144,6 +149,8 @@ def report_command(
             or archive
             or preview
         ):
+            if astra:
+                raise ValueError("--astra requires --out and an aggregate report")
             if trajectory_html or notes is not None:
                 raise ValueError(
                     "export retained trace text separately from trajectory HTML and notes"
@@ -189,7 +196,12 @@ def report_command(
                 "invalid notes JSON; expected an array of ResearchNote objects"
             ) from exc
         write_research_export(
-            selected, out, private=private, notes=annotations, trajectory_html=trajectory_html
+            selected,
+            out,
+            private=private,
+            notes=annotations,
+            trajectory_html=trajectory_html,
+            astra=astra,
         )
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
