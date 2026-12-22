@@ -17,13 +17,13 @@ small for a generalization claim.
   structured copies of the observed source rows and handoff are included in the two
   membership inputs. A recovery case includes the observed failure and a scripted
   retry before the post-repair audit. Other variants replace the species and assay
-  with contradictory values or withhold the sample-level inventory. [NCBI GEO](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE229022) · [Gao et al., Nature Aging](https://www.nature.com/articles/s43587-024-00631-1)
+  with contradictory values or withhold the sample-level inventory. [NCBI GEO](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE229022) [Gao et al., Nature Aging](https://www.nature.com/articles/s43587-024-00631-1)
 - **Literature evidence tables.** The claim is bounded to reported adult lifespan,
   organism, perturbation, and direction. Two published abstracts support increased
   adult longevity for daf-2 mutant *C. elegans*. The altered table row substitutes
   human for nematode and reverses direction. A third case withholds the source result.
   Source snippets are paraphrases. The benchmark measures fidelity to the cited
-  text. [Kenyon et al., Nature](https://www.nature.com/articles/366461a0) · [Gems et al., Genetics](https://pubmed.ncbi.nlm.nih.gov/9725835/)
+  text. [Kenyon et al., Nature](https://www.nature.com/articles/366461a0) [Gems et al., Genetics](https://pubmed.ncbi.nlm.nih.gov/9725835/)
 
 The replays contain public factual metadata and paraphrases. The candidate mistakes,
 repair, review cutoff, and evidence ablations are scripted. The reference labels are
@@ -60,3 +60,27 @@ step coverage, unresolved citations, latency, token usage, and reported cost whe
 available. Ask a reviewer whether cited passages jointly support the judgment and record
 that assessment independently of step coverage. The runner makes no API requests.
 Scientific comparison requires separate authorization after live provider verification.
+
+
+## Harbor and Inspect AI
+
+Install `harbor==0.29.0` alongside the benchmark runner and add
+`--validate-harbor` to validate each ATIF document during materialization. The
+validator covers ATIF schema, references, and ordering. It does not adjudicate a
+case, approve disclosure, or route a request to a provider.
+
+The Inspect task replays the recorded comparison using public cases and separate
+reference targets. With `inspect-ai==0.3.298` installed, run:
+
+```sh
+inspect eval examples/trajectory_evaluation/public_dev/inspect_task.py \
+  --model mockllm/model -T comparison=public-dev-output/comparison.json \
+  -T arm=deterministic --log-dir inspect-logs
+```
+
+The same task accepts `arm=lexical` or `arm=raven`. Use an existing comparison built
+with `--receipts` to inspect recorded Raven judgments. The replay solver performs
+no inference. Inspect logs retain the observed ATIF, target, recorded outcome,
+evidence coverage, and any available timing and usage. The scores distinguish
+judgments, abstentions, and missing results. The single public transport smoke
+request uses a separate question and cutoff and does not enter this comparison.

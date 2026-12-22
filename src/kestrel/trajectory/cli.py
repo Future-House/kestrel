@@ -60,16 +60,16 @@ def _scope_digest(plan: Plan) -> str:
     return digest_json(plan.model_dump(mode="json"))
 
 
-def _load_plan(directory: Path) -> tuple[Plan, Projection, list[Question], str]:
+def _load_plan(directory: Path) -> tuple[Plan, Projection, list[Question], str, bool]:
     plan = Plan.model_validate(_read_json(directory / "scope.json"))
     body = (directory / "request.json").read_bytes()
-    state, questions, digest = raven.load_request(body, plan.question_versions)
+    state, questions, digest, public_test = raven.load_request(body, plan.question_versions)
     projection = (
         plan.scope.projection(state)
         if plan.scope
         else Projection(state, {}, ("Only the submitted ATIF is available for evidence lookup.",))
     )
-    return plan, projection, questions, digest
+    return plan, projection, questions, digest, public_test
 
 
 @app.command("export")
@@ -106,6 +106,12 @@ def prepare(
     questions: Path,
     out: Path,
     source_map: Annotated[Path | None, typer.Option()] = None,
+    public_test: Annotated[
+        bool,
+        typer.Option(
+            help="Use Raven Free without a ZDR requirement for reviewed public or synthetic data."
+        ),
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Create a local plan containing the exact outgoing JSON and review scope."""
@@ -114,7 +120,7 @@ def prepare(
         state = _read_json(atif)
         questions_list = [Question.model_validate(item) for item in _read_json(questions)]
         projection = scope.projection(state) if scope else Projection(state, {}, ())
-        body, digest = raven.prepare_request(projection, questions_list)
+        body, digest = raven.prepare_request(projection, questions_list, public_test=public_test)
         plan = Plan(question_versions={q.id: q.version for q in questions_list}, scope=scope)
         out.mkdir(mode=0o700)
         _write(out / "request.json", body)
@@ -129,6 +135,7 @@ def prepare(
         scope_sha256=_scope_digest(plan),
         destination=raven.ENDPOINT,
         request_path=str(out / "request.json"),
+        public_test=public_test,
     )
 
 
@@ -136,10 +143,10 @@ def prepare(
 def preview(directory: Path, json_output: JsonOption = False) -> None:
     """Display the exact outgoing request and its separate local scope digest."""
     try:
-        plan, projection, questions, digest = _load_plan(directory)
+        plan, projection, questions, digest, public_test = _load_plan(directory)
     except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
         _error("invalid_plan", str(exc), json_output)
-    body = raven.prepare_request(projection, questions)[0].decode()
+    body = raven.prepare_request(projection, questions, public_test=public_test)[0].decode()
     scope_digest = _scope_digest(plan)
     _emit(
         "preview",
@@ -150,6 +157,7 @@ def preview(directory: Path, json_output: JsonOption = False) -> None:
         request_json=body,
         destination=raven.ENDPOINT,
         scope=plan.model_dump(mode="json"),
+        public_test=public_test,
     )
 
 
@@ -163,7 +171,7 @@ def approve(
 ) -> None:
     """Record a custodian's disclosure and spending approval for both reviewed digests."""
     try:
-        plan, _, _, digest = _load_plan(directory)
+        plan, _, _, digest, _ = _load_plan(directory)
         if digest != request_sha256 or _scope_digest(plan) != scope_sha256:
             _error(
                 "stale_approval",
@@ -202,7 +210,7 @@ def run(directory: Path, json_output: JsonOption = False) -> None:
         _error("approval_required", "Review and approve this plan before submitting.", json_output)
     try:
         approval = Approval.model_validate(_read_json(approval_file))
-        plan, projection, questions, digest = _load_plan(directory)
+        plan, projection, questions, digest, public_test = _load_plan(directory)
     except (ValueError, OSError, KeyError, TypeError, AttributeError):
         _error("stale_approval", "The approved plan could not be verified.", json_output)
     scope_digest = _scope_digest(plan)
@@ -237,13 +245,21 @@ def run(directory: Path, json_output: JsonOption = False) -> None:
 
     before = time.monotonic()
     try:
-        result = raven.evaluate(projection, questions, api_key=key, approval=approval)
+        result = raven.evaluate(
+            projection,
+            questions,
+            api_key=key,
+            approval=approval,
+            public_test=public_test,
+        )
     except raven.RavenError as exc:
         failure = {
             "status": "provider_failure",
             "request_sha256": digest,
             "scope_sha256": scope_digest,
             "message": str(exc),
+            "http_status": exc.http_status,
+            "provider_reason": exc.reason,
             "latency_seconds": time.monotonic() - before,
         }
         try:
@@ -261,6 +277,8 @@ def run(directory: Path, json_output: JsonOption = False) -> None:
             json_output,
             request_sha256=digest,
             latency_seconds=failure["latency_seconds"],
+            http_status=failure["http_status"],
+            provider_reason=failure["provider_reason"],
         )
     try:
         _write_json(directory / "result.json", result.model_dump(mode="json"))
@@ -283,7 +301,7 @@ def run(directory: Path, json_output: JsonOption = False) -> None:
 def inspect(directory: Path, json_output: JsonOption = False) -> None:
     """Verify result identity and open the original evidence for each citation."""
     try:
-        plan, projection, questions, digest = _load_plan(directory)
+        plan, projection, questions, digest, _ = _load_plan(directory)
         attempt = _read_json(directory / "attempt.json")
         if attempt != {"request_sha256": digest, "scope_sha256": _scope_digest(plan)}:
             raise ValueError("attempt belongs to a different approved plan")
@@ -301,6 +319,8 @@ def inspect(directory: Path, json_output: JsonOption = False) -> None:
                 json_output,
                 request_sha256=digest,
                 latency_seconds=failure["latency_seconds"],
+                http_status=failure.get("http_status"),
+                provider_reason=failure.get("provider_reason"),
             )
         result = Evaluation.model_validate(_read_json(result_file))
         if (

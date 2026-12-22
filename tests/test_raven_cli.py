@@ -277,3 +277,40 @@ def test_child_is_explicit_and_missing_child_surfaces(kosmos_export, tmp_path):
     assert scope["parent_session_id"] == "parent-01"
     assert atif["schema_version"] == ATIF_VERSION
     assert [step["message"] for step in atif["steps"]] == ["Child text."]
+
+
+def test_public_test_route_requires_its_own_approval(plan, tmp_path, monkeypatch):
+    strict_dir, strict = plan
+    assert approve(strict_dir, strict)[0].exit_code == 0
+    public = tmp_path / "public-plan"
+    report = tmp_path / "export"
+    response, preview = invoke(
+        "prepare",
+        report / "atif.json",
+        tmp_path / "questions.json",
+        public,
+        "--source-map",
+        report / "source-map.json",
+        "--public-test",
+    )
+    assert response.exit_code == 0 and preview["public_test"]
+    body = json.loads((public / "request.json").read_bytes())
+    assert body["model"] == raven.PUBLIC_TEST_MODEL
+    assert body["provider"] == {"zdr": False, "allow_fallbacks": False}
+    assert json.loads(strict["request_json"])["provider"]["zdr"] is True
+    assert preview["request_sha256"] != strict["request_sha256"]
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake")
+    submissions = []
+
+    def provider(payload, *_):
+        submissions.append(json.loads(payload))
+        return {"answers": {"q": {"type": "noul", "noul": 0.1}}}
+
+    monkeypatch.setattr(raven, "_post", provider)
+    assert approve(public, strict)[1]["status"] == "stale_approval"
+    assert invoke("run", public)[1]["status"] == "approval_required"
+    assert not submissions
+    assert approve(public, preview)[0].exit_code == 0
+    assert invoke("run", public)[1]["status"] == "no_citations"
+    assert submissions == [body]

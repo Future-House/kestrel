@@ -19,6 +19,7 @@ from kestrel.trajectory.evaluation import Evaluation, Judgment
 
 ENDPOINT = "https://openrouter.ai/api/v1/decisions"
 MODEL = "langchain/raven-1"
+PUBLIC_TEST_MODEL = "langchain/raven-1:free"
 MAX_REQUEST_BYTES = 40_000_000
 MAX_RESPONSE_BYTES = 8_000_000
 
@@ -31,6 +32,31 @@ class ExternalApproval(StrictModel):
 
 class RavenError(RuntimeError):
     """Provider errors exclude request and response bodies."""
+
+    def __init__(self, message: str, *, http_status: int | None = None, reason: str | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.reason = reason
+
+
+def _http_failure(exc: HTTPError) -> RavenError:
+    reason = None
+    try:
+        error = json.loads(exc.read(8192)).get("error", {})
+        message = error.get("message", "").lower()
+        if (
+            "data policy" in message
+            or "data policies" in message
+            or "zero data retention" in message
+        ):
+            reason = "provider_data_policy"
+        elif "no endpoints" in message or "no providers" in message:
+            reason = "no_eligible_endpoint"
+    except (AttributeError, OSError, ValueError, RecursionError):
+        pass
+    finally:
+        exc.close()
+    return RavenError(f"Raven HTTP {exc.code}", http_status=exc.code, reason=reason)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -49,8 +75,7 @@ def _post(payload: bytes, api_key: str, timeout: float) -> dict:
         with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
-        exc.close()
-        raise RavenError(f"Raven HTTP {exc.code}") from None
+        raise _http_failure(exc) from None
     except (URLError, OSError, ValueError):
         raise RavenError("Raven connection failed; delivery and billing may be unknown") from None
     if len(raw) > MAX_RESPONSE_BYTES:
@@ -61,7 +86,12 @@ def _post(payload: bytes, api_key: str, timeout: float) -> dict:
         raise RavenError("Raven returned invalid JSON") from None
 
 
-def prepare_request(projection: Projection, questions: Sequence[Question]) -> tuple[bytes, str]:
+def prepare_request(
+    projection: Projection,
+    questions: Sequence[Question],
+    *,
+    public_test: bool = False,
+) -> tuple[bytes, str]:
     """Return the exact outgoing bytes and a digest for a separate disclosure decision."""
     if not 1 <= len(questions) <= 10 or len({q.id for q in questions}) != len(questions):
         raise ValueError("provide one to ten questions with unique IDs")
@@ -76,8 +106,8 @@ def prepare_request(projection: Projection, questions: Sequence[Question]) -> tu
         raise ValueError("provide one nonempty ATIF trajectory per request")
     payload = json.dumps(
         {
-            "model": MODEL,
-            "provider": {"zdr": True, "allow_fallbacks": False},
+            "model": PUBLIC_TEST_MODEL if public_test else MODEL,
+            "provider": {"zdr": not public_test, "allow_fallbacks": False},
             "state": state,
             "questions": {
                 q.id: q.model_dump(mode="json", exclude={"id", "version"}, exclude_none=True)
@@ -94,18 +124,24 @@ def prepare_request(projection: Projection, questions: Sequence[Question]) -> tu
     return payload, "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
-def load_request(payload: bytes, versions: dict[str, int]) -> tuple[dict, list[Question], str]:
-    """Read an exact Kestrel request, rejecting edits and alternate routing."""
+def load_request(
+    payload: bytes,
+    versions: dict[str, int],
+) -> tuple[dict, list[Question], str, bool]:
+    """Read an exact Kestrel request for one of the two supported routing policies."""
     document = json.loads(payload)
     questions = [
         Question.model_validate({**value, "id": key, "version": versions[key]})
         for key, value in document["questions"].items()
     ]
     state = document["state"]
-    expected, digest = prepare_request(Projection(state, {}, ()), questions)
+    public_test = document.get("model") == PUBLIC_TEST_MODEL
+    expected, digest = prepare_request(
+        Projection(state, {}, ()), questions, public_test=public_test
+    )
     if expected != payload or versions.keys() != document["questions"].keys():
         raise ValueError("request differs from the canonical Raven payload")
-    return state, questions, digest
+    return state, questions, digest, public_test
 
 
 def _number(value, maximum=math.inf):
@@ -170,11 +206,12 @@ def evaluate(
     *,
     api_key: str,
     approval: ExternalApproval | None = None,
+    public_test: bool = False,
     timeout: float = 60,
     transport: Callable[[bytes, str, float], dict] | None = None,
 ) -> Evaluation:
     """Send a reviewed request once. A failed POST can still have incurred charges."""
-    payload, digest = prepare_request(projection, questions)
+    payload, digest = prepare_request(projection, questions, public_test=public_test)
     if approval is None or approval.request_sha256 != digest:
         raise ValueError("matching explicit Raven disclosure approval is required")
     if not api_key.strip() or not 0 < timeout < math.inf:
@@ -225,6 +262,11 @@ def evaluate(
         else None,
         limitations=(
             *submitted.limitations,
+            *(
+                ("Public-test routing does not require zero data retention.",)
+                if public_test
+                else ()
+            ),
             "Provider probabilities are uncalibrated.",
             "Resolved citations identify locations; scientific support is unverified.",
         ),

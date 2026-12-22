@@ -147,8 +147,20 @@ invocation directory. `KESTREL_SKIP_DOTENV=1` and pytest disable automatic file 
 Preview, export, and offline tests work without credentials. A configured credential
 provides API access. Approval to disclose the payload and incur any charge is separate.
 
-The request disables provider fallback and requests zero-data-retention routing. Review
-the destination's data handling as part of the approval. [Raven API](https://docs.langchain.com/langsmith/trajectory-model-openrouter) · [OpenRouter Decisions schema](https://openrouter.ai/docs/guides/features/decisions-schema)
+The default request requires OpenRouter zero-data-retention routing. Provider fallback
+is disabled on both routes. For a public or scripted fixture whose custodian accepts
+standard provider retention, prepare a separate plan with `--public-test`:
+
+```sh
+kestrel raven prepare reviewed/atif.json questions.json public-plan \
+  --source-map reviewed/source-map.json --public-test
+kestrel raven preview public-plan
+```
+
+The public-test plan uses OpenRouter's `langchain/raven-1:free` model and does not
+require zero data retention. OpenRouter still applies account privacy settings and
+guardrails. The exact request digest includes the model and routing fields, so obtain
+a new approval for this plan. Review the destination's data handling as part of approval. [Raven API](https://docs.langchain.com/langsmith/trajectory-model-openrouter) [OpenRouter Decisions schema](https://openrouter.ai/docs/guides/features/decisions-schema)
 
 ## Scope and interoperability
 
@@ -161,7 +173,7 @@ the destination's data handling as part of the approval. [Raven API](https://doc
 
 The Pi text projection emits ATIF v1.8 with one step per selected text block. The local map records the original observation reference, source line digest, and block index. Path selection follows saved parents from a caller-supplied tip. A sibling branch needs its own projection. Session IDs, local file paths, reasoning blocks, tool payloads, audit findings, and unselected artifacts stay outside the Pi text projection. Native ordering, forks, verification, and resource accounting remain available in the research record. Instructions or evidence absent from the input set a limit on the judgment. A model's reference to absent evidence can require human review.
 
-Harbor ATIF can represent embedded subagent trajectories and continuations. Raven reads root steps and ignores embedded child trajectories, metrics, and extension fields. Evaluate a child separately if its own bytes are eligible and its identity is known, then join findings to the parent locally. An observed dispatch alone gives no identity for the resulting child work. Caller-supplied ATIF supports evidence paths into nested arguments and tool results. A citation there resolves to the reviewed ATIF document unless the caller has a native source map. The local projection has no importer for arbitrary Harbor runs. [Harbor ATIF RFC](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md) · [ASTRA specification](https://astra-spec.org/0.1.0rc1/) · [Raven input formats](https://docs.langchain.com/langsmith/trajectory-model-openrouter#supported-trajectory-formats)
+Harbor ATIF can represent embedded subagent trajectories and continuations. Raven reads root steps and ignores embedded child trajectories, metrics, and extension fields. Evaluate a child separately if its own bytes are eligible and its identity is known, then join findings to the parent locally. An observed dispatch alone gives no identity for the resulting child work. Caller-supplied ATIF supports evidence paths into nested arguments and tool results. A citation there resolves to the reviewed ATIF document unless the caller has a native source map. The local projection has no importer for arbitrary Harbor runs. [Harbor ATIF RFC](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md) [ASTRA specification](https://astra-spec.org/0.1.0rc1/) [Raven input formats](https://docs.langchain.com/langsmith/trajectory-model-openrouter#supported-trajectory-formats)
 
 ## Local collection for FutureHouse research sessions
 
@@ -204,7 +216,7 @@ result = raven.evaluate(
 )
 ```
 
-The request uses OpenRouter's Decisions API with fallback disabled and ZDR routing requested. Review OpenRouter and LangChain data handling before approving the transfer. LangChain documents US processing for Raven. One request supports up to ten questions with boolean probability (`noul`), categorical choice, or expected ordinal score. A categorical rubric can explicitly include insufficient evidence. Provider refusal, absent answer, invalid answer, and unavailable citation each remain visible. The adapter records observed local call latency and provider-reported usage when supplied. Probabilities and confidence require independent calibration. HTTP failures leave delivery or billing uncertain and the adapter performs one POST without an automatic retry. Check provider activity before submitting a new request after an ambiguous error. LangChain advertises a 5-million-token limit subject to the 40 MB request cap and a possible lower gateway limit. The implementation checks body bytes and leaves token enforcement to the provider. [Raven API and handling](https://docs.langchain.com/langsmith/trajectory-model-openrouter) · [OpenRouter Decisions schema](https://openrouter.ai/docs/guides/features/decisions-schema)
+The request uses OpenRouter's Decisions API with fallback disabled and ZDR routing requested. Review OpenRouter and LangChain data handling before approving the transfer. LangChain documents US processing for Raven. One request supports up to ten questions with boolean probability (`noul`), categorical choice, or expected ordinal score. A categorical rubric can explicitly include insufficient evidence. Provider refusal, absent answer, invalid answer, and unavailable citation each remain visible. The adapter records observed local call latency and provider-reported usage when supplied. Probabilities and confidence require independent calibration. HTTP failures leave delivery or billing uncertain and the adapter performs one POST without an automatic retry. Check provider activity before submitting a new request after an ambiguous error. LangChain advertises a 5-million-token limit subject to the 40 MB request cap and a possible lower gateway limit. The implementation checks body bytes and leaves token enforcement to the provider. [Raven API and handling](https://docs.langchain.com/langsmith/trajectory-model-openrouter) [OpenRouter Decisions schema](https://openrouter.ai/docs/guides/features/decisions-schema)
 
 For a dataset, create a `DatasetCase` with the reviewed projection, a versioned research record reference, task and family, split, grouping keys, declared inference boundary, license metadata, and explicit `Annotation` records. Each annotation references its source and records its method, status, supporting and contradictory evidence, and any revision. An independent audit or expert review can supply a target if it has the required provenance. A model-generated label stays weak supervision. An evidence locator verifies a path and range, while the label source establishes why that evidence bears on the question.
 
@@ -218,13 +230,14 @@ Run the fixture with `python examples/trajectory_evaluation/demo.py /path/to/new
 
 The [public development set](../examples/trajectory_evaluation/public_dev/README.md)
 contains frozen GEO and literature replays, independent reference fields, and an
-offline comparison runner. Two accession checks match the applicable structured
+offline comparison runner. It can validate the inputs with Harbor and replay the
+recorded comparison arms through Inspect AI. Two accession checks match the applicable structured
 membership judgments. The set also exercises recovery, contradictions, and missing
 evidence. The vendor's benchmark is separate from these science questions.
 
 ## Benchmark protocol proposal
 
-Register this as a separate development pilot. Keep the [saved trajectory study](trajectory-study.md) and locked confirmation rules in their existing roles. Use the Kestrel evaluation suite's development cases and independent verifier results when they actually establish the construct. TRACE covers process and evidence grounding, SCI-AGENT-EXAM supplies task and capability diversity, and ResearchFlow-Eval provides a multi-claim execution setting. Start by auditing available trajectories, artifact licenses, contamination, and label independence. Use non-sensitive tasks in the first pilot. [TRACE](https://arxiv.org/abs/2602.21230) · [SCI-AGENT-EXAM](https://arxiv.org/abs/2610.32441) · [ResearchFlow-Eval](https://arxiv.org/abs/2610.18088)
+Register this as a separate development pilot. Keep the [saved trajectory study](trajectory-study.md) and locked confirmation rules in their existing roles. Use the Kestrel evaluation suite's development cases and independent verifier results when they actually establish the construct. TRACE covers process and evidence grounding, SCI-AGENT-EXAM supplies task and capability diversity, and ResearchFlow-Eval provides a multi-claim execution setting. Start by auditing available trajectories, artifact licenses, contamination, and label independence. Use non-sensitive tasks in the first pilot. [TRACE](https://arxiv.org/abs/2602.21230) [SCI-AGENT-EXAM](https://arxiv.org/abs/2610.32441) [ResearchFlow-Eval](https://arxiv.org/abs/2610.18088)
 
 1. Freeze task groups, file hashes, labels, intended inference cutoffs, and model revisions before assessing candidates. Group by source publication, project, underlying task, source dataset, near duplicates, and lineage through connected components of those relationships. Reserve held-out task families, harnesses, and agent models where supported. Retain forks and repeated attempts with their group. Run duplicate checks on normalized content and artifact hashes, then review borderline matches.
 2. Build a question set for evidence integrity, methodology, reasoning process, and efficiency. Check general questions such as whether the agent reran a failing method and domain questions such as whether a control supports a claim. Have two reviewers independently mark reference evidence and adjudicate disagreements while retaining the original labels. Track scientific correctness, outcome quality, method and protocol adherence, novelty, and efficiency as different endpoints. A rigorous negative result can satisfy methodology while leaving an outcome unresolved.
@@ -234,7 +247,7 @@ Register this as a separate development pilot. Keep the [saved trajectory study]
 
 ## Training and collaboration roadmap
 
-LangChain reports a 70M-parameter projector scoring 128-token chunks and a decision model built from Qwen3.6-35B-A3B. It removed eight of 40 layers, routed four experts on trajectory tokens and eight on question tokens, and reused trajectory KV state across questions. These are vendor-reported architecture details and their benchmark is not a science validation. Hosted APIs and public Qwen weights are documented. A public release of Raven's trained components, training code, or serving infrastructure could not be verified. [Raven announcement](https://www.langchain.com/blog/raven-1-evaluating-agent-trajectories) · [Raven technical report](https://www.langchain.com/blog/how-we-built-raven-1-million-token-trajectories) · [Qwen3.6 model card](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)
+LangChain reports a 70M-parameter projector scoring 128-token chunks and a decision model built from Qwen3.6-35B-A3B. It removed eight of 40 layers, routed four experts on trajectory tokens and eight on question tokens, and reused trajectory KV state across questions. These are vendor-reported architecture details and their benchmark is not a science validation. Hosted APIs and public Qwen weights are documented. A public release of Raven's trained components, training code, or serving infrastructure could not be verified. [Raven announcement](https://www.langchain.com/blog/raven-1-evaluating-agent-trajectories) [Raven technical report](https://www.langchain.com/blog/how-we-built-raven-1-million-token-trajectories) [Qwen3.6 model card](https://huggingface.co/Qwen/Qwen3.6-35B-A3B)
 
 | Path | First test and decision |
 | --- | --- |

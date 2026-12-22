@@ -3,7 +3,10 @@
 import argparse
 import json
 import re
+import subprocess
+import sys
 import time
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from kestrel.models.common import DataProvenance, canonical_json
@@ -22,6 +25,7 @@ from kestrel.trajectory.export import file_digest
 from kestrel.verification import Project, Result, Status, Verifier, audit
 
 ROOT = Path(__file__).resolve().parent
+HARBOR_VERSION = "0.29.0"
 EXPECTED = {"GSM7147955", "GSM7147958", "GSM8029693", "GSM8029694", "GSM8029695", "GSM8029696"}
 WORDS = re.compile(r"[a-z0-9]+")
 
@@ -147,7 +151,10 @@ def reference_coverage(indices, reference):
 def raven_receipt(path, case):
     expected = Question.model_validate(case["question"])
     projection = Projection(case["atif"], {}, ())
-    _, request_sha = raven.prepare_request(projection, [expected])
+    request_digests = {
+        raven.prepare_request(projection, [expected], public_test=public_test)[1]
+        for public_test in (False, True)
+    }
     if path is None:
         return {"status": "not_run"}
     if not path.is_file():
@@ -155,12 +162,12 @@ def raven_receipt(path, case):
         if not failure_path.is_file():
             return {"status": "not_run"}
         receipt = read(failure_path)
-        if receipt.get("request_sha256") != request_sha:
+        if receipt.get("request_sha256") not in request_digests:
             raise ValueError(f"{case['id']} has a failure receipt from a different request")
         return {"status": "provider_failure", "latency_seconds": receipt["latency_seconds"]}
     result = Evaluation.model_validate(read(path))
     if (
-        result.request_sha256 != request_sha
+        result.request_sha256 not in request_digests
         or result.input_sha256 != digest_json(case["atif"])
         or len(result.judgments) != 1
         or result.judgments[0].question != expected
@@ -190,7 +197,14 @@ def raven_receipt(path, case):
     }
 
 
-def materialize(out, receipts):
+def materialize(out, receipts, *, validate_harbor=False):
+    if validate_harbor:
+        try:
+            installed = version("harbor")
+        except PackageNotFoundError:
+            installed = None
+        if installed != HARBOR_VERSION:
+            raise ValueError(f"ATIF validation requires harbor=={HARBOR_VERSION}")
     original = ROOT / "originals"
     cases_path = ROOT / "cases.json"
     reference_path = ROOT / "references.json"
@@ -204,7 +218,13 @@ def materialize(out, receipts):
         reference = references[identifier]
         case_dir = out / identifier
         case_dir.mkdir()
-        write(case_dir / "atif.json", case["atif"])
+        atif_path = case_dir / "atif.json"
+        write(atif_path, case["atif"])
+        if validate_harbor:
+            subprocess.run(
+                [sys.executable, "-m", "harbor.utils.trajectory_validator", str(atif_path)],
+                check=True,
+            )
         write(case_dir / "questions.json", [case["question"]])
         arms = {
             "deterministic": deterministic_check(case, case_dir),
@@ -286,5 +306,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="New directory for offline results and ATIF inputs.")
     parser.add_argument("--receipts", type=Path, help="Optional existing per-case Raven results.")
+    parser.add_argument("--validate-harbor", action="store_true", help="Validate ATIF with Harbor.")
     args = parser.parse_args()
-    materialize(args.out, args.receipts)
+    materialize(args.out, args.receipts, validate_harbor=args.validate_harbor)

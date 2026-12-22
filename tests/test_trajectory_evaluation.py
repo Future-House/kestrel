@@ -353,3 +353,17 @@ def test_pi_cli_export_links_native_messages(synthetic, monkeypatch):
     assert code == 1
     assert doc["status"] == "unavailable_evidence"
     assert doc["evidence"][0]["native_status"] == "unavailable"
+
+
+def test_http_failure_keeps_only_safe_route_diagnostics():
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    response = BytesIO(b'{"error":{"message":"No endpoints found matching your data policy"}}')
+    failure = raven._http_failure(
+        HTTPError(raven.ENDPOINT, 404, "unsanitized upstream detail", {}, response)
+    )
+    assert failure.http_status == 404
+    assert failure.reason == "provider_data_policy"
+    assert str(failure) == "Raven HTTP 404"
+    assert response.closed
