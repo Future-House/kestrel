@@ -557,3 +557,20 @@ advice when the matching system message appears in the native recording.
 [`examples/agent-comparison`](../examples/agent-comparison/README.md) automates
 this setup: it launches each agent on the same reviewed tasks in fresh
 workspaces and writes the offline comparison dashboard and a CSV of runs.
+
+## Terminal-Bench-Science runtime pilot
+
+The optional Harbor runtime pilot stages pinned life-sciences tasks with
+separate grading environments. It records artifact checks and compares
+record-only sessions with sessions that receive verification findings. Install
+`fhkestrel[harbor-benchmark]` with Python 3.12 or later.
+
+Run `python -m kestrel.verification.benchmark_pilot --help` for the staging,
+preflight and trial commands. Provide local task packages for staging.
+The trial commands need an operator-provided credential file and explicit spend
+ceiling. Use the offline tests to check local evidence replay, treatment
+routing, and spend-ledger recovery without a provider call.
+
+```sh
+python -m pytest tests/test_harbor_benchmark.py
+```
