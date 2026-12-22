@@ -68,6 +68,7 @@ only-include = [
     "examples/verification",
     "examples/protocol-review",
     "examples/agent-comparison",
+    "examples/model-comparison",
     "frontend/protocol-review",
 
     "examples/trajectory_evaluation",

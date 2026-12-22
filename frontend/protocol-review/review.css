@@ -333,3 +333,7 @@ pre {
 .canvas .step.folded { padding-inline: 1.55rem; border-style: dashed; }
 .checked-span code { overflow-wrap: anywhere; }
 .review-coverage { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; margin-top: .4rem; }
+
+.workspace.receipt-review { display: block; }
+.workspace.receipt-review .inspector { position: static; margin-inline-end: 0; }
+.workspace.receipt-review .inspector-card { max-block-size: none; }

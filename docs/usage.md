@@ -14,6 +14,123 @@ Change the example quotation's count from `32` to `33` for a failed finding. Rem
 
 In Python, use `kestrel.verification.audit(project, root, registry)` with a validated `Project` and a mapping from versioned IDs to `Verifier` instances. Each verifier declares the artifact roles it receives and returns a `Result` from the captured bytes. To load custom code, use a trusted Python caller or `kestrel audit --registry MODULE:ATTRIBUTE`. Passing this option authorizes Python module code to run with your privileges; an artifact or manifest cannot select imports. See [the built-in verifier families and custom example](../examples/scientific_verification).
 
+## Check a batch-confounding claim
+
+At handoff, a project can use `batch_confounding/v1` with three evidence roles.
+Use `methods` for the submitted UTF-8 report, `samples` for the CSV assignments
+for the analyzed samples, and `contrast` for operator-selected JSON with
+`condition_column`, two distinct `groups`, and `batch_column`. Bind the contrast
+to the batch variable meant by the report and to the analyzed cohort.
+
+The verifier looks for stand-alone categorical assertions such as “Condition is
+fully confounded with batch.” It retains the sentence location in the finding.
+Missing assignments produce `unverified`. With complete assignments, a shared
+batch level across both groups contradicts complete confounding for that variable.
+Separate levels support the claim for the supplied two-group contrast. An audit
+without a recognized assertion is `not_applicable`.
+
+The rule tests one declared factor. It does not judge other batch effects, identify
+unknown assignments, or scan arbitrary prose for scientific errors. Run the audit
+on the frozen report and evidence at submission to leave exploratory drafts alone.
+
+## Check a reported subset denominator
+
+Use `subset_fraction/v1` at handoff with a UTF-8 methods `report` and a trusted
+JSON `projection`. The projection supplies `labels` such as `modeled repeat
+keys`, plus `numerator` and `denominator`, each with `count` and `sha256`.
+Generate each count with `kestrel.verification.subset.project_subset_count`
+from the frozen CSV, its unique key column, and a regular expression describing
+the intended subset. This binds the counts to the examined versions even when
+the tables exceed the normal audit file-size limit.
+
+The rule checks explicit statements such as “73 of 1,169 modeled repeat keys.”
+It highlights a mismatch and reports the reproduced counts. The observer selects
+the intended cohort and tables. Reports without a recognized fraction receive
+`not_applicable`.
+
+## Check a directional-balance claim
+
+Use `paired_direction_balance/v1` to check a statement that lower and higher
+paired observations are about even after allocating ties equally. Supply the
+frozen UTF-8 `report`, a `table` CSV, and operator-authored JSON `binding`:
+
+```json
+{
+  "claim": "If the ties are split evenly, the lower/higher split is about even.",
+  "row_column": "class",
+  "row_value": "Background",
+  "lower_column": "n_lower",
+  "higher_column": "n_higher",
+  "tie_column": "n_ties",
+  "total_column": "n_paired",
+  "tolerance_pp": 5
+}
+```
+
+Select the full assertion in its original context. Bind the row and the tolerance
+to the scientific claim and define the tolerance in percentage points from
+50%. The check confirms that the three counts sum to the paired total, splits
+the ties equally, and reports the reproduced shares and the original sentence
+location. If the selected assertion is absent, the requirement is
+`not_applicable`. Ambiguous matches or insufficient count evidence are
+`unverified`. The verifier checks internal consistency with the supplied table.
+The researcher or observer still selects the correct evidence and independently
+validates how the table was calculated when necessary.
+
+## Check a tabular handoff
+
+Run the following commands from the Kestrel checkout to check the local Python stage at handoff.
+[Table-profile example](../examples/pipelines/table-profile)
+
+```sh
+run_dir=$(mktemp -d)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=examples/pipelines/table-profile/files/scripts \
+  kestrel pipeline run-stage examples/pipelines/table-profile profile-table \
+    --executor python:table_workflow:profile_stage --output-dir "$run_dir" \
+    --csv-row-count measurements.csv column_profile.json
+
+kestrel run review "$run_dir/review.html" \
+  --stage-run "$run_dir/profile-table/log/stage_run.json"
+```
+
+`--csv-row-count INPUT OUTPUT` selects a named stage input and a declared output.
+The check runs at handoff and records a finding in `stage_run.json` alongside
+the executor identity, execution ID, and input and output checksums. The
+output is checked from the frozen handoff. Use a fresh stage log directory
+for each attempt so earlier output cannot be attributed to a new execution.
+Repeat `--stage-run` to plot the original and repaired runs together. Select a plot point
+to inspect its saved finding. Add `--review` to the stage command to write
+`review.html` beside `stage_run.json` automatically on each run.
+
+`csv_row_count/v1` independently counts data records in a rectangular UTF-8 CSV
+with a unique, nonempty header. Empty lines are skipped and quoted multiline
+fields count as one record. A JSON profile must report `n_rows` as a nonnegative
+integer. The comparison uses exact equality in rows. Missing or unsupported
+evidence leaves the result `unverified`. Unavailable evidence, including a
+version that changed since runner capture, produces `error`. A verified
+mismatch produces `failed` without affecting the stage exit status. Add
+`--advisory` to print repair advice to stderr for an agent invoking the command.
+
+The check trusts the local runner and its retained receipts. It records the
+input supplied to the stage and the output frozen at handoff. It cannot
+establish what the executor read, attribute how a number was produced, or
+follow arbitrary analysis or sensitivity variants. A passing count covers
+the selected table and profile, and exploratory work needs no analysis plan.
+Keep the receipt and assessed files together to retain their exact versions.
+Standalone audits can also use `csv_row_count/v1` with `table` and `profile`
+roles. In that mode, a pass establishes correspondence between the two
+supplied artifacts.
+
+The check supports independent computational reproduction and leaves exploratory
+work available without preregistration. [TOP 2025](https://www.cos.io/initiatives/top-guidelines),
+[COS preregistration guidance](https://www.cos.io/initiatives/prereg)
+
+Interpreting statistical tests requires full reporting. This runner cannot assess that coverage.
+[ASA statement on p-values](https://www.amstat.org/asa/files/pdfs/P-ValueStatement.pdf)
+
+Findings describe observable discrepancies. Misconduct determinations require additional evidence.
+[ORI federal policy](https://ori.hhs.gov/federal-research-misconduct-policy)
+
 ## Record Pi activity
 
 With Pi 1.8 and `kestrel` on the same `PATH`, run `kestrel init --project` in the study directory to preview approval, then repeat with `--apply` and restart Pi. Managed approval follows the manifest's absolute path, not its contents, and requires Pi project trust. Installing without `--project` grants no manifest approvals. To select a project for one session without installing, use `pi -e "$(kestrel verify pi-extension)" --kestrel-project kestrel.verify.json`. The explicit flag or `KESTREL_PROJECT` overrides managed discovery.
@@ -344,6 +461,55 @@ kestrel compare-report --input path/to/comparison_out/comparison.json --out path
 ```
 
 The command requires a fresh `--out` directory and writes `comparison.json` (`kestrel.ab_comparison/v1`, with SHA-256 output checksums), `report.md`, and paired `*.svg` / `*.png` figures (`overlap_and_anchor`, `deterministic_checks`, `blinded_support`, and `cost_and_yield`, each generated when its corresponding input section is present). Pass `--no-figures` to write only `comparison.json` and `report.md` without Matplotlib. Working-anchor agreement metrics (recall, precision, F1, Jaccard, and overlap concordance) measure concordance against a reference set rather than primary-source ground truth, so supply `--audit` for blinded primary-source support rates with 95% Wilson score confidence intervals. Unposted spend remains `null` in `comparison.json` and is never plotted at `$0` in `cost_and_yield`; lower-bound, upper-bound, multi-turn, and incomplete child-usage caveats are carried through to both the Markdown table and figure annotations.
+
+## Compare several models with one reference
+
+`kestrel compare-models` reports how far each arm of a model comparison departs from one reference arm, and what each arm cost. The input is a `kestrel.model_comparison/v1` JSON file with a value and an optional cost for every arm, case and measure, where lower values are better. See [an example input and a seqforge importer](../examples/model-comparison).
+
+```sh
+kestrel compare-models --input comparison-input.json --out path/to/new_dir
+```
+
+Add `--importer MODULE:ATTRIBUTE` to read another format. The attribute receives the file's bytes and returns a `ModelComparison`. This option runs Python code with your privileges, so name only code you trust. `--no-figures` writes the JSON and Markdown without Matplotlib; otherwise install `fhkestrel[reports]`.
+
+An arm's added value, `excess` in the JSON, is its value minus the reference's value on the same case. The interval on its mean comes from redrawing whole cases, with the draws, seed and quantiles given in the input. The default quantiles are 5% and 95%, so the upper end is a one-sided 95% bound and the pair is not a 95% confidence interval. With a margin, an arm is non-inferior when the upper end is below it, beyond the margin when the lower end is above it, and inconclusive otherwise. An arm that lacks a case gets no verdict. Each measure keeps its own verdict.
+
+Kestrel computes these results itself. If the input also reports them, a difference above 1e-9 stops the command before it writes anything.
+
+The new directory holds `comparison.json` with SHA-256 checksums of the input and outputs, `report.md`, and paired SVG and PNG figures: `added_by_arm`, `added_by_cost`, one `added_by_case_N` per arm, and `differences_by_kind` or `breakdown` when the input supplies them. Passing the written `comparison.json` back as `--input` renders it again and checks its saved results. `report.md` names each figure that was left out and why. An arm's cost is unknown when any of its completed cases has no cost, and unknown cost is never drawn as $0. The cost basis comes from the input and is printed on the figure.
+
+The values measure distance from a reference arm. They are not error rates, because the reference can be wrong too. The interval covers variation between cases only; it does not cover variation between replicates beyond what each case's mean already contains.
+
+## Watch labllm tasks while they run
+
+`kestrel watch-tasks` checks the task folders that labllm writes, such as those of seqforge passes, against a plan made beforehand. It polls because these passes write from their own process, where agent hooks do not see them.
+
+```sh
+kestrel watch-tasks plan.json --out path/to/watch_dir
+```
+
+The plan is `kestrel.task_watch/v1` JSON. It names the task kind and version, the cases, the task folders of each arm with one folder per replicate, the model for each role, the only models a restricted role may use, a ceiling per pass, a stall time, and the path and SHA-256 of a registration file. See [the plan template](../examples/model-comparison/seqforge-watch.json). Relative paths start at the plan's directory.
+
+The command polls every 30 seconds, or every `--interval` seconds, until every planned case has an ending and no process holds a task. `--once` polls one time. To continue after a restart, pass the same plan and `--out`.
+
+Findings come in three groups. `harness` covers models, versions, spend, stopped passes, missing or unexpected cases, and stalls. `results` lists refused and unsettled cases and failed answer checks, which are outcomes to review and not harness failures. `study` covers version differences between tasks, the registration and the comparison report.
+
+The output directory holds these files:
+
+- `findings.jsonl` has one line each time a finding's status or detail changes, with the time of the poll.
+- `audit.json` has all current findings. `kestrel run review review.html --follow-up path/to/watch_dir/audit.json` opens them in the review dashboard.
+- `snapshots/` has the small JSON files that were checked, without answers. They keep the first 300 characters of reasons and failed-check messages, which can quote source text. Inspect them before sharing.
+- `kestrel.verify.json` repeats the checks with `kestrel audit --registry kestrel.integrations.labllm_watch:REGISTRY`.
+
+If the plan names a `comparison` file, the watch makes the `compare-models` report once, after every task has finished and the file can be read. `--importer` works as it does for `compare-models`. Only the command line can name an importer, because it runs code with your privileges. The watch never makes the comparison file itself.
+
+The watch opens each database read-only, in one short transaction per poll, and never stops, repairs or writes to a run. These limits follow from what labllm records:
+
+- The database has no times. The registration is shown to precede the outcomes only if the watch saw the planned file while no task had an outcome. Otherwise the order cannot be established.
+- A pass records its spend when it ends. Until then the spend is reported as unknown, not zero.
+- A held task without new outcomes for the stall time is reported as possibly stalled. One slow case looks the same.
+- Models are compared by provider and name, not by settings such as effort.
+- Only database layout 3 is read. A database with another layout, one that is busy, one left in the middle of a write, and a deleted folder each get their own finding.
 
 ## Read existing run records
 
