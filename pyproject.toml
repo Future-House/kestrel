@@ -24,6 +24,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# Host-side Terminal-Bench-Science pilot, with its grading harness pinned.
+harbor-benchmark = ["harbor==0.30.0", "openai>=3,<4", "python-dotenv>=1,<2"]
 # Aviary environment adapter (KestrelTaskEnv / ArtifactTaskDataset).
 aviary = ["fhaviary>=0.30"]
 # LDP agent adapter (run an ldp.Agent as an agent under test).
