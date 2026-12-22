@@ -90,6 +90,7 @@ class Arm(StrictModel):
     id: Identifier
     label: Text
     models: dict[str, str] = Field(default_factory=dict, description="Model by role.")
+    size: Text | None = Field(default=None, description="Published parameter count, if any.")
     replicates: int | None = Field(default=None, ge=1)
     cases: dict[Text, CaseResult]
     missing: dict[Text, str] = Field(
@@ -107,7 +108,7 @@ class Arm(StrictModel):
 
 class MeasureResult(StrictModel):
     value: float
-    excess: float
+    excess: float = Field(description="Added value over the reference.")
     interval: tuple[float, float]
     verdict: Verdict | None
     no_verdict_reason: str | None = None
@@ -363,7 +364,7 @@ def interval_text(comparison: ModelComparison) -> str:
     """Say what the interval is, without calling it a two-sided confidence interval."""
     low, high = (f"{100 * end:.4g}%" for end in comparison.bootstrap.ends)
     return (
-        f"The interval runs from the {low} to the {high} quantile of the mean excess over "
+        f"The interval runs from the {low} to the {high} quantile of the mean added value over "
         f"{comparison.bootstrap.draws:,} redraws of whole cases (seed {comparison.bootstrap.seed}),"
         f" so its upper end is a one-sided {high} bound"
     )
@@ -396,7 +397,9 @@ def render_markdown(comparison: ModelComparison) -> str:
         "a distance from the reference arm's results. The reference is an arm of this comparison, "
         "so disagreement with it is not an error rate.",
         "",
-        f"Excess is an arm's value minus the reference's own value on the same case. "
+        f"Added value is an arm's value minus the reference's own value on the same case. The "
+        "reference's own value is how far its repeated runs differ from each other, "
+        "where the source measures it that way. "
         f"{interval_text(comparison)}.",
         "",
     ]
@@ -439,7 +442,7 @@ def render_markdown(comparison: ModelComparison) -> str:
                 ]
             rows.append(row)
     lines += _table(
-        ["Arm", "Measure", "Cases", "Value", "Excess", "Interval", "Replicate noise", "Verdict"],
+        ["Arm", "Measure", "Cases", "Value", "Added", "Interval", "Replicate noise", "Verdict"],
         rows,
     )
     lines += [
@@ -461,12 +464,21 @@ def render_markdown(comparison: ModelComparison) -> str:
                 "unknown" if cost is None else f"${cost:.4f}",
                 f"{result.cost_known_cases} of {result.completed_cases}",
                 "unknown" if arm.replicates is None else arm.replicates,
+                arm.size or "not given",
                 ", ".join(f"{role}: {model}" for role, model in sorted(arm.models.items()))
                 or "not given",
             ]
         )
     lines += _table(
-        ["Arm", "Cost per case", "Completed cases with a known cost", "Replicates", "Models"], rows
+        [
+            "Arm",
+            "Cost per case",
+            "Completed cases with a known cost",
+            "Replicates",
+            "Parameters",
+            "Models",
+        ],
+        rows,
     )
     rows = [
         [arm.label, case, arm.missing.get(case, "no result recorded")]

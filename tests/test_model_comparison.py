@@ -166,11 +166,11 @@ def test_the_example_writes_checked_figures_and_names_what_it_leaves_out(tmp_pat
         assert sha256((out / name).read_bytes()).hexdigest() == digest
     stems = [figure["stem"] for figure in written["figures"]]
     assert stems == [
-        "excess_by_arm",
-        "cost_and_excess",
-        "case_excess_1",
-        "case_excess_2",
-        "case_excess_3",
+        "added_by_arm",
+        "added_by_cost",
+        "added_by_case_1",
+        "added_by_case_2",
+        "added_by_case_3",
         "differences_by_kind",
     ]
     for stem in stems:
@@ -179,7 +179,7 @@ def test_the_example_writes_checked_figures_and_names_what_it_leaves_out(tmp_pat
         svg = (out / f"{stem}.svg").read_text()
         assert "Synthetic model comparison" not in svg
         assert not set("·•") & set(svg)
-    cost = (out / "cost_and_excess.svg").read_text()
+    cost = (out / "added_by_cost.svg").read_text()
     assert "Small model" not in cost and "Medium model" in cost
     assert "synthetic list price" in cost
     report = (out / "report.md").read_text()
@@ -201,9 +201,9 @@ def test_many_arms_a_breakdown_and_an_arm_without_cases_are_drawn_or_named(tmp_p
     write_report(_comparison(*arms, _arm("empty", [])), tmp_path / "out")
     written = json.loads((tmp_path / "out" / "comparison.json").read_text())
     stems = {figure["stem"] for figure in written["figures"]}
-    assert {"cost_and_excess_1", "cost_and_excess_2", "breakdown"} <= stems
+    assert {"added_by_cost_1", "added_by_cost_2", "breakdown"} <= stems
     assert "differences_by_kind" not in stems
-    assert any(o.startswith("Empty is in no figure of excess") for o in written["omissions"])
+    assert any(o.startswith("Empty is in no figure of added value") for o in written["omissions"])
     assert any("difference figure was left out" in o for o in written["omissions"])
     assert "No verdict: no completed case" in (tmp_path / "out" / "report.md").read_text()
 
@@ -268,6 +268,7 @@ def test_the_seqforge_importer_reads_with_and_without_a_judge(importer):
     assert [m.id for m in both.measures] == ["strict", "meaning"]
     pairs = {arm.id: arm.differences.comparisons for arm in both.arms}
     assert pairs == {"base": 6, "near": 24}
+    assert [arm.label for arm in both.arms] == ["base", "near"]
     assert "outside the comparison" in render_markdown(both)
 
     alone = importer(json.dumps(_seqforge(judge=False)).encode())
