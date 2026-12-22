@@ -48,6 +48,35 @@ It highlights a mismatch and reports the reproduced counts. The observer selects
 the intended cohort and tables. Reports without a recognized fraction receive
 `not_applicable`.
 
+## Check a directional-balance claim
+
+Use `paired_direction_balance/v1` to check a statement that lower and higher
+paired observations are about even after allocating ties equally. Supply the
+frozen UTF-8 `report`, a `table` CSV, and operator-authored JSON `binding`:
+
+```json
+{
+  "claim": "If the ties are split evenly, the lower/higher split is about even.",
+  "row_column": "class",
+  "row_value": "Background",
+  "lower_column": "n_lower",
+  "higher_column": "n_higher",
+  "tie_column": "n_ties",
+  "total_column": "n_paired",
+  "tolerance_pp": 5
+}
+```
+
+Select the full assertion in its original context. Bind the row and the tolerance
+to the scientific claim and define the tolerance in percentage points from
+50%. The check confirms that the three counts sum to the paired total, splits
+the ties equally, and reports the reproduced shares and the original sentence
+location. If the selected assertion is absent, the requirement is
+`not_applicable`. Ambiguous matches or insufficient count evidence are
+`unverified`. The verifier checks internal consistency with the supplied table.
+The researcher or observer still selects the correct evidence and independently
+validates how the table was calculated when necessary.
+
 ## Check a tabular handoff
 
 Run the following commands from the Kestrel checkout to check the local Python stage at handoff.

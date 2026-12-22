@@ -13,6 +13,7 @@ from pydantic import Field
 from kestrel.models.common import StrictModel
 from kestrel.models.scoped_evidence import ScopedProposal
 from kestrel.verification import Result, Span, Status, Text, Verifier
+from kestrel.verification.balance import PAIRED_DIRECTION_BALANCE
 from kestrel.verification.design import BATCH_CONFOUNDING
 from kestrel.verification.scientific import SCIENTIFIC
 from kestrel.verification.subset import SUBSET_FRACTION
@@ -138,6 +139,7 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
     {
         **SCIENTIFIC,
         "batch_confounding/v1": BATCH_CONFOUNDING,
+        "paired_direction_balance/v1": PAIRED_DIRECTION_BALANCE,
         "subset_fraction/v1": SUBSET_FRACTION,
         ROW_COUNT_ID: CSV_ROW_COUNT,
         "exact_quote/v1": Verifier(
