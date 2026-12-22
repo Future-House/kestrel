@@ -13,6 +13,7 @@ from kestrel.reports.figures import DOUBLE_COLUMN_WIDTH, publication_style, save
 from kestrel.reports.model_comparison import (
     Arm,
     Figure,
+    Measure,
     ModelComparison,
     arm_label,
     interval_text,
@@ -44,6 +45,21 @@ def _wrap(text: str, width: int) -> str:
     return "\n".join(textwrap.wrap(text, width)) or text
 
 
+def _added(comparison: ModelComparison, measure: Measure, arm: Arm | None = None) -> str:
+    """Name what is plotted, and the arm too when the figure shows only one."""
+    versus = f"{arm.label} vs " if arm else "vs "
+    return (
+        _wrap(f"Added {measure.label}", 40)
+        + "\n"
+        + _wrap(versus + comparison.reference_arm.label, 40)
+    )
+
+
+def _named(comparison: ModelComparison, arm: Arm) -> str:
+    size = f"\n{_wrap(arm.size, 28)}" if arm.size else ""
+    return _wrap(arm_label(comparison, arm), 28) + size
+
+
 def _others(comparison: ModelComparison) -> list[Arm]:
     """The arms with something to draw against the reference."""
     return [
@@ -73,7 +89,7 @@ def _guides(ax: Any, comparison: ModelComparison, *, vertical: bool) -> None:
 def _guide_handles(comparison: ModelComparison) -> list[Any]:
     from matplotlib.lines import Line2D
 
-    handles = [Line2D([], [], color=_INK, linewidth=0.8, label="No excess")]
+    handles = [Line2D([], [], color=_INK, linewidth=0.8, label="Same as reference")]
     if comparison.margin is not None:
         handles.append(
             Line2D(
@@ -90,7 +106,7 @@ def _guide_handles(comparison: ModelComparison) -> list[Any]:
 
 def _excess_figure(comparison: ModelComparison, out: Path) -> Rendered:
     arms = _others(comparison)
-    height = max(2.0, 0.36 * len(arms) + 1.3)
+    height = max(2.0, 0.5 * len(arms) + 1.3)
     fig = Canvas(figsize=(_width(comparison), height), layout="constrained")
     for i, (ax, measure) in enumerate(
         zip(
@@ -105,21 +121,21 @@ def _excess_figure(comparison: ModelComparison, out: Path) -> Rendered:
             ax.plot(got.interval, (row, row), color=_ACCENT, linewidth=1.8, zorder=2, **_BUTT)
             ax.plot(got.excess, row, "o", color=_ACCENT, markersize=6, zorder=3)
         if i == 0:
-            ax.set_yticks(range(len(arms)), [_wrap(arm_label(comparison, a), 24) for a in arms])
+            ax.set_yticks(range(len(arms)), [_named(comparison, a) for a in arms])
         ax.tick_params(axis="y", length=0)
         ax.set_ylim(len(arms) - 0.5, -0.5)
-        ax.set_xlabel(_wrap(f"Excess, {measure.label}", 34))
+        ax.set_xlabel(_added(comparison, measure))
         ax.grid(axis="x", color=_GRID, linewidth=0.5)
         ax.set_axisbelow(True)
     fig.legend(handles=_guide_handles(comparison), loc="outside upper right", ncols=2, fontsize=8)
-    save_figure(fig, out / "excess_by_arm")
+    save_figure(fig, out / "added_by_arm")
     margin = "" if comparison.margin is None else " The dashed line is the margin."
     caption = (
-        f"Mean excess over the reference {comparison.reference_arm.label} for each arm, one panel "
+        f"Mean added value over {comparison.reference_arm.label} for each arm, one panel "
         f"per measure. {interval_text(comparison)}. The solid line at zero is the reference."
         f"{margin}"
     )
-    return [Figure(stem="excess_by_arm", caption=caption)], []
+    return [Figure(stem="added_by_arm", caption=caption)], []
 
 
 def _cost_figures(comparison: ModelComparison, out: Path) -> Rendered:
@@ -140,7 +156,7 @@ def _cost_figures(comparison: ModelComparison, out: Path) -> Rendered:
     groups = [priced[i : i + len(_SERIES)] for i in range(0, len(priced), len(_SERIES))]
     highest = max(c for c in costs.values() if c is not None)
     for number, group in enumerate(groups, 1):
-        stem = "cost_and_excess" if len(groups) == 1 else f"cost_and_excess_{number}"
+        stem = "added_by_cost" if len(groups) == 1 else f"added_by_cost_{number}"
         fig = Canvas(figsize=(_width(comparison), 3.7), layout="constrained")
         handles: list[Any] = []
         for i, (ax, measure) in enumerate(
@@ -181,7 +197,7 @@ def _cost_figures(comparison: ModelComparison, out: Path) -> Rendered:
                 )
             ax.set_xlim(0, highest * 1.1 if highest else 1)
             ax.locator_params(axis="x", nbins=5)
-            ax.set_ylabel(_wrap(f"Excess, {measure.label}", 34))
+            ax.set_ylabel(_added(comparison, measure))
             ax.tick_params(axis="y", labelleft=True)
             ax.grid(color=_GRID, linewidth=0.5)
             ax.set_axisbelow(True)
@@ -202,10 +218,10 @@ def _cost_figures(comparison: ModelComparison, out: Path) -> Rendered:
             Figure(
                 stem=stem,
                 caption=(
-                    "Mean cost per case against mean excess, one panel per measure. Vertical lines "
-                    f"are the excess intervals. {interval_text(comparison)}. The cost basis is "
-                    f"{comparison.cost_basis}. Costs carry no interval, and an arm with an unknown "
-                    "cost is not drawn."
+                    "Mean cost per case against mean added value, one panel per measure. "
+                    f"Vertical lines are the intervals. {interval_text(comparison)}. "
+                    f"The cost basis is {comparison.cost_basis}. Costs carry no interval, "
+                    "and an arm with an unknown cost is not drawn."
                 ),
             )
         )
@@ -246,32 +262,32 @@ def _case_figures(comparison: ModelComparison, out: Path) -> Rendered:
             )
             if i == 0:
                 ax.set_yticks(range(len(order)) if named else [], order if named else [])
-                ax.set_ylabel("Case" if named else "Case, ordered by excess")
+                ax.set_ylabel("Case" if named else "Case, ordered by added value")
             ax.tick_params(axis="y", length=0, labelsize=7)
             ax.set_ylim(-0.8, len(order) - 0.2)
             ax.set_xlim(min(bounds) - pad, max(bounds) + pad)
-            ax.set_xlabel(_wrap(f"Excess, {measure.label}", 34))
+            ax.set_xlabel(_added(comparison, measure, arm))
             ax.grid(axis="x", color=_GRID, linewidth=0.5)
             ax.set_axisbelow(True)
         from matplotlib.lines import Line2D
 
-        mean = Line2D([], [], color=_MUTED, linewidth=1.2, linestyle=":", label="Mean excess")
+        mean = Line2D([], [], color=_MUTED, linewidth=1.2, linestyle=":", label="Mean")
         fig.legend(
             handles=[*_guide_handles(comparison), mean],
             loc="outside upper right",
             ncols=3,
             fontsize=8,
         )
-        stem = f"case_excess_{number}"
+        stem = f"added_by_case_{number}"
         save_figure(fig, out / stem)
         unnamed = "" if named else " Case names and values are in comparison.json."
         figures.append(
             Figure(
                 stem=stem,
                 caption=(
-                    f"Excess on each case for {arm_label(comparison, arm)}. Every panel lists the "
-                    f"cases in order of excess in {first.label}. The dotted line is the mean. All "
-                    f"arms use the same horizontal scale.{unnamed}"
+                    f"Added value on each case for {arm_label(comparison, arm)}. Every panel "
+                    f"lists the cases in order of added {first.label}. "
+                    f"The dotted line is the mean. All arms use the same horizontal scale.{unnamed}"
                 ),
             )
         )
@@ -383,7 +399,7 @@ def render(comparison: ModelComparison, out: Path) -> Rendered:
     """Draw what ``comparison`` supports. Return the figures and why any were left out."""
     figures: list[Figure] = []
     omissions = [
-        f"{a.label} is in no figure of excess, because it completed no case."
+        f"{a.label} is in no figure of added value, because it completed no case."
         for a in comparison.arms
         if not comparison.results[a.id].completed_cases
     ]

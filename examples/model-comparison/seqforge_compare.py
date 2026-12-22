@@ -23,7 +23,14 @@ from kestrel.reports.model_comparison import (
 
 MEASURES = {
     "strict": "strict disagreement",
-    "meaning": "disagreement in meaning",
+    "meaning": "semantic disagreement",
+}
+#: Parameter counts from the model cards on Hugging Face, read 2026-12-22. A model without an entry
+#: is reported without a size. No published count was found for GPT-6 Sol or GPT-6 Luna.
+SIZES = {
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": "552B backbone, 8B/16B active",
+    "Qwen/Qwen4-35B-A3B": "35B, 3B active",
+    "thinkingmachines/inkling-2-small": "594B, 17B active",
 }
 COST_BASIS = "first-paid cost including provider prompt-cache discounts"
 
@@ -44,6 +51,17 @@ def _measured(source: dict[str, Any]) -> list[str]:
     return found
 
 
+def _writer(arm: dict[str, Any]) -> str:
+    return arm["models"].get("writer", "")
+
+
+def _label(name: str, source: dict[str, Any]) -> str:
+    """The writer's full model name, or the arm's own name when two arms share a writer."""
+    writers = [_writer(arm) for arm in source["arms"].values()]
+    writer = _writer(source["arms"][name])
+    return writer.rsplit("/", 1)[-1] if writer and writers.count(writer) == 1 else name
+
+
 def _arm(name: str, source: dict[str, Any], measures: list[str]) -> Arm:
     said, reference = source["arms"][name], source["arms"][source["reference"]]
     studies = said.get("studies") or {}
@@ -56,7 +74,8 @@ def _arm(name: str, source: dict[str, Any], measures: list[str]) -> Arm:
     )
     return Arm(
         id=name,
-        label=name,
+        label=_label(name, source),
+        size=next((s for m, s in SIZES.items() if _writer(said).endswith(m)), None),
         models=said["models"],
         replicates=runs,
         cases={
@@ -91,6 +110,9 @@ def read(raw: bytes) -> ModelComparison:
     notes = [
         "One case is one study. A value is the share of the claims compared that two readings give "
         "differently, averaged over pairs of replicates.",
+        "Strict disagreement compares ontology ids when both values have them, then numbers, then "
+        "words without case, spacing or punctuation. "
+        "Semantic disagreement does not count values that a judge model finds to mean the same.",
         "A reading that one side refused counts as disagreement on every claim and adds no kind of "
         "difference.",
     ]
@@ -100,7 +122,7 @@ def read(raw: bytes) -> ModelComparison:
             "reworded counts toward strict disagreement only."
         )
     else:
-        notes.append("No judge ran, so disagreement in meaning was not measured.")
+        notes.append("No judge ran, so semantic disagreement was not measured.")
     return ModelComparison(
         title="Writer model comparison",
         reference=source["reference"],

@@ -1,6 +1,6 @@
 # Compare several models with a reference
 
-`kestrel compare-models` reports each arm's excess over one reference arm, an interval from redrawing whole cases, and a verdict against a non-inferiority margin. Rendering needs `fhkestrel[reports]`.
+`kestrel compare-models` reports how much each arm adds to one reference arm's own value, an interval from redrawing whole cases, and a verdict against a non-inferiority margin. Rendering needs `fhkestrel[reports]`.
 
 [`synthetic.json`](synthetic.json) shows the input format, `kestrel.model_comparison/v1`. All of its numbers are invented. It includes an arm with an unknown cost and an arm that lacks a case. Run this from the checkout root:
 
@@ -22,6 +22,7 @@ PYTHONPATH=examples/model-comparison kestrel compare-models \
 The importer passes on seqforge's own means, intervals and `non_inferior` flags. Kestrel recomputes them from the per-study values and stops without writing a report if any differ.
 
 - One case is one study. The studies are those that every replicate of the reference ended.
-- `strict` counts reworded values as different. `meaning` needs a judge, and is absent when none ran.
+- Strict disagreement (`strict`) counts reworded values as different. Semantic disagreement (`meaning`) needs a judge, and is absent when none ran.
+- Arms are labelled with the writer model's full name. Published parameter counts come from the `SIZES` table in the importer.
 - Costs are what the answers cost when first paid. They include provider prompt-cache discounts, so they can be lower than list price.
 - The file has no breakdown by label, so the report has no breakdown figure.
