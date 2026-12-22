@@ -176,6 +176,7 @@ class _HookHarness:
     marker: str
     hook: dict = field(default_factory=dict)
     require_project_cwd: bool = False
+    settings_key: str = "hooks"
 
 
 _CLAUDE_MARKER = " # kestrel-managed-claude-v1 sha256="
@@ -187,6 +188,10 @@ _HOOK_HARNESSES = {
     "codex": _HookHarness(
         "Codex", ".codex/hooks.json", "PostToolUse", "^apply_patch$",
         " # kestrel-managed-codex-v1 sha256=",
+    ),
+    "antigravity": _HookHarness(
+        "Antigravity App", ".agents/hooks.json", "PostToolUse", "write_file|edit_file",
+        " # kestrel-managed-antigravity-v1 sha256=", settings_key="kestrel-rerun-review",
     ),
     "gemini": _HookHarness(
         "Gemini CLI", ".gemini/settings.json", "AfterTool", "^write_file$",
@@ -209,6 +214,7 @@ def _hook_group(
     advisory: bool = False,
     draft_protocol: bool = False,
     approval: Path | None = None,
+    proposal_reviews: Path | None = None,
 ) -> dict:
     spec = _HOOK_HARNESSES[harness]
     command = shlex.join(
@@ -227,12 +233,14 @@ def _hook_group(
                 else ["--mode", "advisory" if advisory else "record"]
             ),
             *(["--approval", str(approval)] if approval is not None else []),
+            *(["--proposal-reviews", str(proposal_reviews)] if proposal_reviews else []),
         ]
     )
     return _sealed_group(
         {
             "matcher": "startup" if draft_protocol else spec.matcher,
-            "hooks": [{"type": "command", "command": command, **spec.hook}],
+            "hooks": [{"type": "command", "command": command, **spec.hook,
+                       **({"timeout": 15} if proposal_reviews else {})}],
         },
         spec.marker,
     )
@@ -286,15 +294,22 @@ def _managed_hook(hooks: dict, target: Path, marker: str) -> tuple[str, int] | N
 def _hook_settings(
     harness: str, action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
     draft_protocol: bool = False, approval: Path | None = None,
+    proposal_reviews: Path | None = None,
 ) -> None:
     spec = _HOOK_HARNESSES[harness]
     target = manifest.parent / spec.settings
     before, settings = _read_settings(target)
-    hooks = settings.get("hooks", {})
+    hooks = settings.get(spec.settings_key, {})
     if not isinstance(hooks, dict):
         raise ValueError(f"Expected a {spec.label} settings object with a hook list at {target}.")
     owned = _managed_hook(hooks, target, spec.marker)
     current = hooks[owned[0]][owned[1]] if owned else None
+    if harness == "antigravity" and current is None and spec.settings_key in settings:
+        raise ValueError(f"Existing Antigravity hook definition at {target}.")
+    if proposal_reviews and current:
+        command = current["hooks"][0]["command"].rpartition(spec.marker)[0]
+        if "--proposal-reviews" not in shlex.split(command):
+            raise ValueError(f"Existing Kestrel hook at {target}. Use a fresh proposal workspace.")
     event = "SessionStart" if draft_protocol else spec.event
     if not isinstance(hooks.get(event, []), list):
         raise ValueError(f"Expected a {spec.label} hook list for {event} at {target}.")
@@ -311,7 +326,8 @@ def _hook_settings(
         _, version = project_version(manifest)
         check_approval(approval, manifest, version)
     desired = _hook_group(
-        harness, manifest, advisory=advisory, draft_protocol=draft_protocol, approval=approval
+        harness, manifest, advisory=advisory, draft_protocol=draft_protocol, approval=approval,
+        proposal_reviews=proposal_reviews,
     )
     unchanged = bool(owned and owned[0] == event and current == desired)
     if action == "status":
@@ -342,7 +358,7 @@ def _hook_settings(
             del hooks[previous_event]
     if action == "remove":
         if not hooks:
-            settings.pop("hooks", None)
+            settings.pop(spec.settings_key, None)
         verb = "Remove"
     else:
         verb = "Update" if owned else "Install"
@@ -350,7 +366,7 @@ def _hook_settings(
             hooks[event][owned[1]] = desired
         else:
             hooks.setdefault(event, []).append(desired)
-        settings["hooks"] = hooks
+        settings[spec.settings_key] = hooks
         if draft_protocol:
             typer.echo(f"Request a protocol draft at Claude Code startup in {manifest.parent}.")
         else:
@@ -365,7 +381,7 @@ def _hook_settings(
     _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
     typer.echo(
         f"{spec.label} hook {'removed' if action == 'remove' else 'installed'}. "
-        f"Restart {spec.label}."
+        + ("Start a fresh local session." if proposal_reviews else f"Restart {spec.label}.")
     )
 
 

@@ -659,7 +659,9 @@ def write_review(
     )
     payload = {
         "experiment": experiment.model_dump(mode="json") if experiment else None,
-        "run": receipt.model_dump(mode="json") if receipt else None,
+        "run": receipt.model_dump(
+            mode="json", exclude={"proposal_reviews": {"__all__": {"project", "transcript"}}},
+        ) if receipt else None,
         "label": label,
         "missing_root": missing_root,
         "record": record,
@@ -673,7 +675,14 @@ def write_review(
         "versions": versions,
         "compliance": _compliance(receipt, index, links, versions, deliveries),
         "deliveries": [delivery.model_dump(mode="json") for delivery in deliveries],
-        "follow_ups": [report.model_dump(mode="json") for report in audits],
+        "follow_ups": [
+            *(
+                [receipt.preflight.audit.model_dump(mode="json")]
+                if receipt and receipt.preflight and receipt.preflight.audit
+                else []
+            ),
+            *[report.model_dump(mode="json") for report in audits],
+        ],
         "coverage": viewed
         and {
             "viewed": viewed.model_dump(mode="json")["viewed"],

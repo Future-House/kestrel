@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -14,6 +16,8 @@ import typer
 from pydantic import Field, model_validator
 
 from kestrel.agent_session import AGENT_SESSION_ENV, refuse_in_agent_session
+from kestrel.api.files import atomic_write_text
+from kestrel.integrations.codex_proposals import app as codex_proposals_app
 from kestrel.models.common import StrictModel
 from kestrel.verification import (
     Amendment,
@@ -30,6 +34,7 @@ from kestrel.verification.builtins import BUILTINS
 from kestrel.verification.scoped_gate import ScopedDecision, decide
 
 app = typer.Typer(help="Start and review protocol-scoped Pi runs.", no_args_is_help=True)
+app.add_typer(codex_proposals_app, name="codex-proposals")
 Manifest = Annotated[Path, typer.Option(help="Project manifest, at the root of the Pi workspace.")]
 DEFAULT_PROJECT = Path("kestrel.verify.json")
 
@@ -38,6 +43,12 @@ class Mode(StrEnum):
     EXPLORE = "explore"
     DRAFT = "draft"
     CONFIRM = "confirm"
+
+
+class DesktopHarness(StrEnum):
+    CODEX = "codex"
+    CLAUDE = "claude-code"
+    ANTIGRAVITY = "antigravity"
 
 
 class ProtocolVersion(StrictModel):
@@ -53,6 +64,8 @@ class Approval(StrictModel):
     protocol: ProtocolVersion
     approved_by: str = Field(min_length=1)
     approved_at: datetime
+    decision: Literal["approve", "revise", "decline"] = "approve"
+    rerun_inputs: dict[str, str] | None = None
 
 
 class ConfirmationChecks(StrictModel):
@@ -60,6 +73,27 @@ class ConfirmationChecks(StrictModel):
     detail: str | None = None
     audit: Audit | None = None
     assessment: AssessmentState | None = None
+
+
+class ProposalReview(StrictModel):
+    schema_version: Literal["kestrel.rerun_review/v1"] = "kestrel.rerun_review/v1"
+    harness: Literal["codex", "claude-code", "antigravity"]
+    project: str
+    session: str
+    tool_call: str
+    transcript: str | None
+    hook_sha256: str
+    review_digest: str | None
+    project_sha256: str
+    input_sha256: dict[str, str]
+    checks: ConfirmationChecks
+    fingerprint: str
+    context_bytes: int
+    context_sha256: str | None = None
+    turn_id: str | None = None
+    native_step: int | None = None
+    delivery: Literal["unverified", "recorded", "missing"] = "unverified"
+    feedback: Literal["emitted", "unchanged", "budget", "unavailable"]
 
 
 class Run(StrictModel):
@@ -74,6 +108,8 @@ class Run(StrictModel):
     exit_code: int | None = None
     project_drift_at_exit: bool | None = None
     confirmation_checks: ConfirmationChecks | None = None
+    preflight: ConfirmationChecks | None = None
+    proposal_reviews: list[ProposalReview] = Field(default_factory=list)
 
 
 class Entry(StrictModel):
@@ -178,9 +214,119 @@ def check_confirmation_plan(project: Project) -> None:
                 if requirement.level == "required":
                     covered.add(path)
 
+    rerun = project.protocol.rerun
+    if rerun:
+        inputs = {artifact_path(name) for name in rerun.inputs}
+        review_path = artifact_path(rerun.review_artifact)
+        if (
+            None in inputs
+            or len(inputs) != len(rerun.inputs)
+            or inputs.intersection(outputs)
+            or review_path not in inputs
+        ):
+            raise ValueError("Rerun inputs must include the review artifact and exclude outputs.")
+        review_subjects = [
+            subject
+            for subject in project.subjects
+            if rerun.review_artifact in subject.evidence.values()
+        ]
+        if (
+            not review_subjects
+            or any(
+                artifact_path(name) not in inputs
+                for subject in review_subjects
+                for name in subject.evidence.values()
+            )
+            or not any(
+                requirement.level == "required" and requirement.applies_to == subject.kind
+                for subject in review_subjects
+                for requirement in project.protocol.requirements
+            )
+        ):
+            raise ValueError("The review artifact needs a required check over pinned inputs.")
+        if any(
+            artifact_path(name) not in inputs and artifact_path(name) not in outputs
+            for subject in project.subjects
+            for name in subject.evidence.values()
+        ):
+            raise ValueError("Rerun evidence must be declared as an input or output.")
+
     uncovered = [str(path) for path in outputs if path not in covered]
     if uncovered:
         raise ValueError("Outputs without a required check: " + ", ".join(uncovered) + ".")
+
+
+def rerun_inputs(
+    plan: Project, manifest: Path, *, allow_missing: bool = False,
+) -> dict[str, str] | None:
+    if plan.protocol.rerun is None:
+        return None
+    inputs = {}
+    for name in plan.protocol.rerun.inputs:
+        evidence, _ = _capture(manifest.parent, name)
+        if evidence.sha256 is None:
+            if allow_missing:
+                continue
+            raise ValueError(f"Cannot capture rerun input {name}.")
+        inputs[name] = evidence.sha256
+    return inputs
+
+
+def review_digest(version: ProtocolVersion, inputs: dict[str, str] | None) -> str:
+    if inputs is None:
+        return version.project_sha256
+    payload = json.dumps([version.project_sha256, inputs], sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def rerun_audit(
+    manifest: Path,
+    version: ProtocolVersion,
+    inputs: dict[str, str],
+    *,
+    changed: str | None = None,
+    isolated: bool = False,
+) -> ConfirmationChecks:
+    args = [sys.executable, *(["-I"] if isolated else []),
+            "-m", "kestrel", "audit", str(manifest), "--json"]
+    if changed is not None:
+        args.extend(["--changed", changed])
+    try:
+        result = subprocess.run(args, capture_output=True, check=True, timeout=5)
+        report = Audit.model_validate_json(result.stdout)
+    except subprocess.TimeoutExpired:
+        return ConfirmationChecks(
+            status="incomplete",
+            assessment=AssessmentState.TECHNICAL_ERROR,
+            detail="The rerun audit exceeded its five-second deadline.",
+        )
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return ConfirmationChecks(
+            status="incomplete",
+            assessment=AssessmentState.TECHNICAL_ERROR,
+            detail="The rerun audit could not run.",
+        )
+    if (
+        not report.findings
+        or report.protocol_sha256 != version.protocol_sha256
+        or any(
+            ev.path in inputs and ev.sha256 != inputs[ev.path]
+            for finding in report.findings
+            for ev in finding.evidence.values()
+        )
+    ):
+        return ConfirmationChecks(
+            status="incomplete",
+            assessment=AssessmentState.OUTSTANDING,
+            detail="The audit did not capture the approved protocol and evidence versions.",
+            audit=report,
+        )
+    blocked = any(
+        finding.status != Status.PASSED
+        for finding in report.findings
+        if finding.requirement.level == "required"
+    )
+    return ConfirmationChecks(status="incomplete" if blocked else "complete", audit=report)
 
 
 def finish_confirmation(receipt: Run, manifest: Path) -> ConfirmationChecks:
@@ -199,6 +345,9 @@ def finish_confirmation(receipt: Run, manifest: Path) -> ConfirmationChecks:
             detail="The approved project changed.",
         )
     assert receipt.project is not None
+    if receipt.project.protocol.rerun:
+        assert receipt.approval and receipt.approval.rerun_inputs and receipt.protocol
+        return rerun_audit(manifest, receipt.protocol, receipt.approval.rerun_inputs)
     try:
         report = audit(receipt.project, manifest.parent, BUILTINS)
     except (OSError, ValueError):
@@ -241,6 +390,13 @@ def check_approval(path: Path | None, project: Path, version: ProtocolVersion) -
         raise ValueError(
             "Protocol drift or project mismatch. Review and approve the current project."
         )
+    if approval.decision != "approve":
+        raise ValueError(
+            f"Scientist decision is {approval.decision}. Confirmation requires approval."
+        )
+    plan, current = project_version(project)
+    if current != version or approval.rerun_inputs != rerun_inputs(plan, project):
+        raise ValueError("Rerun inputs or project changed. Request a new review.")
     return approval
 
 
@@ -257,6 +413,37 @@ def status(
         plan, version = project_version(project)
         typer.echo(version.model_dump_json(indent=2))
         check_confirmation_plan(plan)
+        if rerun := plan.protocol.rerun:
+            inputs = rerun_inputs(plan, project, allow_missing=True)
+            assert inputs is not None
+            typer.echo(f"Proposed endpoint: {rerun.previous_endpoint} -> {rerun.primary_endpoint}")
+            typer.echo(f"Scientific rationale: {rerun.rationale}")
+            typer.echo(f"Authorization scope: {rerun.scope}")
+            typer.echo(f"Authorized outputs: {', '.join(plan.outputs or [])}")
+            missing = sorted(set(rerun.inputs) - inputs.keys())
+            if missing:
+                typer.echo("Inputs pending operator staging: " + ", ".join(missing))
+            else:
+                typer.echo(json.dumps(
+                    {"reviewed_digest": review_digest(version, inputs), "inputs": inputs}, indent=2,
+                ))
+            report = rerun_audit(project, version, inputs, changed=rerun.review_artifact)
+            if report.detail:
+                typer.echo(report.detail)
+            if report.audit:
+                for finding in report.audit.findings:
+                    typer.echo(f"{finding.subject_id} / {finding.status.value}. {finding.detail}")
+                    for metric in finding.comparisons or []:
+                        typer.echo(
+                            f"  {metric.name}: {metric.reported:g} reported, "
+                            f"{metric.reproduced:g} saved source."
+                        )
+                    for evidence in finding.evidence.values():
+                        typer.echo(f"  Evidence: {evidence.path}")
+            if report.status != "complete":
+                raise ValueError("Review evidence did not pass the required check.")
+            if missing:
+                raise ValueError("Stage all declared inputs before approval.")
         check_approval(approval, project, version)
         typer.echo("Confirmation available with recorded operator approval.")
     except (OSError, ValueError) as exc:
@@ -267,9 +454,10 @@ def status(
 @app.command("approve")
 def approve(
     approval: Annotated[Path, typer.Argument(help="New approval file outside the workspace.")],
-    reviewed_digest: Annotated[str, typer.Option(help="Reviewed project_sha256 from run status.")],
+    reviewed_digest: Annotated[str, typer.Option(help="Reviewed digest from run status.")],
     by: Annotated[str, typer.Option(help="Scientist recording the approval.")],
     project: Manifest = DEFAULT_PROJECT,
+    decision: Annotated[str, typer.Option(help="approve, revise, or decline.")] = "approve",
 ) -> None:
     """Record the scientist's approval of the exact reviewed manifest."""
     try:
@@ -278,19 +466,61 @@ def approve(
         approval = external_path(approval, project)
         plan, version = project_version(project)
         check_confirmation_plan(plan)
-        if version.project_sha256 != reviewed_digest or not by.strip():
-            raise ValueError("Approval requires the reviewed project digest and scientist name.")
+        inputs = rerun_inputs(plan, project)
+        if review_digest(version, inputs) != reviewed_digest or not by.strip():
+            raise ValueError("Approval requires the reviewed digest and scientist name.")
+        if decision not in ("approve", "revise", "decline"):
+            raise ValueError("Choose approve, revise, or decline.")
+        if decision == "approve" and (rerun := plan.protocol.rerun):
+            assert inputs is not None
+            if (
+                rerun_audit(project, version, inputs, changed=rerun.review_artifact).status
+                != "complete"
+            ):
+                raise ValueError("Cannot approve while required review evidence is incomplete.")
         record = Approval(
             project_path=str(project),
             protocol=version,
             approved_by=by.strip(),
             approved_at=datetime.now(UTC),
+            decision=decision,
+            rerun_inputs=inputs,
         )
         with NamedTemporaryFile(mode="w", dir=approval.parent, encoding="utf-8") as stream:
             stream.write(record.model_dump_json(indent=2) + "\n")
             stream.flush()
             os.link(stream.name, approval)
-        typer.echo(f"Approval recorded for {version.protocol_sha256} at {approval}.")
+        typer.echo(f"Scientist decision recorded for {version.protocol_sha256} at {approval}.")
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("proposal-hook")
+def proposal_hook(
+    harness: DesktopHarness,
+    journal: Path,
+    project: Manifest = DEFAULT_PROJECT,
+    apply: bool = False,
+    remove: bool = False,
+) -> None:
+    """Preview, install or remove the project-local desktop proposal hook."""
+    from kestrel.installation import _hook_settings
+
+    try:
+        project = project.parent.resolve() / project.name
+        spec, _ = project_version(project)
+        if spec.protocol.rerun is None:
+            raise ValueError("A versioned rerun protocol is required.")
+        if harness == DesktopHarness.CODEX and not remove:
+            from kestrel.integrations.codex_proposals import enrolled
+
+            if enrolled(project.parent):
+                raise ValueError("Remove the global project enrollment before adding a local hook.")
+        journal = external_path(journal, project)
+        _hook_settings(
+            harness, "remove" if remove else "init", project,
+            apply=apply, advisory=True, proposal_reviews=journal,
+        )
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -310,12 +540,21 @@ def start(
         Path | None,
         typer.Option(help="External input path disclosed only to confirmation."),
     ] = None,
+    proposal_reviews: Annotated[
+        Path | None, typer.Option(help="Desktop proposal journal to retain with confirmation.")
+    ] = None,
+    proposal_trace: Annotated[
+        list[Path] | None,
+        typer.Option(help="Completed native proposal trace for delivery evidence.")
+    ] = None,
     print_mode: Annotated[
         bool,
         typer.Option("--print", help="Run a single live Pi turn without the interactive UI."),
     ] = False,
 ) -> None:
     """Launch Pi with the project audit hook and save a run receipt."""
+    run_lock = ExitStack()
+    workspace = None
     try:
         # Anchor to the manifest's directory, even when no draft exists.
         project = project.parent.resolve() / project.name
@@ -339,7 +578,28 @@ def start(
                 )
             check_confirmation_plan(spec)
             approved = check_approval(approval, project, version)
+            if (rerun := spec.protocol.rerun) and (prompt != rerun.scope or held_out is not None):
+                raise ValueError("Supply the exact approved rerun task and declared inputs.")
             prompt += "\n\nApproved scientific outputs: " + json.dumps(spec.outputs)
+        reviews = []
+        if proposal_reviews is not None:
+            from kestrel.integrations.rerun_review import read_reviews, reconcile_trace
+
+            if approved is None or version is None or approved.rerun_inputs is None:
+                raise ValueError("Desktop proposal reviews require an approved rerun.")
+            reviews = read_reviews(external_path(proposal_reviews, project))
+            if not reviews or len({row.project for row in reviews}) != 1:
+                raise ValueError("Select a proposal journal from one desktop project.")
+            last = reviews[-1]
+            assert spec is not None and spec.protocol.rerun is not None
+            rerun = spec.protocol.rerun
+            if (last.project_sha256 != version.project_sha256
+                    or rerun.review_artifact not in last.input_sha256
+                    or any(approved.rerun_inputs.get(name) != digest
+                           for name, digest in last.input_sha256.items())):
+                raise ValueError("Desktop proposal journal does not end at the approved revision.")
+        for trace in proposal_trace or []:
+            reconcile_trace(external_path(trace, project), reviews)
         if held_out is not None:
             if mode != "confirm":
                 raise ValueError("Held-out inputs require confirmation mode.")
@@ -381,6 +641,15 @@ def start(
             command.append("--print")
         if mode == "confirm" and project_version(project)[1] != version:
             raise ValueError("Protocol drift detected immediately before launch.")
+        if mode == "confirm" and spec and spec.protocol.rerun:
+            import fcntl
+
+            workspace = os.open(project.parent, os.O_RDONLY)
+            run_lock.callback(os.close, workspace)
+            try:
+                fcntl.flock(workspace, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("A confirmation is already running in this workspace.") from exc
         out.mkdir(mode=0o700)
         receipt = Run(
             mode=mode,
@@ -388,14 +657,36 @@ def start(
             project=spec,
             protocol=version,
             approval=approved,
+            proposal_reviews=reviews,
             started_at=datetime.now(UTC),
         )
         receipt_path = out / "run.json"
-        receipt_path.write_text(receipt.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(receipt_path, receipt.model_dump_json(indent=2) + "\n")
         try:
+            if mode == "confirm" and spec and spec.protocol.rerun:
+                assert approved and approved.rerun_inputs and version
+                receipt.preflight = rerun_audit(
+                    project,
+                    version,
+                    approved.rerun_inputs,
+                    changed=spec.protocol.rerun.review_artifact,
+                )
+                if receipt.preflight.status != "complete":
+                    raise ValueError("Required rerun review check incomplete. Inspect run.json.")
+                if check_approval(approval, project, version) != approved:
+                    raise ValueError("Scientist decision changed during preflight.")
+                if any(os.path.lexists(project.parent / name) for name in spec.outputs or []):
+                    raise ValueError(
+                        "Rerun requires fresh output paths. Preserve old outputs first."
+                    )
             result = subprocess.run(
-                [*command, "--", prompt], cwd=project.parent, env=env, check=False
+                [*command, "--", prompt], cwd=project.parent, env=env, check=False,
+                # Keep the workspace locked while Pi runs if its launcher is interrupted.
+                **({"pass_fds": (workspace,)} if workspace is not None else {}),
             )
+        except KeyboardInterrupt:
+            receipt.exit_code = 130
+            raise typer.Exit(130) from None
         except OSError:
             receipt.exit_code = 127
             raise
@@ -409,11 +700,14 @@ def start(
                 except (OSError, ValueError):
                     receipt.project_drift_at_exit = True
             if mode == Mode.CONFIRM:
+                if approved and approved.rerun_inputs:
+                    try:
+                        decision_changed = check_approval(approval, project, version) != approved
+                        receipt.project_drift_at_exit |= decision_changed
+                    except (OSError, ValueError):
+                        receipt.project_drift_at_exit = True
                 receipt.confirmation_checks = finish_confirmation(receipt, project)
-            temporary = out / "run.json.tmp"
-            with temporary.open("x", encoding="utf-8") as stream:
-                stream.write(receipt.model_dump_json(indent=2) + "\n")
-            temporary.replace(receipt_path)
+            atomic_write_text(receipt_path, receipt.model_dump_json(indent=2) + "\n")
         if result.returncode:
             raise typer.Exit(result.returncode)
         if receipt.confirmation_checks and receipt.confirmation_checks.status == "incomplete":
@@ -424,6 +718,8 @@ def start(
             raise typer.Exit(1)
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    finally:
+        run_lock.close()
 
 
 @app.command("disposition")
@@ -573,6 +869,27 @@ def submit(
         if checked_digest is None:
             raise ValueError("The designated check must capture one version of the artifact.")
 
+        rerun = receipt.project.protocol.rerun if receipt.project else None
+        if rerun and (
+            completion is None
+            or artifact not in receipt.project.outputs
+            or receipt.mode != Mode.CONFIRM
+            or receipt.exit_code != 0
+            or receipt.approval is None
+            or receipt.approval.decision != "approve"
+            or receipt.approval.protocol != receipt.protocol
+            or receipt.project_drift_at_exit
+            or receipt.preflight is None
+            or receipt.preflight.status != "complete"
+            or receipt.confirmation_checks is None
+            or receipt.confirmation_checks.status != "complete"
+            or audit.findings[finding].status != Status.PASSED
+            or audit.findings[finding].requirement.level != "required"
+            or not _current_project(project, receipt)
+            or not receipt.approval.rerun_inputs
+            or rerun_inputs(receipt.project, project) != receipt.approval.rerun_inputs
+        ):
+            raise ValueError("Rerun submission requires current approval and completed checks.")
         config = receipt.project.scoped_handoff if receipt.project else None
         scoped = config is not None and path.as_posix() == config.artifact
         if scoped and out.exists():
@@ -593,6 +910,8 @@ def submit(
             after.st_ctime_ns,
         ):
             raise ValueError("Delivered file changed while its fingerprint was being captured.")
+        if rerun and digest != checked_digest:
+            raise ValueError("Rerun delivery differs from the checked output.")
         decision = None
         if scoped:
             assert config is not None

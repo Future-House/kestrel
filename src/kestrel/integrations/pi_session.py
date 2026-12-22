@@ -85,6 +85,7 @@ def _assistant_usage(message: dict, entry_id: str, session_id: str) -> UsageSnap
         cached=counter("cacheRead"),
         reasoning=_count(usage.get("reasoning")),
     )
+    reason = _text(message.get("stopReason"))
     provider = _text(message.get("provider"))
     model = _text(message.get("model"))
     cost_fields = _object(usage.get("cost"))
@@ -111,6 +112,10 @@ def _assistant_usage(message: dict, entry_id: str, session_id: str) -> UsageSnap
         extra={
             "cache_write_tokens": counter("cacheWrite"),
             "pi_api": _text(message.get("api")),
+            "pi_stop_reason": reason,
+            "truncated": reason == "length" if reason in ("length", "stop", "toolUse") else None,
+            "provider_routing_change": None,
+            "explicit_refusal": None,
             "catalog_components_usd": {
                 component: _number(cost_fields.get(component))
                 for component in ("input", "output", "cacheRead", "cacheWrite")
