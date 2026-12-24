@@ -425,6 +425,7 @@ The reader counts explicit token totals from saved `step-finish` parts and does 
 | Gemini CLI | Main-session assistant usage and saved tool results, including captured older history | In advisory mode, local-write audit receipts linked through the native tool result |
 | Codex | Per-response usage, saved tool calls, and typed file-change and command completions | Audit receipts for qualifying local file changes linked to native completions |
 | OpenCode | Assistant step token totals from a selected export | Write audit metadata associated with the native tool call when preserved by export |
+| Antigravity | Per-response assistant token counters (including `cache_read_tokens` and optional provider-reported cost), user turns, and inferred or uniquely matched native tool results, including physical history retained after a rewind | Private `transcript.kestrel/` audit receipts for qualifying `write_file` and `edit_file` actions, with optional `PreInvocation` advisory delivery |
 
 The source records may contain text or tool payloads that a Kestrel report only references. These projections do not reconstruct effective instructions, the exact provider request, pre- and post-transformation payload pairs, every retry, delegated subagent history, or intermediate artifact versions that were never retained. Lifecycle events are Kestrel observations of harness callbacks, not proof of an uninterrupted session. Audit hashes describe the evidence read at the time of the audit; they do not retain that evidence or establish that a record was not deliberately changed. Freeze needed artifact versions separately. Pipeline stages and handoffs are identified by explicit run records rather than inferred from transcript text.
 
@@ -568,17 +569,34 @@ file written next to it. The adapter audits completed local patches with one
 monitored root-level output, including a patch that also writes unmonitored
 files. Shell writes are outside this hook's coverage.
 
-On Antigravity CLI 1.6.0, configure project-local `.agents/hooks.json` with a
-named group. Under `PostToolUse`, match `^(write_file|edit_file)$` and have the
-command invoke `python -m kestrel.integrations.antigravity_session --event
-post-tool --project ABSOLUTE_MANIFEST --approval ABSOLUTE_APPROVAL --receipts
-ABSOLUTE_RECEIPT_DIRECTORY`. Create the receipt directory outside the workspace
-before launching the agent. For advisory, add `--advisory` to that command and
-register a `PreInvocation` command with the same paths and `--event
-pre-invocation`. Keep Antigravity's `transcript_full.jsonl` in a directory named
-with its native conversation UUID. Copy the audit receipt JSON files to the
-sibling `transcript_full.kestrel` directory. The dashboard recognizes delivered
-advice when the matching system message appears in the native recording.
+On Antigravity App or Antigravity CLI, run `kestrel init --agent antigravity --project`
+from the trusted project root to preview adding a sealed `kestrel-verification` entry
+to `.agents/hooks.json`, then repeat with `--apply` (add `--advisory` only to
+intentionally enable `PreInvocation` model-facing advice, and `--approval APPROVAL` to
+require an external operator approval receipt). `kestrel status --agent antigravity`
+reports the managed hook, and `kestrel uninstall --agent antigravity --apply` removes
+only the unmodified `kestrel-verification` entry while preserving other hooks. Receipts
+are written to `transcript.kestrel/` beside the native Antigravity transcript
+(`~/.gemini/antigravity/brain/<uuid>/.system_generated/logs/`,
+`~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/`, or
+`~/.gemini/antigravity-ide/brain/<uuid>/.system_generated/logs/`), outside the project
+workspace. `kestrel watch-sessions` scans all three roots under Antigravity, prefers
+`transcript_full.jsonl` over compact `transcript.jsonl`, and deduplicates byte-identical
+transcript copies while preferring the copy with bound Kestrel receipts. Each
+`PLANNER_RESPONSE` counts `input_tokens`, `cache_read_tokens` (separate from
+`input_tokens` and included in `total`), `output_tokens`, and optional
+`reasoning_tokens`/`thinking_tokens`; provider-reported cost is recorded only when
+explicitly present in the transcript (Antigravity App 2.38.0 emits token counters without
+a USD cost field, so cost stays unavailable rather than estimated from a local price
+table). Rewound turns retained in an append-only transcript keep their physical token and
+tool history, and Kestrel refuses to bind a receipt ambiguously across repeated step
+indices. For manual CLI runs with explicit receipt directories, invoke
+`python -m kestrel.integrations.antigravity_session --event post-tool --project
+ABSOLUTE_MANIFEST --approval ABSOLUTE_APPROVAL --receipts ABSOLUTE_RECEIPT_DIRECTORY`
+(and `--event pre-invocation` for advisory mode). Keep Antigravity's
+`transcript_full.jsonl` in a directory named with its native conversation UUID. The
+dashboard recognizes delivered advice when the matching system message appears in the
+native recording.
 
 [`examples/agent-comparison`](../examples/agent-comparison/README.md) automates
 this setup: it launches each agent on the same reviewed tasks in fresh

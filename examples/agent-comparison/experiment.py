@@ -46,6 +46,7 @@ COUNTERS = (
     "cache_write_input_tokens",
     "reasoning_output_tokens",
     "cache_read_tokens",
+    "reasoning_tokens",
     "thinking_tokens",
     "total_tokens",
 )
