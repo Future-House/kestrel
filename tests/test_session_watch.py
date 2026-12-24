@@ -158,8 +158,8 @@ def test_antigravity_alternate_transcript_copies_cannot_inflate_coverage(tmp_pat
     from kestrel.integrations.antigravity_session import Receipt, read_antigravity_session
     from kestrel.verification import Audit
 
-    primary = str(uuid4())
-    duplicate = str(uuid4())
+    primary = "00000000-0000-4000-8000-000000000001"
+    duplicate = "ffffffff-ffff-4fff-8fff-ffffffffffff"
     primary_logs = tmp_path / primary / ".system_generated/logs"
     duplicate_logs = tmp_path / duplicate / ".system_generated/logs"
     rows = [

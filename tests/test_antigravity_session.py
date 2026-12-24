@@ -98,7 +98,8 @@ def test_approved_antigravity_write_and_native_advice(tmp_path):
     ])
     observed = read_antigravity_session(path)
     assert observed.observations[-1].advisory is None
-    assert observed.observations[1].usage.tokens.total == 13
+    assert observed.observations[1].usage.tokens.cached == 50
+    assert observed.observations[1].usage.tokens.total == 63
     write_rows(path, [{
         "step_index": 3, "type": "SYSTEM_MESSAGE",
         "content": "System notice.\n<SYSTEM_MESSAGE>\n"
@@ -500,3 +501,59 @@ def test_antigravity_receipt_binding_rejects_mismatched_conversation_and_action(
     assert by_step["step:3"].tool_command == "echo ok"
     assert by_step["step:5"].failed is True
     assert by_step["step:7"].tool_name == "write_file" and by_step["step:7"].tool_call_id is None
+
+
+def test_antigravity_usage_captures_cached_tokens_and_provider_cost_only_when_reported(tmp_path):
+    from kestrel.models.usage import CostKind
+    from kestrel.usage.trajectory import summarize_pi_observations
+
+    conv = str(uuid4())
+    path = tmp_path / conv / ".system_generated/logs/transcript_full.jsonl"
+    path.parent.mkdir(parents=True)
+    write_rows(
+        path,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "measure"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "input_tokens": 1000,
+                "cache_read_tokens": 4000,
+                "output_tokens": 250,
+                "thinking_tokens": 120,
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "input_tokens": 500,
+                "cache_read_tokens": 5000,
+                "output_tokens": 100,
+                "cost_usd": 0.0125,
+            },
+        ],
+    )
+    observed = read_antigravity_session(path)
+    first, second = [o.usage for o in observed.observations if o.kind == "assistant"]
+    assert first.tokens.input == 1000
+    assert first.tokens.cached == 4000
+    assert first.tokens.output == 250
+    assert first.tokens.reasoning == 120
+    assert first.tokens.total == 5250
+    assert first.cost is None
+
+    assert second.tokens.total == 5600
+    assert second.cost is not None
+    assert second.cost.amount == 0.0125
+    assert second.cost.currency == "USD"
+    assert second.cost.kind == CostKind.PROVIDER_OBSERVED
+
+    summary = summarize_pi_observations(observed.observations)
+    assert summary.assistant_tokens.input == 1500
+    assert summary.assistant_tokens.cached == 9000
+    assert summary.assistant_tokens.output == 350
+    assert summary.assistant_tokens.total == 10850
+    assert summary.provider_reported_usd_subtotal == 0.0125
+    assert summary.catalog_estimated_usd_subtotal is None
+    assert summary.assistant_messages_without_cost == 1

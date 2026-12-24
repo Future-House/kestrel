@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import stat
 import sys
@@ -19,7 +20,15 @@ from kestrel.integrations.advice import advisory_text
 from kestrel.integrations.tool_details import exit_code, tool_command, tool_path
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation, ObservedSession, RecordedAdvisory, RecordRef
-from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
+from kestrel.models.usage import (
+    Completeness,
+    CostAmount,
+    CostKind,
+    TokenCounts,
+    UsageScope,
+    UsageSnapshot,
+    UsageSource,
+)
 from kestrel.verification import Audit, Project, audit
 from kestrel.verification.builtins import BUILTINS
 
@@ -50,6 +59,73 @@ def _conversation(value: object) -> str:
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    amount = float(value)
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
+def _provider_cost(row: dict) -> CostAmount | None:
+    usd = _number(row.get("cost_usd"))
+    if usd is not None:
+        return CostAmount(
+            amount=usd,
+            currency="USD",
+            kind=CostKind.PROVIDER_OBSERVED,
+            attribution_scope="antigravity_planner_response",
+        )
+    raw = row.get("cost")
+    if isinstance(raw, dict):
+        amount = _number(raw.get("amount") if "amount" in raw else raw.get("total"))
+        currency = _text(raw.get("currency")) or "USD"
+        if amount is not None:
+            return CostAmount(
+                amount=amount,
+                currency=currency,
+                kind=CostKind.PROVIDER_OBSERVED,
+                attribution_scope="antigravity_planner_response",
+            )
+    return None
+
+
+def _planner_usage(identity: str, row: dict) -> UsageSnapshot | None:
+    # Antigravity reports cache_read_tokens separately from input_tokens, matching Claude.
+    inp = _count(row.get("input_tokens"))
+    out = _count(row.get("output_tokens"))
+    cached = _count(row.get("cache_read_tokens"))
+    reasoning = _count(row.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = _count(row.get("thinking_tokens"))
+    cost = _provider_cost(row)
+    if inp is None and out is None and cached is None and reasoning is None and cost is None:
+        return None
+    total = (
+        inp + out + (cached or 0)
+        if inp is not None and out is not None
+        else None
+    )
+    return UsageSnapshot(
+        snapshot_id=identity,
+        scope=UsageScope.EXECUTION,
+        model=_text(row.get("model")),
+        source=UsageSource.PROVIDER_OBSERVED,
+        completeness=Completeness.PARTIAL,
+        tokens=TokenCounts(
+            input=inp,
+            output=out,
+            cached=cached,
+            reasoning=reasoning,
+            total=total,
+        ),
+        cost=cost,
+    )
 
 
 def _arg_str(value: object) -> str | None:
@@ -339,24 +415,7 @@ def read_antigravity_session(path: Path) -> ObservedSession:
                         message=message, record=ref, recorded_at=stamp
                     )
             if kind == "PLANNER_RESPONSE":
-                # Antigravity reports cache reads separately from its input counter.
-                # The shared cache field assumes the counter is a subset of input.
-                counters = [row.get("input_tokens"), row.get("output_tokens")]
-                inp, out = (v if type(v) is int and v >= 0 else None for v in counters)
-                usage = None
-                if inp is not None or out is not None:
-                    usage = UsageSnapshot(
-                        snapshot_id=identity,
-                        scope=UsageScope.EXECUTION,
-                        model=_text(row.get("model")),
-                        source=UsageSource.PROVIDER_OBSERVED,
-                        completeness=Completeness.PARTIAL,
-                        tokens=TokenCounts(
-                            input=inp,
-                            output=out,
-                            total=inp + out if inp is not None and out is not None else None,
-                        ),
-                    )
+                usage = _planner_usage(identity, row)
                 observations.append(
                     Observation(
                         id=identity,
