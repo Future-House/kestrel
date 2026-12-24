@@ -382,14 +382,15 @@ def read_antigravity_session(path: Path) -> ObservedSession:
             known[item.step] = item
 
     digest = hashlib.sha256()
-    seen = set()
+    seen: dict[int, int] = {}
     delivered: dict[str, RecordedAdvisory] = {}
     observations = []
     count = 0
     tail = False
     calls: list[dict] = []
     results: list[Observation] = []
-    audit_obs = {}
+    audit_obs: dict[int, tuple[Observation, Observation, str | None]] = {}
+    ambiguous_steps: set[int] = set()
     with path.open("rb") as stream:
         for line, raw in enumerate(stream, 1):
             if not raw.endswith(b"\n"):
@@ -399,12 +400,13 @@ def read_antigravity_session(path: Path) -> ObservedSession:
             count += 1
             row = json.loads(raw)
             step = row.get("step_index")
-            if type(step) is not int or step < 0 or step in seen:
+            if type(step) is not int or step < 0:
                 raise ValueError(f"Invalid Antigravity step at line {line}.")
-            seen.add(step)
+            occurrence = seen.get(step, 0) + 1
+            seen[step] = occurrence
             stamp = _text(row.get("created_at"))
             ref = RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest())
-            identity = f"step:{step}"
+            identity = f"step:{step}" if occurrence == 1 else f"step:{step}:line:{line}"
             kind = row.get("type")
             content = _text(row.get("content"))
             if kind == "SYSTEM_MESSAGE" and content and content.endswith(_INJECTION_END):
@@ -430,6 +432,9 @@ def read_antigravity_session(path: Path) -> ObservedSession:
                 calls = [call for call in row.get("tool_calls") or [] if isinstance(call, dict)]
                 results = []
             elif kind == "USER_INPUT":
+                _attach_tool_details(calls, results)
+                calls = []
+                results = []
                 observations.append(
                     Observation(
                         id=identity, parent_id=None, record=ref, kind="user", recorded_at=stamp
@@ -440,8 +445,18 @@ def read_antigravity_session(path: Path) -> ObservedSession:
                 code = exit_code(row.get("exit_code"))
                 inferred = _infer_tool(kind, code, content, calls, results)
                 usable = bool(
-                    item and _receipt_matches_step(item, row, code, inferred, calls)
+                    item
+                    and step not in ambiguous_steps
+                    and _receipt_matches_step(item, row, code, inferred, calls)
                 )
+                if usable and step in audit_obs:
+                    prev_result, prev_audit, prev_inferred = audit_obs.pop(step)
+                    ambiguous_steps.add(step)
+                    observations.remove(prev_audit)
+                    prev_result.tool_name = prev_inferred
+                    prev_result.tool_call_id = None
+                    prev_result.workspace_path = None
+                    usable = False
                 workspace_path = item.audit.changed_path if usable else None
                 tool = item.tool if usable else inferred
                 result = Observation(
@@ -472,10 +487,10 @@ def read_antigravity_session(path: Path) -> ObservedSession:
                         audit=item.audit,
                         monitor_outcome="checked",
                     )
-                    audit_obs[step] = obs
+                    audit_obs[step] = (result, obs, inferred)
                     observations.append(obs)
     _attach_tool_details(calls, results)
-    for step, obs in audit_obs.items():
+    for step, (_, obs, _) in audit_obs.items():
         expected = known[step].advice
         match = delivered.get(expected.strip()) if expected else None
         if match and match.record.line > obs.record.line:

@@ -557,3 +557,106 @@ def test_antigravity_usage_captures_cached_tokens_and_provider_cost_only_when_re
     assert summary.provider_reported_usd_subtotal == 0.0125
     assert summary.catalog_estimated_usd_subtotal is None
     assert summary.assistant_messages_without_cost == 1
+
+
+def test_antigravity_rewound_step_indices_preserve_history_and_reject_ambiguous_receipts(tmp_path):
+    from kestrel.integrations.antigravity_session import Receipt
+    from kestrel.usage.trajectory import summarize_pi_observations
+    from kestrel.verification import Audit
+
+    conv = str(uuid4())
+    logs = tmp_path / conv / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    transcript = logs / "transcript_full.jsonl"
+    receipts = logs / "transcript.kestrel"
+    receipts.mkdir()
+
+    # Append-only rewind: steps 0..2 executed once, then rewound and retried with steps 0..2.
+    write_rows(
+        transcript,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "first attempt"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "claude-sonnet-5-5-medium",
+                "input_tokens": 100,
+                "cache_read_tokens": 50,
+                "output_tokens": 10,
+                "tool_calls": [{"name": "write_file", "args": {"Path": "confirmation.json"}}],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Created file."},
+            {"step_index": 0, "type": "USER_INPUT", "content": "retried attempt"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-medium",
+                "input_tokens": 200,
+                "cache_read_tokens": 60,
+                "output_tokens": 20,
+                "tool_calls": [{"name": "write_file", "args": {"Path": "confirmation.json"}}],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Created file."},
+        ],
+    )
+
+    observed = read_antigravity_session(transcript)
+    ids = [obs.id for obs in observed.observations]
+    assert ids == ["step:0", "step:1", "step:2", "step:0:line:4", "step:1:line:5", "step:2:line:6"]
+    assert len(set(ids)) == len(ids)
+    summary = summarize_pi_observations(observed.observations)
+    assert summary.assistant_tokens.input == 300
+    assert summary.assistant_tokens.cached == 110
+    assert summary.assistant_tokens.output == 30
+    assert summary.assistant_tokens.total == 440
+
+    # A receipt for step 2 is ambiguous when both occurrences match write_file on confirmation.json.
+    receipt = Receipt(
+        conversation=conv,
+        step=2,
+        tool="write_file",
+        tool_call_id="call-rewound",
+        audit=Audit(
+            objective="Fail closed on ambiguous rewound receipt",
+            protocol_id="paired-window-endpoint",
+            protocol_version=3,
+            protocol_sha256="b" * 64,
+            elapsed_seconds=0.01,
+            changed_path="confirmation.json",
+            findings=[],
+        ),
+    )
+    (receipts / f"{conv}-000000000002.json").write_text(receipt.model_dump_json())
+    ambiguous = read_antigravity_session(transcript)
+    assert not any(obs.kind == "verification" for obs in ambiguous.observations)
+    assert all(
+        obs.tool_call_id is None and obs.workspace_path is None
+        for obs in ambiguous.observations
+        if obs.kind == "tool_result"
+    )
+
+    # When only one occurrence matches the receipt's tool (e.g. first was run_command), it binds.
+    write_rows(
+        transcript,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "first attempt"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo hi"}}],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "exit_code": 0, "content": "hi"},
+            {"step_index": 0, "type": "USER_INPUT", "content": "retried attempt"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "write_file", "args": {"Path": "confirmation.json"}}],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Created file."},
+        ],
+    )
+    unambiguous = read_antigravity_session(transcript)
+    verifications = [obs for obs in unambiguous.observations if obs.kind == "verification"]
+    assert len(verifications) == 1
+    assert verifications[0].parent_id == "step:2:line:6"
+    assert verifications[0].tool_call_id == "call-rewound"

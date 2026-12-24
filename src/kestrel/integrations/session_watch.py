@@ -54,6 +54,10 @@ def local_stores() -> list[Store]:
               lambda path: read_gemini_sessions([path], separate=True)),
         Store("Antigravity", home / ".gemini" / "antigravity" / "brain",
               "*/.system_generated/logs/transcript*.jsonl", read_antigravity_session),
+        Store("Antigravity", home / ".gemini" / "antigravity-cli" / "brain",
+              "*/.system_generated/logs/transcript*.jsonl", read_antigravity_session),
+        Store("Antigravity", home / ".gemini" / "antigravity-ide" / "brain",
+              "*/.system_generated/logs/transcript*.jsonl", read_antigravity_session),
         Store("OpenCode", opencode, None, read_opencode_database),
     ]
 
@@ -95,11 +99,15 @@ def _private_projection(session: ObservedSession) -> ObservedSession:
     ])
 
 
+def _verification_count(session: ObservedSession) -> int:
+    return sum(1 for obs in session.observations if obs.kind == "verification")
+
+
 def _latest_prefix(left: ObservedSession, right: ObservedSession) -> ObservedSession | None:
     if left.source_format != right.source_format:
         return None
     if left.source_prefix_sha256 == right.source_prefix_sha256:
-        return left
+        return right if _verification_count(right) > _verification_count(left) else left
     if left.source_format != "codex_rollout/v1" or left.complete_lines == right.complete_lines:
         return None
     short, long = sorted((left, right), key=lambda item: item.complete_lines)
@@ -190,29 +198,48 @@ def refresh(
                 overview[harness]["unavailable"] += 1
                 unavailable.append({"harness": harness, "path": session.source_path,
                                     "reason": "conflicting session snapshots"})
-    selected = []
-    seen_content: set[tuple[str, str, str]] = set()
+    candidates_by_harness: list[tuple[str, ObservedSession]] = []
     for harness, sessions in groups.items():
         for session in sessions:
             identity = session.session_id
             if identity in collisions or by_id.get(identity) is not session:
                 continue
-            content_key = (harness, session.source_format, session.source_prefix_sha256)
-            if session.complete_lines > 0 and session.source_prefix_sha256:
-                if content_key in seen_content:
-                    overview[harness]["unavailable"] += 1
-                    unavailable.append({
-                        "harness": harness,
-                        "path": session.source_path,
-                        "reason": "duplicate transcript copy",
-                    })
-                    by_id.pop(identity)
-                    continue
-                seen_content.add(content_key)
-            selected.append(session)
-            overview[harness]["sessions"] += 1
-            overview[harness]["observations"] += len(session.observations)
             by_id.pop(identity)
+            candidates_by_harness.append((harness, session))
+    by_content: dict[tuple[str, str, str], ObservedSession] = {}
+    passthrough: list[tuple[str, ObservedSession]] = []
+    for harness, session in candidates_by_harness:
+        if session.complete_lines > 0 and session.source_prefix_sha256:
+            content_key = (harness, session.source_format, session.source_prefix_sha256)
+            winner = by_content.get(content_key)
+            if winner is None:
+                by_content[content_key] = session
+            elif _verification_count(session) > _verification_count(winner):
+                overview[harness]["unavailable"] += 1
+                unavailable.append({
+                    "harness": harness,
+                    "path": winner.source_path,
+                    "reason": "duplicate transcript copy",
+                })
+                by_content[content_key] = session
+            else:
+                overview[harness]["unavailable"] += 1
+                unavailable.append({
+                    "harness": harness,
+                    "path": session.source_path,
+                    "reason": "duplicate transcript copy",
+                })
+        else:
+            passthrough.append((harness, session))
+    selected = []
+    for (harness, _, _), session in by_content.items():
+        selected.append(session)
+        overview[harness]["sessions"] += 1
+        overview[harness]["observations"] += len(session.observations)
+    for harness, session in passthrough:
+        selected.append(session)
+        overview[harness]["sessions"] += 1
+        overview[harness]["observations"] += len(session.observations)
     selected.sort(key=lambda item: item.observations[-1].recorded_at or ""
                   if item.observations else "", reverse=True)
     return selected, {"stores": list(overview.values()), "unavailable": unavailable}, captured
