@@ -148,7 +148,10 @@ def _attach_tool_details(calls: list[dict], results: list[Observation]) -> None:
 
 def read_antigravity_session(path: Path) -> ObservedSession:
     """Read a CLI transcript copied into a UUID directory with optional Kestrel receipts."""
-    conversation = _conversation(path.parent.name)
+    folder = path.parent
+    if folder.name == "logs" and folder.parent.name == ".system_generated":
+        folder = folder.parent.parent
+    conversation = _conversation(folder.name)
     receipts = path.with_suffix(".kestrel")
     known = {}
     for file in receipts.glob(f"{conversation}-*.json"):

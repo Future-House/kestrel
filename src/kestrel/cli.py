@@ -6,6 +6,7 @@ from typer.main import get_command
 
 from kestrel import __version__
 from kestrel.installation import init, status, uninstall
+from kestrel.integrations.session_watch import watch_sessions
 from kestrel.reports.trajectory_cli import findings_command, report_command
 from kestrel.usage.cli import usage_command
 from kestrel.verification.cli import app as verification_app
@@ -38,6 +39,7 @@ app.command("audit")(audit_command)
 app.command("usage")(usage_command)
 app.command("findings")(findings_command)
 app.command("report")(report_command)
+app.command("watch-sessions")(watch_sessions)
 app.add_typer(run_app, name="run")
 app.add_typer(verification_app, name="verify", hidden=True)
 

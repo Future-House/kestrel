@@ -108,6 +108,10 @@ export type ExperimentRun = {
   tokens: Record<string, number>; cost: RunCost | null;
 };
 export type Payload = {
+  capture?: {observed_at: string; stores: {
+    harness: string; stores_found: number; sources: number; sessions: number;
+    observations: number; unavailable: number;
+  }[]} | null;
   experiment?: {title: string; runs: ExperimentRun[]} | null;
   run: {
     mode: "confirm" | "explore" | "draft";
@@ -205,7 +209,7 @@ export type Step = {
 type Block = {type: string; text?: string; id?: string; arguments?: Record<string, unknown>};
 type Message = {content?: string | Block[]};
 
-export const {experiment, run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups, coverage}: Payload =
+export const {experiment, capture, run, label, missing_root: missingRoot, record, raw, index, versions, deliveries, compliance, follow_ups, coverage}: Payload =
   JSON.parse(document.getElementById("payload")!.textContent!);
 export const proposalChecks = new Map(
   (run?.proposal_reviews ?? []).flatMap((review, i) =>
@@ -629,7 +633,7 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
   const actions = new Set(visible.map(obs => obs.id));
   const signals = new Set(entries.filter(obs => obs.kind === "model_reroute" ||
     obs.model_telemetry?.explicit_refusal || obs.model_telemetry?.truncated).map(obs => obs.ref));
-  const stepsToShow = entries.filter(obs => actions.has(obs.id) || signals.has(obs.ref) ||
+  const stepsToShow = entries.filter(obs => capture || actions.has(obs.id) || signals.has(obs.ref) ||
     (!visible.length && ["user", "assistant"].includes(obs.kind)));
   const visibleIds = new Set(stepsToShow.map(obs => obs.id));
   const steps = stepsToShow.map((obs, index): Step => {
@@ -664,7 +668,9 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
   const anchors = [...index.workers.map(worker => worker.parent),
     ...index.handoffs.flatMap(handoff => [handoff.sender, handoff.receiver]),
     ...index.submissions.map(submission => submission.source)].flatMap(entry => entryRef(entry) ?? []);
-  const keep = new Set([...fold.keep, ...anchors, ...signals, ...writes.map(item => item.ref),
+  const messages = capture ? entries.filter(obs =>
+    ["user", "assistant_message", "extension_activity"].includes(obs.kind)).map(obs => obs.ref) : [];
+  const keep = new Set([...fold.keep, ...anchors, ...signals, ...messages, ...writes.map(item => item.ref),
     ...between.flatMap(item => item.actions)]);
   return foldSteps(steps, keep, fold.unfolded, !linearSessions.has(id));
 }
@@ -673,7 +679,9 @@ export function workerNodes(stage: Stage, expandedWorkers: ReadonlySet<string>,
   fold?: {keep: ReadonlySet<string>; unfolded: ReadonlySet<string>}): Step[] {
   const workerKey = (id: string) => "worker/" + id;
   const stepKey = (id: string, key: string) => JSON.stringify([id, key]);
-  const paths = new Map(stage.sessions.map(id => [id, runNodes(id, fold)]));
+  const paths = new Map(stage.sessions.map(id => [
+    id, capture && !expandedWorkers.has(id) ? [] : runNodes(id, fold),
+  ]));
   const result: Step[] = [];
   for (const [id, path] of paths) {
     const worker = workers.get(id);
@@ -685,7 +693,7 @@ export function workerNodes(stage: Stage, expandedWorkers: ReadonlySet<string>,
     }
     const health = workerHealth(id);
     result.push({
-      key: workerKey(id), parent, branch: path.length ? id : undefined,
+      key: workerKey(id), parent, branch: (capture ? sessions.get(id)?.length : path.length) ? id : undefined,
       ref: workerKey(id), source: workerKey(id), title: workerName(id),
       detail: health.text, style: health.style,
     });

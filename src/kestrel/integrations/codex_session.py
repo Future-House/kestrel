@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from uuid import UUID
 
 from kestrel.integrations.advice import advisory_text
 from kestrel.integrations.tool_details import exit_code, tool_command, tool_path
@@ -21,7 +22,8 @@ from kestrel.verification import Audit
 
 SOURCE_FORMAT = "codex_rollout/v1"
 _AUDIT_VERSIONS = {"0.176.0-alpha.11", "0.178.0-alpha.5", "0.179.0-alpha.5.1", "0.179.0"}
-_VERSIONS = {"0.174.0", *_AUDIT_VERSIONS}
+_DESKTOP_180 = "0.180.0-alpha.5.1"
+_VERSIONS = {"0.174.0", _DESKTOP_180, *_AUDIT_VERSIONS}
 _PATCH_HEADER = re.compile(r"\*\*\* (Add|Update) File: ([a-zA-Z0-9_][a-zA-Z0-9_.-]*)")
 _COUNTERS = {
     "input": "input_tokens",
@@ -54,6 +56,21 @@ def _paginated(kind: object, payload: dict, session_id: str | None) -> bool:
         and payload.get("id") == payload.get("session_id") == session_id
         and payload.get("history_mode") == "paginated"
     )
+
+
+def _desktop_rollout_alias(path: Path, kind: object, payload: dict) -> bool:
+    """A Desktop snapshot can have a rollout ID and a different app session ID."""
+    identity, alias = _text(payload.get("id")), _text(payload.get("session_id"))
+    if not (
+        kind == "session_meta" and payload.get("history_mode") == "paginated"
+        and payload.get("originator") == "Codex Desktop" and identity and alias
+        and path.name.startswith("rollout-") and path.name.endswith(f"-{identity}.jsonl")
+    ):
+        return False
+    try:
+        return str(UUID(identity)) == identity and str(UUID(alias)) == alias
+    except ValueError:
+        return False
 
 
 def _file_completion(kind: object, payload: dict, session_id: str) -> dict | None:
@@ -232,11 +249,15 @@ def read_codex_session(path: Path) -> ObservedSession:
                 session_id = _text(payload.get("id"))
                 workspace = _text(payload.get("cwd"))
                 version = _text(payload.get("cli_version"))
-                if not _paginated(kind, payload, session_id) or version not in _VERSIONS:
+                strict_identity = _paginated(kind, payload, session_id)
+                if version not in _VERSIONS or (
+                    not strict_identity and not _desktop_rollout_alias(path, kind, payload)
+                ):
                     raise ValueError("expected a supported Codex paginated rollout header")
-                read_receipts = version in _AUDIT_VERSIONS
+                read_receipts = strict_identity and version in _AUDIT_VERSIONS
                 has_parent = (
-                    payload.get("forked_from_id") is not None
+                    not strict_identity
+                    or payload.get("forked_from_id") is not None
                     or payload.get("history_base") is not None
                 )
                 continue
@@ -348,15 +369,29 @@ def read_codex_session(path: Path) -> ObservedSession:
                 if not isinstance(item, dict) or item.get("type") not in (
                     "FileChange",
                     "CommandExecution",
+                    *({"McpToolCall", "UserMessage", "AgentMessage", "Extension"}
+                      if version == _DESKTOP_180 else set()),
                 ):
                     continue
                 call_id = _text(item.get("id"))
+                if item["type"] in {"UserMessage", "AgentMessage", "Extension"}:
+                    observations.append(Observation(
+                        id=f"line:{line}", parent_id=None, record=ref, recorded_at=timestamp,
+                        kind={
+                            "UserMessage": "user", "AgentMessage": "assistant_message",
+                            "Extension": "extension_activity",
+                        }[item["type"]],
+                    ))
+                    continue
                 names = calls.get(call_id, set()) if call_id else set()
                 status = item.get("status")
                 is_command = item.get("type") == "CommandExecution"
-                tool = next(iter(names)) if len(names) == 1 else (
-                    "exec_command" if is_command else "apply_patch"
-                )
+                if item["type"] == "McpToolCall":
+                    tool = _text(item.get("tool"))
+                elif len(names) == 1:
+                    tool = next(iter(names))
+                else:
+                    tool = "exec_command" if is_command else "apply_patch"
                 changes = item.get("changes")
                 paths = list(changes) if isinstance(changes, dict) else []
                 if is_command and isinstance(item.get("parsed_cmd"), list):
@@ -426,6 +461,7 @@ def read_codex_session(path: Path) -> ObservedSession:
         ignored_partial_tail=tail,
         observations=observations,
         has_parent_session=has_parent,
+        workspace=workspace,
     )
 
 

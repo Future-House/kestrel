@@ -76,6 +76,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     count = 0
     tail = False
     session = None
+    workspace = None
     with path.open("rb") as stream:
         for line, raw in enumerate(stream, 1):
             if not raw.endswith(b"\n"):
@@ -185,6 +186,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                 if expected_workspace is not None and row.get("cwd") != expected_workspace:
                     return None
                 session = row_session
+                workspace = _text(row.get("cwd"))
             if row_session != session:
                 raise ValueError(f"mixed Claude session identities at line {line}")
             checksum = hashlib.sha256(raw).hexdigest()
@@ -346,6 +348,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     observations.sort(key=lambda o: (o.record.line, o.id))
     return ObservedSession(
         source_format="claude_jsonl/v1",
+        workspace=workspace,
         session_id=session,
         source_path=str(path.resolve()),
         source_prefix_sha256=digest.hexdigest(),

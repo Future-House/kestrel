@@ -86,3 +86,4 @@ class ObservedSession:
     ignored_partial_tail: bool
     observations: list[Observation]
     has_parent_session: bool = False
+    workspace: str | None = None
