@@ -146,6 +146,72 @@ def test_claude_local_settings_lifecycle(pi, tmp_path, monkeypatch):
     assert local.read_bytes() == before
 
 
+def test_antigravity_workspace_hooks_lifecycle_reinstall_and_uninstall(pi, tmp_path, monkeypatch):
+    executable = Path(os.environ["PATH"]) / "agy"
+    executable.touch(mode=0o755)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "kestrel.verify.json").touch()
+    hooks_file = tmp_path / ".agents" / "hooks.json"
+    hooks_file.parent.mkdir()
+    existing = {
+        "user-linter": {
+            "PostToolUse": [
+                {"matcher": "run_command", "hooks": [{"type": "command", "command": "echo lint"}]}
+            ]
+        }
+    }
+    hooks_file.write_text(json.dumps(existing))
+    before = hooks_file.read_bytes()
+    agent = ("--agent", "antigravity")
+
+    assert "requires --project" in invoke("init", *agent, "--apply", code=1)
+    assert "Preview only" in invoke("init", *agent, "--project")
+    assert hooks_file.read_bytes() == before
+    assert "not installed" in invoke("status", *agent)
+
+    # Install record-only (PostToolUse only, no PreInvocation).
+    assert "installed" in invoke("init", *agent, "--project", "--apply")
+    assert "up to date (record-only live audit)" in invoke("status", *agent)
+    installed = json.loads(hooks_file.read_text())
+    assert installed["user-linter"] == existing["user-linter"]
+    assert set(installed["kestrel-verification"]) == {"PostToolUse"}
+    mtime = hooks_file.stat().st_mtime_ns
+    assert "up to date" in invoke("init", *agent, "--project", "--apply")
+    assert hooks_file.stat().st_mtime_ns == mtime
+
+    # Upgrade to advisory (adds flat PreInvocation handler list per Antigravity hooks.json spec).
+    assert "installed" in invoke("init", *agent, "--project", "--advisory", "--apply")
+    assert "model-facing advice enabled" in invoke("status", *agent)
+    advisory_cfg = json.loads(hooks_file.read_text())
+    pre = advisory_cfg["kestrel-verification"]["PreInvocation"]
+    assert isinstance(pre, list) and len(pre) == 1 and "matcher" not in pre[0]
+    assert pre[0]["type"] == "command"
+
+    # Reinstall back to record-only removes PreInvocation.
+    assert "installed" in invoke("init", *agent, "--project", "--apply")
+    assert "record-only live audit" in invoke("status", *agent)
+    assert "PreInvocation" not in json.loads(hooks_file.read_text())["kestrel-verification"]
+
+    # Uninstall preview + apply preserves unrelated hooks.
+    assert "Preview only" in invoke("uninstall", *agent)
+    assert "kestrel-verification" in json.loads(hooks_file.read_text())
+    assert "removed" in invoke("uninstall", *agent, "--apply")
+    assert json.loads(hooks_file.read_text()) == existing
+    assert "not installed" in invoke("uninstall", *agent, "--apply")
+
+    # Reinstall after uninstall succeeds cleanly.
+    assert "installed" in invoke("init", *agent, "--project", "--apply")
+    assert "up to date (record-only live audit)" in invoke("status", *agent)
+
+    # Modified hook is refused and preserved untouched.
+    tampered = json.loads(hooks_file.read_text())
+    tampered["kestrel-verification"]["PostToolUse"][0]["hooks"][0]["timeout"] = 99
+    hooks_file.write_text(json.dumps(tampered))
+    tampered_bytes = hooks_file.read_bytes()
+    assert "Modified" in invoke("uninstall", *agent, "--apply", code=1)
+    assert hooks_file.read_bytes() == tampered_bytes
+
+
 @pytest.mark.parametrize("owned_first", [False, True])
 def test_conflict_including_subsequent_edits_is_preserved(pi, owned_first):
     target = pi / "extensions" / "futurehouse-kestrel.ts"
