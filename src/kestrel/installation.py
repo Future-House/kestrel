@@ -33,6 +33,7 @@ class Agent(StrEnum):
     codex = "codex"
     gemini = "gemini"
     opencode = "opencode"
+    antigravity = "antigravity"
 
 
 AgentOption = Annotated[Agent, typer.Option(help="Agent to configure.")]
@@ -437,19 +438,198 @@ def _opencode_settings(action: str, manifest: Path, *, apply: bool = False) -> N
         )
 
 
+_ANTIGRAVITY_MARKER = " # kestrel-managed-antigravity-v1 sha256="
+_ANTIGRAVITY_KEY = "kestrel-verification"
+
+
+def _sealed_handler(handler: dict, marker: str = _ANTIGRAVITY_MARKER) -> dict:
+    digest = hashlib.sha256(json.dumps(handler, sort_keys=True).encode()).hexdigest()
+    return {**handler, "command": handler["command"] + marker + digest}
+
+
+def _antigravity_command(
+    manifest: Path, event: str, *, advisory: bool = False, approval: Path | None = None
+) -> str:
+    return shlex.join(
+        [
+            sys.executable,
+            "-m",
+            "kestrel.integrations.antigravity_session",
+            "--project",
+            str(manifest),
+            "--event",
+            event,
+            *(["--advisory"] if advisory else []),
+            *(["--approval", str(approval)] if approval is not None else []),
+        ]
+    )
+
+
+def _antigravity_definition(
+    manifest: Path, *, advisory: bool = False, approval: Path | None = None
+) -> dict:
+    post_group = _sealed_group(
+        {
+            "matcher": "write_file|edit_file",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": _antigravity_command(
+                        manifest, "post-tool", advisory=advisory, approval=approval
+                    ),
+                    "timeout": 15,
+                }
+            ],
+        },
+        _ANTIGRAVITY_MARKER,
+    )
+    definition: dict = {"PostToolUse": [post_group]}
+    if advisory:
+        definition["PreInvocation"] = [
+            _sealed_handler(
+                {
+                    "type": "command",
+                    "command": _antigravity_command(
+                        manifest, "pre-invocation", advisory=True, approval=approval
+                    ),
+                    "timeout": 15,
+                },
+                _ANTIGRAVITY_MARKER,
+            )
+        ]
+    return definition
+
+
+def _verify_antigravity_entry(entry: object, target: Path) -> Path | None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    unknown_keys = set(entry) - {"PostToolUse", "PreInvocation"}
+    if unknown_keys or "PostToolUse" not in entry:
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    post = entry["PostToolUse"]
+    if not isinstance(post, list) or len(post) != 1 or not isinstance(post[0], dict):
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    owned_post = _managed_hook({"PostToolUse": post}, target, _ANTIGRAVITY_MARKER)
+    if owned_post != ("PostToolUse", 0):
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    command = post[0]["hooks"][0]["command"].rpartition(_ANTIGRAVITY_MARKER)[0]
+    arguments = shlex.split(command)
+    approval = None
+    if "--approval" in arguments:
+        idx = arguments.index("--approval")
+        if idx + 1 < len(arguments):
+            approval = Path(arguments[idx + 1])
+    if "PreInvocation" in entry:
+        pre = entry["PreInvocation"]
+        if not isinstance(pre, list) or len(pre) != 1 or not isinstance(pre[0], dict):
+            raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+        handler = pre[0]
+        pre_cmd = handler.get("command")
+        if not isinstance(pre_cmd, str) or _ANTIGRAVITY_MARKER not in pre_cmd:
+            raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+        original, _, _ = pre_cmd.rpartition(_ANTIGRAVITY_MARKER)
+        if handler != _sealed_handler({**handler, "command": original}, _ANTIGRAVITY_MARKER):
+            raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    return approval
+
+
+def _antigravity_settings(
+    action: str,
+    manifest: Path,
+    *,
+    apply: bool = False,
+    advisory: bool = False,
+    approval: Path | None = None,
+) -> None:
+    target = manifest.parent / ".agents/hooks.json"
+    before, settings = _read_settings(target)
+    current = settings.get(_ANTIGRAVITY_KEY)
+    existing_approval = (
+        _verify_antigravity_entry(current, target) if current is not None else None
+    )
+    if current is not None and approval is None:
+        approval = existing_approval
+    if approval is not None and action != "remove":
+        from kestrel.verification.run import check_approval, external_path, project_version
+
+        approval = external_path(approval, manifest)
+        _, version = project_version(manifest)
+        check_approval(approval, manifest, version)
+    desired = _antigravity_definition(manifest, advisory=advisory, approval=approval)
+    unchanged = current == desired
+    if action == "status":
+        if current is None:
+            state = "not installed"
+        elif current == _antigravity_definition(manifest, advisory=False, approval=approval):
+            state = "up to date (record-only live audit)"
+        elif current == _antigravity_definition(manifest, advisory=True, approval=approval):
+            state = "up to date (model-facing advice enabled)"
+        else:
+            state = "update available; existing hook may send advice until updated and restarted"
+        typer.echo(f"Antigravity hook: {state} ({target})")
+        return
+    if action == "remove" and current is None:
+        typer.echo(f"Antigravity hook is not installed: {target}")
+        return
+    if action == "init" and unchanged:
+        typer.echo(f"Antigravity hook is up to date: {target}")
+        return
+    if action == "remove":
+        settings.pop(_ANTIGRAVITY_KEY, None)
+        verb = "Remove"
+    else:
+        verb = "Update" if current is not None else "Install"
+        settings[_ANTIGRAVITY_KEY] = desired
+        mode = (
+            "model-facing advice enabled" if advisory else "record-only; no model-facing advice"
+        )
+        typer.echo(f"Authorize live audits for {manifest} ({mode}).")
+    typer.echo(f"{verb} the Antigravity hook at {target}.")
+    if not apply:
+        typer.echo("Preview only. Repeat with --apply to authorize this change.")
+        return
+    _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
+    typer.echo(
+        f"Antigravity hook {'removed' if action == 'remove' else 'installed'}. "
+        "Trust the workspace and start a fresh Antigravity session."
+    )
+
+
 _HARNESS_LABELS = {
     Agent.claude: "Claude Code", Agent.codex: "Codex", Agent.gemini: "Gemini CLI",
-    Agent.opencode: "OpenCode",
+    Agent.opencode: "OpenCode", Agent.antigravity: "Antigravity",
 }
 _EXECUTABLES = {
     Agent.claude: "claude", Agent.codex: "codex", Agent.gemini: "gemini",
-    Agent.opencode: "opencode",
+    Agent.opencode: "opencode", Agent.antigravity: "agy",
 }
+
+
+def _find_executable(agent: Agent) -> str | None:
+    found = shutil.which(_EXECUTABLES[agent])
+    if found or agent != Agent.antigravity:
+        return found
+    if sys.platform == "darwin":
+        for candidate in (
+            Path("/Applications/Antigravity.app"),
+            Path.home() / "Applications" / "Antigravity.app",
+        ):
+            if candidate.exists():
+                return str(candidate)
+    return None
 
 
 def _manage_project_adapter(agent: Agent, action: str, manifest: Path, **options) -> None:
     if agent == Agent.opencode:
         _opencode_settings(action, manifest, apply=options.get("apply", False))
+    elif agent == Agent.antigravity:
+        _antigravity_settings(
+            action,
+            manifest,
+            apply=options.get("apply", False),
+            advisory=options.get("advisory", False),
+            approval=options.get("approval"),
+        )
     else:
         _hook_settings(agent.value, action, manifest, **options)
 
@@ -474,8 +654,14 @@ def init(
     ] = None,
 ) -> None:
     """Preview or install the selected agent's adapter."""
-    if approval is not None and (agent != Agent.claude or not project or draft_protocol):
-        _abort(ValueError("--approval requires Claude Code live auditing with --project."))
+    if approval is not None and (
+        agent not in {Agent.claude, Agent.antigravity} or not project or draft_protocol
+    ):
+        _abort(
+            ValueError(
+                "--approval requires Claude Code or Antigravity live auditing with --project."
+            )
+        )
     if commit_trailers:
         if project or advisory or draft_protocol:
             _abort(ValueError("--commit-trailers is a separate repository setup step."))
@@ -501,7 +687,7 @@ def init(
                 raise ValueError(
                     f"{label} setup requires --project and a regular kestrel.verify.json."
                 )
-            if not shutil.which(_EXECUTABLES[agent]):
+            if not _find_executable(agent):
                 raise ValueError(f"{label} was not found on PATH.")
             _manage_project_adapter(
                 agent, "init", manifest, apply=apply, advisory=advisory,
@@ -551,7 +737,7 @@ def status(agent: AgentOption = Agent.pi, commit_trailers: TrailersOption = Fals
         return
     if agent != Agent.pi:
         label = _HARNESS_LABELS[agent]
-        executable = shutil.which(_EXECUTABLES[agent])
+        executable = _find_executable(agent)
         typer.echo(f"{label} executable: {executable or 'not found on PATH'}")
         try:
             manifest = discover_project(Path.cwd())

@@ -1,4 +1,4 @@
-"""Local Antigravity CLI hook and transcript adapter for checked native writes."""
+"""Local Antigravity hook and transcript adapter for checked native writes."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,11 +20,14 @@ from kestrel.integrations.tool_details import exit_code, tool_command, tool_path
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation, ObservedSession, RecordedAdvisory, RecordRef
 from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
-from kestrel.verification import Audit, audit
+from kestrel.verification import Audit, Project, audit
 from kestrel.verification.builtins import BUILTINS
 
 SOURCE_FORMAT = "antigravity_jsonl/v1"
 _WRITES = {"write_file", "edit_file"}
+_PRODUCTS = ("antigravity", "antigravity-cli", "antigravity-ide")
+_WRITE_MARKERS = ("Created file.", "Overwrote file.", "Appended to file.")
+_EDIT_MARKERS = ("Applied ", "Edited file.", "Successfully edited", "Replaced ")
 _INJECTION = "The following system message was injected by a PreInvocation hook:\n"
 _INJECTION_END = "\n</SYSTEM_MESSAGE>"
 
@@ -48,24 +52,110 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _hook(event: dict, project: Path, approval: Path, receipts: Path, phase: str, advise: bool):
+def _arg_str(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return value
+        if isinstance(decoded, str) and decoded:
+            return decoded
+    return value
+
+
+def _native_receipt_dir(transcript_path: object, conversation: str, root: Path) -> Path | None:
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return None
+    transcript = Path(transcript_path)
+    if not transcript.is_absolute() or transcript.name not in {
+        "transcript.jsonl",
+        "transcript_full.jsonl",
+    }:
+        return None
+    home = Path.home()
+    allowed = {
+        home / ".gemini" / product / "brain" / conversation / ".system_generated" / "logs"
+        for product in _PRODUCTS
+    }
+    if transcript.parent not in allowed:
+        return None
+    receipts = transcript.with_name("transcript.kestrel")
+    if receipts.is_symlink() or receipts.parent.is_symlink():
+        return None
+    if os.path.abspath(receipts).startswith(str(root) + os.sep) or Path(
+        os.path.abspath(receipts)
+    ).is_relative_to(root):
+        return None
+    receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not stat.S_ISDIR(receipts.lstat().st_mode) or receipts.resolve() != receipts:
+        return None
+    return receipts
+
+
+def _receipt_dirs(path: Path) -> list[Path]:
+    dirs = [path.with_suffix(".kestrel")]
+    if path.name == "transcript_full.jsonl":
+        canonical = path.with_name("transcript.kestrel")
+        if canonical not in dirs:
+            dirs.append(canonical)
+    return dirs
+
+
+def _workspace_trusted(root: Path, event: dict) -> Path | None:
+    cwd_raw = event.get("cwd")
+    if not isinstance(cwd_raw, str) or not cwd_raw:
+        return None
+    cwd = Path(cwd_raw)
+    if not cwd.is_absolute() or cwd.resolve() != cwd or not cwd.is_relative_to(root):
+        return None
+    workspaces = event.get("workspacePaths")
+    if not isinstance(workspaces, list) or not workspaces:
+        return None
+    trusted = False
+    for entry in workspaces:
+        if not isinstance(entry, str) or not entry:
+            return None
+        ws = Path(entry)
+        if not ws.is_absolute() or ws.resolve() != ws:
+            return None
+        if root.is_relative_to(ws):
+            trusted = True
+    return cwd if trusted else None
+
+
+def _hook(
+    event: dict,
+    project: Path,
+    approval: Path | None,
+    receipts: Path | None,
+    phase: str,
+    advise: bool,
+):
     from kestrel.verification.run import check_approval, project_version
 
     root = project.parent
-    if (
-        project.resolve() != project
-        or str(root) != event.get("cwd")
-        or event.get("workspacePaths") != [str(root)]
-        or receipts.resolve() != receipts
-        or receipts.is_relative_to(root)
-        or not receipts.is_dir()
-    ):
+    if project.resolve() != project:
+        return {}
+    cwd = _workspace_trusted(root, event)
+    if cwd is None:
         return {}
     conversation = _conversation(event.get("conversationId"))
     if event.get("rootConversationId") not in {None, "", conversation}:
         return {}
-    plan, version = project_version(project)
-    check_approval(approval, project, version)
+    if receipts is None:
+        receipts = _native_receipt_dir(event.get("transcriptPath"), conversation, root)
+        if receipts is None:
+            return {}
+    elif receipts.resolve() != receipts or receipts.is_relative_to(root) or not receipts.is_dir():
+        return {}
+    if approval is not None:
+        plan, version = project_version(project)
+        check_approval(approval, project, version)
+    else:
+        plan = Project.model_validate_json(project.read_bytes())
+        _, version = project_version(project)
     if phase == "pre-invocation":
         if event.get("hookEventName") != "PreInvocation":
             return {}
@@ -107,10 +197,11 @@ def _hook(event: dict, project: Path, approval: Path, receipts: Path, phase: str
     call_id = _text(call.get("id"))
     if not name or not call_id or type(step) is not int or step < 0:
         return {}
-    path = Path(os.path.abspath(root / name))
+    path = Path(os.path.abspath(cwd / name))
     if not path.is_relative_to(root) or path.resolve() != path or not path.is_file():
         return {}
-    result = audit(plan, root, BUILTINS, changed_path=path.relative_to(root))
+    changed = None if path == project else path.relative_to(root)
+    result = audit(plan, root, BUILTINS, changed_path=changed)
     if not result.findings:
         return {}
     advice = advisory_text(result) if advise else None
@@ -128,10 +219,58 @@ def _hook(event: dict, project: Path, approval: Path, receipts: Path, phase: str
     return {}
 
 
+def _infer_tool(
+    kind: object,
+    code: int | None,
+    content: str | None,
+    calls: list[dict],
+    results: list[Observation],
+) -> str | None:
+    if code is not None or kind in {"RUN_COMMAND", "COMMAND_STATUS"}:
+        return "run_command"
+    if content:
+        if "\nShowing lines " in content or content.startswith("Showing lines "):
+            return "read_file"
+        tail = content.rstrip().rsplit("\n", 1)[-1]
+        if tail in _WRITE_MARKERS:
+            return "write_file"
+        if any(tail.startswith(marker) for marker in _EDIT_MARKERS) and any(
+            call.get("name") == "edit_file" for call in calls
+        ):
+            return "edit_file"
+    if len(calls) == 1 and not results:
+        name = calls[0].get("name")
+        return name if isinstance(name, str) and name else None
+    return None
+
+
+def _receipt_matches_step(
+    item: Receipt,
+    row: dict,
+    code: int | None,
+    inferred_tool: str | None,
+    calls: list[dict],
+) -> bool:
+    if row.get("type") != "GENERIC" or row.get("status") != "DONE" or code is not None:
+        return False
+    if inferred_tool is not None and inferred_tool != item.tool:
+        return False
+    if calls:
+        matching_calls = [call for call in calls if call.get("name") == item.tool]
+        if not matching_calls:
+            return False
+        if len(matching_calls) == 1 and item.audit.changed_path:
+            args = matching_calls[0].get("args")
+            raw_path = _arg_str(args.get("Path")) if isinstance(args, dict) else None
+            if raw_path and Path(raw_path).name != Path(item.audit.changed_path).name:
+                return False
+    return True
+
+
 def _attach_tool_details(calls: list[dict], results: list[Observation]) -> None:
     # The transcript lacks call IDs for ordinary results. Use only unique matches
     # within a planner response so mixed or parallel calls cannot cross-label results.
-    for name in {result.tool_name for result in results}:
+    for name in {result.tool_name for result in results if result.tool_name}:
         matching_calls = [call for call in calls if call.get("name") == name]
         matching_results = [result for result in results if result.tool_name == name]
         if len(matching_calls) != 1 or len(matching_results) != 1:
@@ -141,26 +280,30 @@ def _attach_tool_details(calls: list[dict], results: list[Observation]) -> None:
             continue
         result = matching_results[0]
         if name == "run_command":
-            result.tool_command = tool_command(args.get("CommandLine"))
+            result.tool_command = tool_command(_arg_str(args.get("CommandLine")))
         if name in _WRITES or name == "read_file":
-            result.tool_path = result.workspace_path or tool_path(args.get("Path"))
+            result.tool_path = result.workspace_path or tool_path(_arg_str(args.get("Path")))
 
 
 def read_antigravity_session(path: Path) -> ObservedSession:
-    """Read a CLI transcript copied into a UUID directory with optional Kestrel receipts."""
+    """Read a native Antigravity transcript in a UUID directory with optional Kestrel receipts."""
     folder = path.parent
     if folder.name == "logs" and folder.parent.name == ".system_generated":
         folder = folder.parent.parent
     conversation = _conversation(folder.name)
-    receipts = path.with_suffix(".kestrel")
     known = {}
-    for file in receipts.glob(f"{conversation}-*.json"):
-        if file.is_symlink():
-            raise ValueError("Antigravity receipt cannot be a symlink.")
-        item = Receipt.model_validate_json(file.read_bytes())
-        if item.conversation != conversation or item.step in known:
-            raise ValueError("Conflicting Antigravity audit receipt.")
-        known[item.step] = item
+    for receipts in _receipt_dirs(path):
+        if receipts.is_symlink():
+            raise ValueError("Antigravity receipt directory cannot be a symlink.")
+        if not receipts.is_dir():
+            continue
+        for file in sorted(receipts.glob("*.json")):
+            if file.is_symlink():
+                raise ValueError("Antigravity receipt cannot be a symlink.")
+            item = Receipt.model_validate_json(file.read_bytes())
+            if item.conversation != conversation or item.step in known:
+                raise ValueError("Conflicting Antigravity audit receipt.")
+            known[item.step] = item
 
     digest = hashlib.sha256()
     seen = set()
@@ -233,17 +376,15 @@ def read_antigravity_session(path: Path) -> ObservedSession:
                         id=identity, parent_id=None, record=ref, kind="user", recorded_at=stamp
                     )
                 )
-            elif kind in {"GENERIC", "COMMAND_STATUS", "RUN_COMMAND"} or step in known:
+            elif kind in {"GENERIC", "COMMAND_STATUS", "RUN_COMMAND"}:
                 item = known.get(step)
-                usable = item and row.get("status") == "DONE"
-                workspace_path = item.audit.changed_path if usable else None
                 code = exit_code(row.get("exit_code"))
-                tool = (
-                    item.tool if usable else "run_command"
-                    if code is not None or kind in {"RUN_COMMAND", "COMMAND_STATUS"}
-                    else "read_file" if content and "\nShowing lines " in content
-                    else calls[0].get("name") if len(calls) == 1 and not results else None
+                inferred = _infer_tool(kind, code, content, calls, results)
+                usable = bool(
+                    item and _receipt_matches_step(item, row, code, inferred, calls)
                 )
+                workspace_path = item.audit.changed_path if usable else None
+                tool = item.tool if usable else inferred
                 result = Observation(
                     id=identity,
                     parent_id=None,
@@ -296,8 +437,8 @@ def read_antigravity_session(path: Path) -> ObservedSession:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, type=Path)
-    parser.add_argument("--approval", required=True, type=Path)
-    parser.add_argument("--receipts", required=True, type=Path)
+    parser.add_argument("--approval", type=Path, default=None)
+    parser.add_argument("--receipts", type=Path, default=None)
     parser.add_argument("--event", choices=("post-tool", "pre-invocation"), required=True)
     parser.add_argument("--advisory", action="store_true")
     options = parser.parse_args()

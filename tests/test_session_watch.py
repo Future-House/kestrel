@@ -152,3 +152,69 @@ def test_codex_archive_copy_keeps_verified_longest_snapshot(tmp_path):
     sessions, coverage, _ = session_watch.refresh([store], {})
     assert len(sessions) == 1 and sessions[0].source_path == str(path)
     assert coverage["unavailable"] == []
+
+
+def test_antigravity_alternate_transcript_copies_cannot_inflate_coverage(tmp_path):
+    from kestrel.integrations.antigravity_session import Receipt, read_antigravity_session
+    from kestrel.verification import Audit
+
+    primary = str(uuid4())
+    duplicate = str(uuid4())
+    primary_logs = tmp_path / primary / ".system_generated/logs"
+    duplicate_logs = tmp_path / duplicate / ".system_generated/logs"
+    rows = [
+        {"step_index": 0, "type": "USER_INPUT", "content": PRIVATE_TEXT},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "write_file", "args": {"Path": "confirmation.json"}}],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Created file."},
+    ]
+    full_path = primary_logs / "transcript_full.jsonl"
+    write_rows(full_path, *rows)
+    # 1. Compact transcript.jsonl alongside transcript_full.jsonl (truncated content).
+    write_rows(
+        primary_logs / "transcript.jsonl",
+        {"step_index": 0, "type": "USER_INPUT", "content": "truncated"},
+    )
+    # 2. Renamed alternate copy in the same logs directory.
+    write_rows(primary_logs / "transcript_copy.jsonl", *rows)
+    # 3. Byte-identical copy placed under a second UUID directory.
+    write_rows(duplicate_logs / "transcript_full.jsonl", *rows)
+
+    store = session_watch.Store(
+        "Antigravity", tmp_path, "*/.system_generated/logs/transcript*.jsonl",
+        read_antigravity_session,
+    )
+    sessions, coverage, cache = session_watch.refresh([store], {})
+    row = coverage["stores"][0]
+    assert len(sessions) == 1
+    assert row["sessions"] == 1
+    assert row["observations"] == 3
+    assert row["unavailable"] == 1
+    assert coverage["unavailable"][0]["reason"] == "duplicate transcript copy"
+
+    # Adding a new receipt in transcript.kestrel invalidates the cache and refreshes verification.
+    receipts = primary_logs / "transcript.kestrel"
+    receipts.mkdir()
+    receipt = Receipt(
+        conversation=primary,
+        step=2,
+        tool="write_file",
+        tool_call_id="call-refresh",
+        audit=Audit(
+            objective="Test cache invalidation",
+            protocol_id="paired-window-endpoint",
+            protocol_version=3,
+            protocol_sha256="b" * 64,
+            elapsed_seconds=0.01,
+            changed_path="confirmation.json",
+            findings=[],
+        ),
+    )
+    (receipts / f"{primary}-000000000002.json").write_text(receipt.model_dump_json())
+    refreshed, _, _ = session_watch.refresh([store], cache)
+    assert len(refreshed) == 1
+    assert any(obs.kind == "verification" and obs.tool_call_id == "call-refresh"
+               for obs in refreshed[0].observations)

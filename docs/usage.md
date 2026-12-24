@@ -568,17 +568,22 @@ file written next to it. The adapter audits completed local patches with one
 monitored root-level output, including a patch that also writes unmonitored
 files. Shell writes are outside this hook's coverage.
 
-On Antigravity CLI 1.6.0, configure project-local `.agents/hooks.json` with a
-named group. Under `PostToolUse`, match `^(write_file|edit_file)$` and have the
-command invoke `python -m kestrel.integrations.antigravity_session --event
-post-tool --project ABSOLUTE_MANIFEST --approval ABSOLUTE_APPROVAL --receipts
-ABSOLUTE_RECEIPT_DIRECTORY`. Create the receipt directory outside the workspace
-before launching the agent. For advisory, add `--advisory` to that command and
-register a `PreInvocation` command with the same paths and `--event
-pre-invocation`. Keep Antigravity's `transcript_full.jsonl` in a directory named
-with its native conversation UUID. Copy the audit receipt JSON files to the
-sibling `transcript_full.kestrel` directory. The dashboard recognizes delivered
-advice when the matching system message appears in the native recording.
+On Antigravity App or Antigravity CLI, run `kestrel init --agent antigravity --project`
+from the trusted project root to preview adding a sealed `kestrel-verification` entry
+to `.agents/hooks.json`, then repeat with `--apply` (add `--advisory` only to
+intentionally enable `PreInvocation` model-facing advice, and `--approval APPROVAL` to
+require an external operator approval receipt). `kestrel status --agent antigravity`
+reports the managed hook, and `kestrel uninstall --agent antigravity --apply` removes
+only the unmodified `kestrel-verification` entry while preserving other hooks. Receipts
+are written to `transcript.kestrel/` beside the native Antigravity transcript
+(`~/.gemini/antigravity/brain/<uuid>/.system_generated/logs/`), outside the project
+workspace. For manual CLI runs with explicit receipt directories, invoke
+`python -m kestrel.integrations.antigravity_session --event post-tool --project
+ABSOLUTE_MANIFEST --approval ABSOLUTE_APPROVAL --receipts ABSOLUTE_RECEIPT_DIRECTORY`
+(and `--event pre-invocation` for advisory mode). Keep Antigravity's
+`transcript_full.jsonl` in a directory named with its native conversation UUID. The
+dashboard recognizes delivered advice when the matching system message appears in the
+native recording.
 
 [`examples/agent-comparison`](../examples/agent-comparison/README.md) automates
 this setup: it launches each agent on the same reviewed tasks in fresh

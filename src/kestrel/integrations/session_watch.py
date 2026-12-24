@@ -68,7 +68,12 @@ class Captured:
 def _fingerprint(path: Path) -> tuple:
     metadata = path.stat()
     info = [(metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)]
-    for sidecar in (path.with_suffix(".kestrel"), Path(str(path) + "-wal")):
+    sidecars = [path.with_suffix(".kestrel"), Path(str(path) + "-wal")]
+    if path.name == "transcript_full.jsonl":
+        canonical = path.with_name("transcript.kestrel")
+        if canonical not in sidecars:
+            sidecars.append(canonical)
+    for sidecar in sidecars:
         if sidecar.is_symlink():
             continue
         files = sidecar.glob("*.json") if sidecar.is_dir() else [sidecar]
@@ -137,8 +142,16 @@ def refresh(
         for path in candidates:
             if (
                 path in captured or path.resolve() != path
-                or (store.harness == "Antigravity" and path.name == "transcript.jsonl"
-                    and path.with_name("transcript_full.jsonl").is_file())
+                or (
+                    store.harness == "Antigravity"
+                    and (
+                        path.name not in {"transcript.jsonl", "transcript_full.jsonl"}
+                        or (
+                            path.name == "transcript.jsonl"
+                            and path.with_name("transcript_full.jsonl").is_file()
+                        )
+                    )
+                )
             ):
                 continue
             row["sources"] += 1
@@ -178,11 +191,24 @@ def refresh(
                 unavailable.append({"harness": harness, "path": session.source_path,
                                     "reason": "conflicting session snapshots"})
     selected = []
+    seen_content: set[tuple[str, str, str]] = set()
     for harness, sessions in groups.items():
         for session in sessions:
             identity = session.session_id
             if identity in collisions or by_id.get(identity) is not session:
                 continue
+            content_key = (harness, session.source_format, session.source_prefix_sha256)
+            if session.complete_lines > 0 and session.source_prefix_sha256:
+                if content_key in seen_content:
+                    overview[harness]["unavailable"] += 1
+                    unavailable.append({
+                        "harness": harness,
+                        "path": session.source_path,
+                        "reason": "duplicate transcript copy",
+                    })
+                    by_id.pop(identity)
+                    continue
+                seen_content.add(content_key)
             selected.append(session)
             overview[harness]["sessions"] += 1
             overview[harness]["observations"] += len(session.observations)
