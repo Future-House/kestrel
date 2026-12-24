@@ -1,4 +1,4 @@
-"""Read main-thread Claude Code project JSONL without copying transcript content."""
+"""Read Claude Code project JSONL, one thread per file, without copying transcript content."""
 
 import hashlib
 import json
@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 from kestrel.installation import _CLAUDE_MARKER
+from kestrel.integrations.command_hooks import CLAUDE_WRITE_PATHS
 from kestrel.integrations.tool_details import tool_command, tool_path
 from kestrel.models.observation import (
     ModelTelemetry,
@@ -17,6 +18,7 @@ from kestrel.models.observation import (
     RecordRef,
 )
 from kestrel.models.usage import (
+    ChildOverlap,
     Completeness,
     CostAmount,
     CostKind,
@@ -82,8 +84,10 @@ def _model_tokens(fields: dict) -> tuple[TokenCounts, int | None]:
 
 
 def _session_usage(row: dict, ref: RecordRef, *, current: bool) -> Observation:
-    """Project Claude Code's cumulative session totals, which also cover side requests.
+    """Project Claude Code's cumulative session totals, which also cover subagent requests.
 
+    The record is undocumented. A missing or unfamiliar field leaves that total empty and the
+    snapshot's completeness unknown, so a reader can tell it from a session with no record.
     Claude Code computes the amount locally from list prices, so it stays an estimate.
     The record is excluded from additive usage because it repeats per-response counts.
     """
@@ -97,18 +101,25 @@ def _session_usage(row: dict, ref: RecordRef, *, current: bool) -> Observation:
     models, writes = [], []
     usage = row.get("modelUsage")
     for name, fields in (usage if isinstance(usage, dict) else {}).items():
-        if isinstance(fields, dict):
-            tokens, written = _model_tokens(fields)
-            writes.append(written)
-            models.append(ModelBreakdown(model=name, tokens=tokens,
-                                         cost=cost(fields.get("costUSD"))))
+        tokens, written = _model_tokens(fields if isinstance(fields, dict) else {})
+        writes.append(written)
+        models.append(ModelBreakdown(
+            model=name, tokens=tokens,
+            cost=cost(fields.get("costUSD")) if isinstance(fields, dict) else None,
+        ))
 
     def total(field: str) -> int | None:
         counts = [getattr(item.tokens, field) for item in models]
-        return sum(counts) if counts and None not in counts else None
+        return sum(counts) if isinstance(usage, dict) and None not in counts else None
 
     amount = cost(row.get("totalCostUSD"))
-    complete = current and amount is not None and row.get("hasUnknownModelCost") is False
+    priced = row.get("hasUnknownModelCost")
+    if amount is None or total("total") is None or type(priced) is not bool:
+        completeness = Completeness.UNKNOWN
+    else:
+        completeness = (
+            Completeness.COMPLETE if current and not priced else Completeness.PARTIAL
+        )
     return Observation(
         id="session-usage",
         kind="session_usage",
@@ -119,7 +130,8 @@ def _session_usage(row: dict, ref: RecordRef, *, current: bool) -> Observation:
             snapshot_id="session-usage",
             scope=UsageScope.RUN,
             source=UsageSource.MIXED,
-            completeness=Completeness.COMPLETE if complete else Completeness.PARTIAL,
+            completeness=completeness,
+            child_overlap=ChildOverlap.OVERLAPPING,
             tokens=TokenCounts(**{
                 field: total(field) for field in ("input", "output", "cached", "total")
             }),
@@ -130,7 +142,25 @@ def _session_usage(row: dict, ref: RecordRef, *, current: bool) -> Observation:
     )
 
 
+def _parent(path: Path, session: str) -> tuple[str, str | None, str]:
+    """Identify what launched a subagent from the sidecar Claude Code saves beside it."""
+    try:
+        meta = json.loads(path.with_suffix(".meta.json").read_bytes())
+    except (OSError, ValueError):
+        meta = None
+    if not isinstance(meta, dict):
+        meta = {}
+    outer, kind = _text(meta.get("parentAgentId")), _text(meta.get("agentType"))
+    return (
+        f"{session}/agent-{outer}" if outer else session,
+        _text(meta.get("toolUseId")),
+        f"{kind} subagent" if kind else "Subagent",
+    )
+
+
 def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSession | None:
+    # Claude Code names a subagent transcript after the agent ID that every row repeats.
+    agent = path.stem.removeprefix("agent-") if path.name.startswith("agent-") else None
     digest = hashlib.sha256()
     records: dict[str, str] = {}
     assistants: dict[str, Observation] = {}
@@ -141,7 +171,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     draft_requests: dict[str, Observation] = {}
     audits: dict[str, tuple[Audit, RecordRef, str | None]] = {}
     monitors: dict[str, tuple[str, str | None, RecordRef]] = {}
-    totals: dict[str, tuple[dict, RecordRef]] = {}
+    totals: dict[str | None, tuple[dict, RecordRef]] = {}
     last_response = 0
     deliveries: dict[str, list[RecordedAdvisory]] = {}
     count = 0
@@ -162,10 +192,18 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
             digest.update(raw)
             count += 1
             kind = row.get("type")
-            if kind == "cost-state" and (owner := _text(row.get("sessionId"))):
+            if kind == "cost-state":
                 # Totals are cumulative, so the last record supersedes earlier ones.
-                totals[owner] = row, RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest())
-            if row.get("isSidechain") is not False:
+                # A record that names no session is unrecognized, so its values are not used.
+                owner = _text(row.get("sessionId"))
+                totals[owner] = (
+                    row if owner else {},
+                    RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                )
+            if (
+                row.get("isSidechain") is not (agent is not None)
+                or (agent is not None and row.get("agentId") != agent)
+            ):
                 continue
             startup = row.get("attachment") if kind == "attachment" else None
             if (
@@ -354,14 +392,14 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         cwd = _text(row.get("cwd"))
                         details = (
                             tool_command(args.get("command"), cwd) if name == "Bash" else None,
-                            tool_path(args.get("file_path"), cwd)
-                            if name in {"Read", "Write", "Edit", "MultiEdit"} else None,
+                            tool_path(args.get(CLAUDE_WRITE_PATHS.get(name, "file_path")), cwd)
+                            if name == "Read" or name in CLAUDE_WRITE_PATHS else None,
                         )
                         tool_arguments.setdefault(call, details)
                     if (
-                        name in {"Write", "Edit", "MultiEdit"}
+                        name in CLAUDE_WRITE_PATHS
                         and isinstance(args, dict)
-                        and (file_path := _text(args.get("file_path")))
+                        and (file_path := _text(args.get(CLAUDE_WRITE_PATHS[name])))
                         and (cwd := _text(row.get("cwd")))
                     ):
                         local = Path(os.path.abspath(Path(cwd) / file_path))
@@ -399,13 +437,13 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     )
                 )
     if session is None:
-        raise ValueError("expected a Claude Code transcript with main-thread messages")
+        raise ValueError("expected a Claude Code transcript with messages from its own thread")
     checks = []
     for result in observations:
         if (
             result.kind != "tool_result"
             or result.failed is True
-            or result.tool_name not in {"Write", "Edit", "MultiEdit"}
+            or result.tool_name not in CLAUDE_WRITE_PATHS
         ):
             continue
         saved = audits.pop(result.tool_call_id, None)
@@ -451,17 +489,24 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     monitor_outcome="checked",
                 )
             )
-    if session in totals:
-        record, ref = totals[session]
+    if saved_totals := [totals[owner] for owner in (session, None) if owner in totals]:
+        record, ref = max(saved_totals, key=lambda item: item[1].line)
         observations.append(_session_usage(record, ref, current=ref.line > last_response))
     if session in draft_requests:
         observations.append(draft_requests[session])
     observations.extend((*assistants.values(), *checks))
     observations.sort(key=lambda o: (o.record.line, o.id))
+    parent = call = label = None
+    if agent is not None:
+        parent, call, label = _parent(path, session)
+        session = f"{session}/agent-{agent}"
     return ObservedSession(
         source_format="claude_jsonl/v1",
         workspace=workspace,
         session_id=session,
+        parent_session_id=parent,
+        parent_tool_call_id=call,
+        label=label,
         source_path=str(path.resolve()),
         source_prefix_sha256=digest.hexdigest(),
         complete_lines=count,
@@ -478,7 +523,7 @@ def _usage_rank(observation: Observation) -> tuple[int, int]:
 
 
 def read_claude_session(path: Path) -> ObservedSession:
-    """Read one explicitly selected Claude Code main transcript."""
+    """Read one explicitly selected Claude Code session or subagent transcript."""
     session = _read(path)
     assert session is not None  # No workspace filter for explicitly selected files.
     return session

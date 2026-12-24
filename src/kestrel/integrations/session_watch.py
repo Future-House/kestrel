@@ -49,6 +49,8 @@ def local_stores() -> list[Store]:
         Store("Codex", codex / "sessions", "**/rollout-*.jsonl", read_codex_session),
         Store("Codex", codex / "archived_sessions", "**/rollout-*.jsonl", read_codex_session),
         Store("Claude Code", claude / "projects", "*/*.jsonl", read_claude_session),
+        Store("Claude Code", claude / "projects", "*/*/subagents/agent-*.jsonl",
+              read_claude_session),
         Store("Pi", pi, "**/*.jsonl", read_pi_session),
         Store("Gemini CLI", gemini_config() / "tmp", "*/chats/session-*.jsonl",
               lambda path: read_gemini_sessions([path], separate=True)),
@@ -68,7 +70,9 @@ class Captured:
 def _fingerprint(path: Path) -> tuple:
     metadata = path.stat()
     info = [(metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)]
-    for sidecar in (path.with_suffix(".kestrel"), Path(str(path) + "-wal")):
+    for sidecar in (
+        path.with_suffix(".kestrel"), path.with_suffix(".meta.json"), Path(str(path) + "-wal"),
+    ):
         if sidecar.is_symlink():
             continue
         files = sidecar.glob("*.json") if sidecar.is_dir() else [sidecar]
@@ -184,7 +188,7 @@ def refresh(
             if identity in collisions or by_id.get(identity) is not session:
                 continue
             selected.append(session)
-            overview[harness]["sessions"] += 1
+            overview[harness]["sessions"] += session.parent_session_id is None
             overview[harness]["observations"] += len(session.observations)
             by_id.pop(identity)
     # Cumulative usage records close a transcript without a timestamp of their own.
@@ -232,7 +236,8 @@ def watch_sessions(
                         replace_snapshot=True,
                     )
                     atomic_write_text(out / "capture.json", json.dumps(snapshot, indent=2) + "\n")
-                    typer.echo(f"{len(sessions)} saved sessions. Dashboard {out / 'review.html'}")
+                    count = sum(row["sessions"] for row in status["stores"])
+                    typer.echo(f"{count} saved sessions. Dashboard {out / 'review.html'}")
                 cached = updated
                 if once:
                     break

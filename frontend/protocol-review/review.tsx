@@ -17,7 +17,7 @@ import {
   compliance, deliveries, findingsAt, followUpChecks, proposalChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
   recordedText, run, runNodes, sessionByRef, sessions, stageBySession, toolTargets,
-  verdictName, workerHealth, workerName, workerNodes, workers, type Finding, type Observation,
+  sessionTotals, uncheckedCommands, verdictName, workerHealth, workerName, workerNodes, workers, type Finding, type Observation,
   type AuditFinding, type Entry, type Stage, type Step, type SubmissionVersion,
 } from "./record";
 
@@ -869,6 +869,7 @@ function EvidenceTable({headings, rows}: {
 function Coverage({id}: {id: string}) {
   const entries = sessions.get(id);
   if (!entries) return null;
+  const commands = uncheckedCommands(id);
   const rows = entries.flatMap(obs => {
     const status = monitorLabel(obs);
     if (!status && !obs.audit?.findings.length) return [];
@@ -888,6 +889,9 @@ function Coverage({id}: {id: string}) {
     <Disclosure title="Audit coverage">
       {rows.length ? <EvidenceTable headings={["Artifact", "Coverage"]} rows={rows} /> :
         <p>No audit record in this trace.</p>}
+      {commands > 0 && <p className="muted">
+        {commands} Bash {commands === 1 ? "command" : "commands"} ran. Kestrel does not check files changed by commands.
+      </p>}
     </Disclosure>
   );
 }
@@ -906,10 +910,7 @@ function SessionUsage({id}: {id: string}) {
   const messages = summary.assistant_messages;
   const session = entries.find(obs => obs.kind === "session_usage")?.usage;
   const rows = [
-    ["Session tokens", session?.tokens.total?.toLocaleString() ?? ""],
-    ["Session cost at list prices", session?.cost?.amount != null ?
-      session.cost.currency + " " + session.cost.amount.toFixed(4) :
-      linearSessions.has(id) && !session && messages > 0 ? "Not recorded in this transcript" : ""],
+    ...sessionTotals(id),
     ["Recorded span", span != null ? span.toFixed(2) + " s" : ""],
     ["Model", models.join(", ")],
     ["Assistant tokens", total != null ? total.toLocaleString() +
@@ -926,6 +927,8 @@ function SessionUsage({id}: {id: string}) {
         rows={rows.map(cells => ({key: cells[0], cells}))} />
       {session?.completeness === "partial" &&
         <p className="muted">Later responses or unpriced models are missing from the session totals.</p>}
+      {session?.completeness === "unknown" &&
+        <p className="muted">The saved session total has an unrecognized format and may be incomplete.</p>}
       {summary.assistant_messages_without_cost > 0 && summary.assistant_messages_without_cost < messages &&
         <p className="muted">Cost recorded for {messages - summary.assistant_messages_without_cost} of {messages} messages.</p>}
     </Disclosure>

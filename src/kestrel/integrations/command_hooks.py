@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Literal
@@ -45,6 +46,17 @@ _EVENTS = {
     "PermissionRequest": "permission_request",
 }
 _MAX_INPUT = 1_048_576
+# Claude Code cancels the managed hook at five seconds and keeps no record of its command.
+_CLAUDE_DEADLINE_SECONDS = 4.0
+_UNAVAILABLE = (
+    "Kestrel audit unavailable. Run `kestrel verify audit` "
+    "on the configured project to diagnose."
+)
+# Claude Code tools that change one named file, and the input field holding its path.
+CLAUDE_WRITE_PATHS = {
+    "Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
+}
 
 
 def observe_hook(raw: bytes, *, harness: Harness) -> Observation:
@@ -107,7 +119,7 @@ def feedback_hook(
     if event["hook_event_name"] != post_event or observation.failed is not False:
         return observation, {}
     tool = observation.tool_name
-    if harness == "claude-code" and tool not in {"Write", "Edit", "MultiEdit"}:
+    if harness == "claude-code" and tool not in CLAUDE_WRITE_PATHS:
         return observation, {}
     if harness == "codex" and tool != "apply_patch":
         return observation, {}
@@ -149,7 +161,8 @@ def feedback_hook(
         root = resolved.parent
         if harness != "codex":
             tool_input = event.get("tool_input")
-            if not isinstance(tool_input, dict) or not isinstance(tool_input.get("file_path"), str):
+            key = CLAUDE_WRITE_PATHS[tool] if harness == "claude-code" else "file_path"
+            if not isinstance(tool_input, dict) or not isinstance(tool_input.get(key), str):
                 raise ValueError("missing changed path")
             cwd = Path(event["cwd"])
             if not cwd.is_absolute():
@@ -160,7 +173,7 @@ def feedback_hook(
                 return native, {}
             # Match audit's lexical routing; evidence capture separately resolves
             # symlinks and rejects paths outside the authorized project.
-            target = Path(os.path.abspath(cwd / tool_input["file_path"]))
+            target = Path(os.path.abspath(cwd / tool_input[key]))
             if not target.is_relative_to(root) or not target.resolve().is_relative_to(root):
                 return native, {}
         if harness in {"gemini", "opencode"}:
@@ -227,10 +240,7 @@ def feedback_hook(
         observation.monitor_outcome = "unavailable"
         if not advisory:
             return observation, {}
-        message = (
-            "Kestrel audit unavailable. Run `kestrel verify audit` "
-            "on the configured project to diagnose."
-        )
+        message = _UNAVAILABLE
     finally:
         observation.probe_elapsed_seconds = time.perf_counter() - start
     specific = {"additionalContext": message}
@@ -273,6 +283,34 @@ def protocol_draft_hook(raw: bytes, project: Path) -> dict:
     }
 
 
+def _claude_deadline(advisory: bool) -> threading.Lock:
+    """Report an unfinished audit and exit before Claude Code cancels the hook.
+
+    Whichever side acquires the returned lock writes the only response.
+    """
+    answered = threading.Lock()
+
+    def expire() -> None:
+        if not answered.acquire(blocking=False):
+            return
+        response = {
+            "kestrel.monitor/v1": {"outcome": "unavailable", "reason": "audit_interrupted"}
+        }
+        if advisory:
+            response["hookSpecificOutput"] = {
+                "hookEventName": "PostToolUse", "additionalContext": _UNAVAILABLE,
+            }
+        try:
+            print(json.dumps(response), flush=True)
+        finally:
+            os._exit(0)  # The audit thread may be blocked and cannot be stopped.
+
+    timer = threading.Timer(_CLAUDE_DEADLINE_SECONDS, expire)
+    timer.daemon = True
+    timer.start()
+    return answered
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -294,6 +332,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     advisory = args.mode == "advisory"
+    answered = None
     try:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
@@ -336,6 +375,8 @@ def main() -> None:
             # Linking the receipt requires a model-facing marker. ACP locality is unknown.
             print("{}")
             return
+        if args.harness == "claude-code":
+            answered = _claude_deadline(advisory)
         try:
             session_id = json.loads(raw)["session_id"]
             if isinstance(session_id, str):
@@ -372,6 +413,8 @@ def main() -> None:
     except (ValueError, TypeError):
         # Exit zero without exposing malformed source payloads or blocking work.
         response = {}
+    if answered is not None:
+        answered.acquire()  # Waits only for the deadline response, which ends the process.
     print(json.dumps(response))
 
 
