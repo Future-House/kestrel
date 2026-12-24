@@ -183,7 +183,8 @@ class _HookHarness:
 _CLAUDE_MARKER = " # kestrel-managed-claude-v1 sha256="
 _HOOK_HARNESSES = {
     "claude-code": _HookHarness(
-        "Claude Code", ".claude/settings.local.json", "PostToolUse", "Write|Edit|MultiEdit",
+        "Claude Code", ".claude/settings.local.json", "PostToolUse",
+        "Write|Edit|MultiEdit|NotebookEdit",
         _CLAUDE_MARKER, {"timeout": 5}, require_project_cwd=True,
     ),
     "codex": _HookHarness(

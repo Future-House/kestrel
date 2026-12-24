@@ -165,3 +165,53 @@ def test_claude_session_cost_keeps_recent_sessions_first(tmp_path):
     sessions, _, _ = session_watch.refresh([store], {})
     assert [session.session_id for session in sessions] == ["newer", "older"]
     assert sessions[0].observations[-1].usage.cost.amount == 0.5
+
+
+def test_watch_links_nested_subagents_without_adding_their_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    usage = {"input_tokens": 1, "output_tokens": 5, "cache_read_input_tokens": 0,
+             "cache_creation_input_tokens": 0}
+    root = tmp_path / "claude/projects/study/sample.jsonl"
+
+    def transcript(path, call, **side):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        name = path.stem
+        path.write_bytes(
+            row(f"{name}-use", [{"type": "tool_use", "id": call, "name": "Agent"}],
+                message_id=f"{name}-response", message={"usage": usage}, **side)
+            + row(f"{name}-done", [{"type": "tool_result", "tool_use_id": call}],
+                  type="user", **side))
+
+    transcript(root, "launch-outer")
+    with root.open("ab") as stream:
+        stream.write(cost_state(0.1, 5))
+    agents = root.with_suffix("") / "subagents"
+    for agent, call, meta in (
+        ("outer", "launch-inner", {"toolUseId": "launch-outer", "agentType": "Explore"}),
+        ("inner", "unused", {"toolUseId": "launch-inner", "parentAgentId": "outer"}),
+        ("orphan", "unused", {}),
+    ):
+        path = agents / f"agent-{agent}.jsonl"
+        transcript(path, call, isSidechain=True, agentId=agent)
+        path.with_suffix(".meta.json").write_text(json.dumps(meta))
+
+    result = CliRunner().invoke(app, ["watch-sessions", "--out", str(tmp_path / "out"), "--once"])
+    assert result.exit_code == 0, result.output
+    report = payload(tmp_path / "out/review.html")
+    workers = {item["child_session_id"]: item["parent"] for item in report["index"]["workers"]}
+    assert workers == {
+        "sample/agent-outer": {"session_id": "sample", "observation_id": "block:sample-done:0"},
+        "sample/agent-inner": {"session_id": "sample/agent-outer",
+                               "observation_id": "block:agent-outer-done:0"},
+    }
+    assert report["index"]["session_labels"]["sample/agent-outer"] == "Explore subagent (outer)"
+    parents = {item["session_id"]: item.get("parent_session_id")
+               for item in report["record"]["sources"]}
+    assert parents["sample/agent-orphan"] == "sample" and parents["sample"] is None
+    tokens = {item["session_id"]: item["summary"]["assistant_tokens"]["total"]
+              for item in report["record"]["summaries"]}
+    assert set(tokens.values()) == {6} and len(tokens) == 4
+    [store] = [item for item in report["capture"]["stores"] if item["harness"] == "Claude Code"]
+    assert (store["sources"], store["sessions"], store["unavailable"]) == (4, 1, 0)
+    assert "1 saved sessions" in result.output

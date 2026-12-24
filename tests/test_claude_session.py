@@ -1,12 +1,18 @@
 import json
+import os
 import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from kestrel.cli import app
 from kestrel.installation import _CLAUDE_MARKER
 from kestrel.integrations.claude_session import read_claude_session
+from kestrel.integrations.command_hooks import feedback_hook
 from kestrel.reports.provenance import observation_ref, read_record_bytes
 from kestrel.usage.accounting import summarize_observations
 
@@ -211,3 +217,118 @@ def test_last_cumulative_cost_state_is_the_session_total_and_is_never_added(tmp_
     path.write_bytes(turn + cost_state(None, 5))
     [missing] = [o for o in read_claude_session(path).observations if o.kind == "session_usage"]
     assert missing.usage.cost is None and missing.usage.tokens.total == 41
+
+
+@pytest.mark.parametrize("changed", [
+    {"totalCostUSD": {"amount": 0.2}, "modelUsage": [{"model": "model-a"}]},
+    {"modelUsage": {"model-a": {"tokens": 41, "costUSD": 0.2}}},
+    {"sessionId": None},
+])
+def test_unrecognized_cost_state_is_visibly_unavailable_and_keeps_the_session(tmp_path, changed):
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(writes("a") + cost_state(0.1, 5) + cost_state(0.2, 5, **changed))
+    session = read_claude_session(path)
+    assert [o.kind for o in session.observations if o.tool_name] == ["tool_call", "tool_result"]
+    [total] = [o for o in session.observations if o.kind == "session_usage"]
+    # An earlier readable total is not presented as the current one.
+    assert total.record.line == 4 and total.usage.tokens.total is None
+    assert total.usage.completeness == "unknown"
+    kept = "totalCostUSD" not in changed and "sessionId" not in changed
+    assert (total.usage.cost is not None) is kept
+
+
+def test_a_session_without_requests_has_a_zero_total(tmp_path):
+    path = tmp_path / "session.jsonl"
+    path.write_bytes(row("a", "hello", type="user") + cost_state(0, 0, modelUsage={}))
+    [total] = [o for o in read_claude_session(path).observations if o.kind == "session_usage"]
+    assert total.usage.tokens.total == 0 and total.usage.completeness == "complete"
+
+
+def test_subagent_transcript_keeps_its_own_identity_and_parent_call(tmp_path):
+    path = tmp_path / "sample" / "subagents" / "agent-a1.jsonl"
+    path.parent.mkdir(parents=True)
+    side = {"isSidechain": True, "agentId": "a1"}
+    receipt = json.loads(attachment("w", "hook_success", exitCode=0, stdout=json.dumps(
+        {"kestrel.monitor/v1": {"outcome": "no_matching_subject", "reason": None}})))
+    path.write_bytes(
+        row("p", "task", type="user", **side)
+        + row("u", [{"type": "tool_use", "id": "w", "name": "Write",
+                     "input": {"file_path": "/synthetic/out.json"}}], **side)
+        + row("r", [{"type": "tool_result", "tool_use_id": "w"}], type="user", **side)
+        + (json.dumps({**receipt, **side}) + "\n").encode()
+        + row("x", [], message_id="foreign", isSidechain=True, agentId="other")
+    )
+    session = read_claude_session(path)
+    assert session.session_id == "sample/agent-a1"
+    assert (session.parent_session_id, session.parent_tool_call_id) == ("sample", None)
+    assert [o.kind for o in session.observations] == [
+        "user", "tool_call", "assistant", "tool_result", "user", "verification"]
+    meta = path.with_suffix(".meta.json")
+    meta.write_text(json.dumps({"agentType": "Explore", "toolUseId": "launch"}))
+    linked = read_claude_session(path)
+    assert (linked.parent_session_id, linked.parent_tool_call_id) == ("sample", "launch")
+    assert linked.label == "Explore subagent"
+    meta.write_text(json.dumps({"toolUseId": "launch", "parentAgentId": "a0"}))
+    assert read_claude_session(path).parent_session_id == "sample/agent-a0"
+    meta.write_text("{")
+    assert read_claude_session(path).parent_tool_call_id is None
+
+
+def notebook_project(root):
+    (root / "kestrel.verify.json").write_text(json.dumps({
+        "schema_version": "kestrel.verification_project/v1", "objective": "Synthetic notebook.",
+        "protocol": {"id": "notebook", "version": 1, "requirements": [
+            {"id": "same", "obligation": "Match.", "applies_to": "result",
+             "verifier": "numeric_reproduction/v1", "level": "required"}]},
+        "subjects": [{"id": "result", "kind": "result", "evidence": {
+            "reported": "analysis.ipynb", "reproduced": "b.json", "metrics": "metrics.json"}}],
+    }))
+    return root / "kestrel.verify.json"
+
+
+def test_notebook_edits_are_audited_and_named(tmp_path):
+    project = notebook_project(tmp_path)
+    event = {"session_id": "s", "hook_event_name": "PostToolUse", "tool_name": "NotebookEdit",
+             "tool_use_id": "n", "cwd": str(tmp_path),
+             "tool_input": {"notebook_path": str(tmp_path / "analysis.ipynb"), "new_source": "1"}}
+    observation, response = feedback_hook(
+        json.dumps(event).encode(), project, harness="claude-code", require_project_cwd=True)
+    assert observation.monitor_outcome == "checked" and response == {}
+    assert observation.audit.changed_path == "analysis.ipynb"
+
+    path = tmp_path / "session.jsonl"
+    stdout = json.dumps({"kestrel.audit/v1": observation.audit.model_dump(mode="json")})
+    path.write_bytes(
+        row("a", [{"type": "tool_use", "id": "n", "name": "NotebookEdit",
+                   "input": {"notebook_path": "/synthetic/analysis.ipynb"}}])
+        + row("b", [{"type": "tool_result", "tool_use_id": "n"}], type="user")
+        + attachment("n", "hook_success", exitCode=0, stdout=stdout)
+    )
+    [result, check] = [o for o in read_claude_session(path).observations
+                       if o.kind in {"tool_result", "verification"}]
+    assert result.workspace_path == result.tool_path == "analysis.ipynb"
+    assert check.tool_result_id == result.id and check.monitor_outcome == "checked"
+
+
+@pytest.mark.parametrize("mode", ["record", "advisory"])
+def test_slow_audit_reports_itself_before_the_harness_timeout(tmp_path, mode):
+    project = notebook_project(tmp_path)
+    slow = tmp_path / "slow"
+    slow.mkdir()
+    (slow / "sitecustomize.py").write_text(
+        "import time, kestrel.verification as v\nv.audit = lambda *a, **k: time.sleep(30)\n")
+    event = {"session_id": "s", "hook_event_name": "PostToolUse", "tool_name": "Write",
+             "tool_use_id": "w", "cwd": str(tmp_path),
+             "tool_input": {"file_path": str(tmp_path / "b.json")}}
+    start = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-m", "kestrel.integrations.command_hooks", "--harness", "claude-code",
+         "--project", str(project), "--mode", mode],
+        input=json.dumps(event), text=True, capture_output=True, timeout=20,
+        env={**os.environ, "PYTHONPATH": str(slow)},
+    )
+    assert done.returncode == 0 and time.monotonic() - start < 5
+    response = json.loads(done.stdout)
+    assert response["kestrel.monitor/v1"] == {
+        "outcome": "unavailable", "reason": "audit_interrupted"}
+    assert ("hookSpecificOutput" in response) is (mode == "advisory")

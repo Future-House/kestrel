@@ -152,7 +152,8 @@ export type Payload = {
     observations: Observation[];
     findings: Finding[];
     summaries: {session_id: string; observation_refs: string[]; summary: Summary}[];
-    sources?: {ignored_partial_tail: boolean; session_id?: string; source_format?: string}[];
+    sources?: {ignored_partial_tail: boolean; session_id?: string; source_format?: string;
+      parent_session_id?: string}[];
   };
   versions: {
     handoffs: {status: VersionStatus; sender: Capture | null; receiver: Capture | null;
@@ -226,9 +227,12 @@ export const followUpChecks = new Map(
 export const linearSessions = new Set((record.sources ?? []).flatMap(source =>
   source.source_format && source.source_format !== "pi_session/v3" && source.session_id
     ? [source.session_id] : []));
+/** Transcripts saved by subagents, whose requests the root session's recorded total covers. */
+export const subagents = new Set((record.sources ?? []).flatMap(source =>
+  source.parent_session_id && source.session_id ? [source.session_id] : []));
 export const observations = new Map(record.observations.map(obs => [obs.ref, obs]));
 const writeTools = (session: string) => linearSessions.has(session)
-  ? ["Write", "Edit", "MultiEdit", "apply_patch", "write_file", "edit_file"] : ["write", "edit"];
+  ? ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "write_file", "edit_file"] : ["write", "edit"];
 const completion = run?.confirmation_checks?.audit;
 export const completionFindings: Finding[] = completion?.findings.map((finding, i) => ({
   ...finding,
@@ -380,6 +384,28 @@ export function workerHealth(id: string) {
   if (rechecks) return {text: rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"), style: "passed"};
   const results = trace.filter(obs => obs.kind === "tool_result").length;
   return {text: results + (results === 1 ? " tool result" : " tool results")};
+}
+
+/** Claude Code shell results. Kestrel does not infer which files a command changed. */
+export function uncheckedCommands(id: string) {
+  const claude = record.sources?.some(source =>
+    source.session_id === id && source.source_format === "claude_jsonl/v1");
+  return claude ? (sessions.get(id) ?? []).filter(obs =>
+    obs.kind === "tool_result" && obs.tool_name === "Bash" && !obs.tool_denial).length : 0;
+}
+
+/** Rows for the session's own recorded total, with unreadable values stated. */
+export function sessionTotals(id: string): [string, string][] {
+  if (subagents.has(id)) return [["Session cost at list prices", "Included in the parent session total"]];
+  const total = (sessions.get(id) ?? []).find(obs => obs.kind === "session_usage")?.usage;
+  if (!total) return linearSessions.has(id) && summaries.get(id)!.assistant_messages > 0
+    ? [["Session cost at list prices", "Not recorded in this transcript"]] : [];
+  const unavailable = "Unavailable (unrecognized record format)";
+  return [
+    ["Session tokens", total.tokens.total?.toLocaleString() ?? unavailable],
+    ["Session cost at list prices", total.cost?.amount != null ?
+      total.cost.currency + " " + total.cost.amount.toFixed(4) : unavailable],
+  ];
 }
 
 function nativeMessage(obs: Observation): Message | undefined {
