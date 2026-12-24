@@ -223,3 +223,23 @@ test("Paired-window tool results keep recorded model stops and reroutes visible"
     "saved-confirmation", "reroute", "saved-confirmation",
   ]);
 });
+
+test("Denied writes and session totals stay apart from execution errors", async () => {
+  const observations = [
+    tool("saved", "Write", "confirmation.json"),
+    {...tool("denied", "Write", "unapproved.json"), failed: true, tool_denial: "permission-rule"},
+    {id: "session-usage", ref: "s/session-usage", kind: "session_usage", parent_id: null,
+      usage: {tokens: {total: 33}, cost: {amount: 0.02, currency: "USD", kind: "estimate"}}},
+  ];
+  const record = await load("denied-write", {
+    index: {stages: [], workers: [], handoffs: [], submissions: []}, capture: {stores: []},
+    versions: {handoffs: [], submissions: [], deliveries: []}, raw: {},
+    record: {observations, findings: [], sources: [{session_id: "s", source_format: "claude_jsonl/v1"}],
+      summaries: [{session_id: "s", observation_refs: observations.map(obs => obs.ref)}]},
+  });
+  assert.deepEqual(record.runNodes("s").map(step => [step.key, step.detail, step.style]),
+    [["saved", "", ""], ["denied", "Permission denied", ""]]);
+  const {executionErrors, denials} = record.checkCounts(observations);
+  assert.deepEqual([executionErrors, denials], [0, 1]);
+  assert.equal(record.workerHealth("s").text, "1 denied action");
+});

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -378,7 +379,15 @@ def _hook_settings(
     if not apply:
         typer.echo("Preview only. Repeat with --apply to authorize this change.")
         return
-    _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
+    if action == "remove" and not settings:
+        # An empty settings file has no effect, so removal leaves no Kestrel residue behind.
+        if _read_regular(target) != before:
+            raise ValueError(f"File changed during setup at {target}. Inspect it and retry.")
+        target.unlink()
+        with contextlib.suppress(OSError):  # Keep a settings directory that holds other files.
+            target.parent.rmdir()
+    else:
+        _install(target, (json.dumps(settings, indent=2) + "\n").encode(), before)
     typer.echo(
         f"{spec.label} hook {'removed' if action == 'remove' else 'installed'}. "
         + ("Start a fresh local session." if proposal_reviews else f"Restart {spec.label}.")

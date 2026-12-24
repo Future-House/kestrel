@@ -364,6 +364,11 @@ def main() -> None:
                     specific = response.setdefault("hookSpecificOutput", {})
                     advice = specific.get("additionalContext")
                     specific["additionalContext"] = f"{advice}\n{marker}" if advice else marker
+        elif observation.monitor_outcome and args.harness == "claude-code":
+            # Without a receipt, an audit that could not run looks like an uninstrumented write.
+            response["kestrel.monitor/v1"] = {
+                "outcome": observation.monitor_outcome, "reason": observation.monitor_reason,
+            }
     except (ValueError, TypeError):
         # Exit zero without exposing malformed source payloads or blocking work.
         response = {}

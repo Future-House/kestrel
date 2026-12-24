@@ -195,7 +195,7 @@ function CompletionChecks() {
 function ReviewOutcomes({stage}: {stage?: Stage}) {
   const ids = stage?.sessions ?? [];
   const entries = ids.flatMap(id => sessions.get(id) ?? []);
-  const {executionErrors, failures, passes, rechecks} = checkCounts(entries);
+  const {executionErrors, denials, failures, passes, rechecks} = checkCounts(entries);
   const monitorLabels = entries.map(monitorLabel);
   const unresolved = new Map<string, number>();
   for (const item of record.findings.filter(f => f.observation_ref && ids.includes(sessionByRef.get(f.observation_ref) ?? ""))) {
@@ -209,6 +209,7 @@ function ReviewOutcomes({stage}: {stage?: Stage}) {
     ["Failed checks", failures],
     ["Passing rechecks", rechecks],
     ["Execution errors", executionErrors],
+    ["Actions denied by permissions", denials],
     ...[...unresolved].map(([state, count]) => [assessmentName(state), count] as const),
     ["No check configured", monitorLabels.filter(label => label === "No check configured").length],
     ["No applicable check", monitorLabels.filter(label => label === "No applicable check").length],
@@ -607,8 +608,9 @@ function ObservationDetails({obs, action}: {obs: Observation; action: Observatio
           {monitor.ref === obs.ref && action.ref !== obs.ref && <RecordLink id={action.ref}>View monitored action</RecordLink>}
         </div>
       ))}
-      {obs.failed && <p className="failed">Execution error</p>}
-      {obs.failed && action.kind === "tool_result" && action.tool_exit_code == null &&
+      {obs.tool_denial && <p>Permission denied. The action did not run. The harness recorded <code>{obs.tool_denial}</code>.</p>}
+      {obs.failed && !obs.tool_denial && <p className="failed">Execution error</p>}
+      {obs.failed && !obs.tool_denial && action.kind === "tool_result" && action.tool_exit_code == null &&
         <ExecutionError output={output} />}
       {command && <Preview title="Command output" text={output} />}
       {checks.map(finding => <RecordLink key={finding.ref} id={finding.ref} className={finding.status}>{checkStatus(finding)}</RecordLink>)}
@@ -902,7 +904,12 @@ function SessionUsage({id}: {id: string}) {
   const total = summary.assistant_tokens?.total;
   const measured = summary.messages_with_token_total;
   const messages = summary.assistant_messages;
+  const session = entries.find(obs => obs.kind === "session_usage")?.usage;
   const rows = [
+    ["Session tokens", session?.tokens.total?.toLocaleString() ?? ""],
+    ["Session cost at list prices", session?.cost?.amount != null ?
+      session.cost.currency + " " + session.cost.amount.toFixed(4) :
+      linearSessions.has(id) && !session && messages > 0 ? "Not recorded in this transcript" : ""],
     ["Recorded span", span != null ? span.toFixed(2) + " s" : ""],
     ["Model", models.join(", ")],
     ["Assistant tokens", total != null ? total.toLocaleString() +
@@ -917,6 +924,8 @@ function SessionUsage({id}: {id: string}) {
     <Disclosure title="Timing and recorded counters">
       <EvidenceTable headings={["Measure", "Recorded value"]}
         rows={rows.map(cells => ({key: cells[0], cells}))} />
+      {session?.completeness === "partial" &&
+        <p className="muted">Later responses or unpriced models are missing from the session totals.</p>}
       {summary.assistant_messages_without_cost > 0 && summary.assistant_messages_without_cost < messages &&
         <p className="muted">Cost recorded for {messages - summary.assistant_messages_without_cost} of {messages} messages.</p>}
     </Disclosure>

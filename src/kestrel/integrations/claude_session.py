@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
 
+from kestrel.installation import _CLAUDE_MARKER
 from kestrel.integrations.tool_details import tool_command, tool_path
 from kestrel.models.observation import (
     ModelTelemetry,
@@ -16,6 +18,9 @@ from kestrel.models.observation import (
 )
 from kestrel.models.usage import (
     Completeness,
+    CostAmount,
+    CostKind,
+    ModelBreakdown,
     TokenCounts,
     UsageScope,
     UsageSnapshot,
@@ -62,6 +67,69 @@ def _usage(message: dict, identity: str) -> UsageSnapshot | None:
     )
 
 
+def _model_tokens(fields: dict) -> tuple[TokenCounts, int | None]:
+    received, output, cached, written = (
+        _count(fields.get(key))
+        for key in (
+            "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+        )
+    )
+    parts = (received, output, cached, written)
+    return TokenCounts(
+        input=received, output=output, cached=cached,
+        total=None if None in parts else sum(parts),
+    ), written
+
+
+def _session_usage(row: dict, ref: RecordRef, *, current: bool) -> Observation:
+    """Project Claude Code's cumulative session totals, which also cover side requests.
+
+    Claude Code computes the amount locally from list prices, so it stays an estimate.
+    The record is excluded from additive usage because it repeats per-response counts.
+    """
+
+    def cost(value: object) -> CostAmount | None:
+        if type(value) not in (int, float) or not 0 <= value < math.inf:
+            return None
+        return CostAmount(amount=value, currency="USD", kind=CostKind.ESTIMATE,
+                          attribution_scope="claude_code_session")
+
+    models, writes = [], []
+    usage = row.get("modelUsage")
+    for name, fields in (usage if isinstance(usage, dict) else {}).items():
+        if isinstance(fields, dict):
+            tokens, written = _model_tokens(fields)
+            writes.append(written)
+            models.append(ModelBreakdown(model=name, tokens=tokens,
+                                         cost=cost(fields.get("costUSD"))))
+
+    def total(field: str) -> int | None:
+        counts = [getattr(item.tokens, field) for item in models]
+        return sum(counts) if counts and None not in counts else None
+
+    amount = cost(row.get("totalCostUSD"))
+    complete = current and amount is not None and row.get("hasUnknownModelCost") is False
+    return Observation(
+        id="session-usage",
+        kind="session_usage",
+        parent_id=None,
+        record=ref,
+        excluded_usage=True,
+        usage=UsageSnapshot(
+            snapshot_id="session-usage",
+            scope=UsageScope.RUN,
+            source=UsageSource.MIXED,
+            completeness=Completeness.COMPLETE if complete else Completeness.PARTIAL,
+            tokens=TokenCounts(**{
+                field: total(field) for field in ("input", "output", "cached", "total")
+            }),
+            cost=amount,
+            by_model=models,
+            extra={"cache_write_tokens": sum(writes)} if writes and None not in writes else {},
+        ),
+    )
+
+
 def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSession | None:
     digest = hashlib.sha256()
     records: dict[str, str] = {}
@@ -72,6 +140,9 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
     tool_paths: dict[str, str] = {}
     draft_requests: dict[str, Observation] = {}
     audits: dict[str, tuple[Audit, RecordRef, str | None]] = {}
+    monitors: dict[str, tuple[str, str | None, RecordRef]] = {}
+    totals: dict[str, tuple[dict, RecordRef]] = {}
+    last_response = 0
     deliveries: dict[str, list[RecordedAdvisory]] = {}
     count = 0
     tail = False
@@ -91,6 +162,9 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
             digest.update(raw)
             count += 1
             kind = row.get("type")
+            if kind == "cost-state" and (owner := _text(row.get("sessionId"))):
+                # Totals are cumulative, so the last record supersedes earlier ones.
+                totals[owner] = row, RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest())
             if row.get("isSidechain") is not False:
                 continue
             startup = row.get("attachment") if kind == "attachment" else None
@@ -144,6 +218,13 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                                 recorded_at=_text(row.get("timestamp")),
                             )
                         )
+                elif attachment.get("type") == "hook_non_blocking_error":
+                    command = _text(attachment.get("command")) or ""
+                    if _CLAUDE_MARKER in command and " --mode " in command:
+                        monitors[call] = (
+                            "unavailable", "audit_launch_failed",
+                            RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                        )
                 elif (
                     attachment.get("type") == "hook_success"
                     and attachment.get("exitCode") == 0
@@ -153,7 +234,16 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         payload = json.loads(stdout)
                     except ValueError:
                         continue  # Other successful hooks need not return JSON.
-                    if isinstance(payload, dict) and "kestrel.audit/v1" in payload:
+                    if not isinstance(payload, dict):
+                        continue
+                    if isinstance(receipt := payload.get("kestrel.monitor/v1"), dict):
+                        outcome = receipt.get("outcome")
+                        monitors[call] = (
+                            outcome if outcome == "no_matching_subject" else "unavailable",
+                            _text(receipt.get("reason")),
+                            RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                        )
+                    if "kestrel.audit/v1" in payload:
                         audit = Audit.model_validate(payload["kestrel.audit/v1"])
                         context = payload.get("hookSpecificOutput")
                         advice = (
@@ -198,6 +288,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
             ref = RecordRef(line=line, sha256=checksum)
             timestamp = _text(row.get("timestamp"))
             if kind == "assistant" and message.get("model") != "<synthetic>":
+                last_response = line
                 # Claude repeats one API response across content-block rows. Keep one
                 # complete saved row, rather than combining counters from different rows.
                 message_id = _text(message.get("id"))
@@ -276,7 +367,7 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         local = Path(os.path.abspath(Path(cwd) / file_path))
                         if local.is_relative_to(cwd) and local != Path(cwd):
                             tool_paths.setdefault(call, local.relative_to(cwd).as_posix())
-                    event, failed = "tool_call", None
+                    event, failed, denial = "tool_call", None, None
                 elif kind == "user" and shape == "tool_result":
                     call = _text(block.get("tool_use_id"))
                     if call is None:
@@ -285,6 +376,8 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     name = next(iter(names)) if len(names) == 1 else None
                     failed = block.get("is_error")
                     failed = failed if type(failed) is bool else None
+                    # Claude Code marks a refused permission on the row, not in the result.
+                    denial = _text(row.get("toolDenialKind")) if failed else None
                     event = "tool_result"
                 else:
                     continue
@@ -302,21 +395,37 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                         tool_command=command,
                         tool_path=target,
                         failed=failed,
+                        tool_denial=denial,
                     )
                 )
     if session is None:
         raise ValueError("expected a Claude Code transcript with main-thread messages")
     checks = []
     for result in observations:
-        saved = (
-            audits.pop(result.tool_call_id, None)
-            if (
-                result.kind == "tool_result"
-                and result.failed is not True
-                and result.tool_name in {"Write", "Edit", "MultiEdit"}
+        if (
+            result.kind != "tool_result"
+            or result.failed is True
+            or result.tool_name not in {"Write", "Edit", "MultiEdit"}
+        ):
+            continue
+        saved = audits.pop(result.tool_call_id, None)
+        monitor = monitors.pop(result.tool_call_id, None)
+        if saved is None and monitor is not None:
+            outcome, reason, ref = monitor
+            checks.append(
+                Observation(
+                    id=f"{result.id}:verification",
+                    parent_id=None,
+                    kind="verification",
+                    origin="kestrel_reported",
+                    record=ref,
+                    tool_name=result.tool_name,
+                    tool_call_id=result.tool_call_id,
+                    tool_result_id=result.id,
+                    monitor_outcome=outcome,
+                    monitor_reason=reason,
+                )
             )
-            else None
-        )
         if saved is not None:
             audit, ref, advice = saved
             delivery = next(
@@ -342,6 +451,9 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     monitor_outcome="checked",
                 )
             )
+    if session in totals:
+        record, ref = totals[session]
+        observations.append(_session_usage(record, ref, current=ref.line > last_response))
     if session in draft_requests:
         observations.append(draft_requests[session])
     observations.extend((*assistants.values(), *checks))

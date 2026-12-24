@@ -64,6 +64,7 @@ class Observation(StrictModel):
     tool_call_id: str | None = None
     tool_result_id: str | None = None
     failed: bool | None = None
+    tool_denial: str | None = None
     excluded_usage: bool = False
     audit: Audit | None = None
     advisory: RecordedAdvisory | None = None

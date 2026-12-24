@@ -187,8 +187,10 @@ def refresh(
             overview[harness]["sessions"] += 1
             overview[harness]["observations"] += len(session.observations)
             by_id.pop(identity)
-    selected.sort(key=lambda item: item.observations[-1].recorded_at or ""
-                  if item.observations else "", reverse=True)
+    # Cumulative usage records close a transcript without a timestamp of their own.
+    selected.sort(key=lambda item: next(
+        (obs.recorded_at for obs in reversed(item.observations) if obs.kind != "session_usage"), "",
+    ) or "", reverse=True)
     return selected, {"stores": list(overview.values()), "unavailable": unavailable}, captured
 
 

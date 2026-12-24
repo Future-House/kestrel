@@ -9,8 +9,9 @@ from typer.testing import CliRunner
 
 from kestrel.cli import app
 from kestrel.integrations import session_watch
+from kestrel.integrations.claude_session import read_claude_session
 from kestrel.integrations.codex_session import read_codex_session
-from tests.test_claude_session import row
+from tests.test_claude_session import cost_state, row
 from tests.test_codex_session import HEADER, record
 from tests.test_protocol_review import payload
 
@@ -152,3 +153,15 @@ def test_codex_archive_copy_keeps_verified_longest_snapshot(tmp_path):
     sessions, coverage, _ = session_watch.refresh([store], {})
     assert len(sessions) == 1 and sessions[0].source_path == str(path)
     assert coverage["unavailable"] == []
+
+
+def test_claude_session_cost_keeps_recent_sessions_first(tmp_path):
+    store = session_watch.Store("Claude Code", tmp_path, "*.jsonl", read_claude_session)
+    for name, day in (("older", "2026-12-01"), ("newer", "2026-12-02")):
+        (tmp_path / f"{name}.jsonl").write_bytes(
+            row(name, [], session=name, timestamp=f"{day}T00:00:00Z")
+            + (cost_state(0.5, 1, session=name) if name == "newer" else b"")
+        )
+    sessions, _, _ = session_watch.refresh([store], {})
+    assert [session.session_id for session in sessions] == ["newer", "older"]
+    assert sessions[0].observations[-1].usage.cost.amount == 0.5
