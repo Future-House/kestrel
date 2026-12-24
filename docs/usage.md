@@ -145,6 +145,32 @@ With pi-acp 0.0.35, start the bridge in the same project using the same Pi insta
 
 Feedback can contain evidence details visible to your provider. Configure it only when that disclosure is authorized. The extension runs with Pi's permissions; it does not enforce requirements, isolate tools, or redact raw sessions. Kestrel leaves the agent's capture and retention policy unchanged. Use controlled storage for logs and private exports. `.kestrel/` is ignored in this repository; other repositories need their own ignore rules.
 
+## Observe local harness sessions across projects
+
+Run `kestrel watch-sessions --out /path/to/private/session-review` on POSIX
+to refresh the existing tree dashboard and a JSON coverage report every
+30 seconds. Add `--once` for a single snapshot or `--interval 60` for less
+frequent polling. The destination must be new or an existing private watch
+directory. Reload `review.html` to inspect a newer scan.
+
+The watcher discovers saved main-session records for Codex, Claude Code,
+Pi, Gemini CLI and Antigravity. It also observes message and tool metadata
+in OpenCode's local `session_v2` database with read-only queries. It uses
+the harnesses' default local stores and supports `CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`,
+`GEMINI_CLI_HOME`, `XDG_DATA_HOME` and `OPENCODE_DB` for custom locations.
+Scope follows the selected stores, including projectless sessions.
+The watcher leaves native files in place. The dashboard retains normalized
+observations and existing Kestrel findings. It omits raw messages, reasoning,
+tool commands and tool payloads.
+
+The coverage panel reports missing stores and unreadable, unsupported or
+conflicting sources. `capture.json` identifies affected files. OpenCode native
+database coverage currently excludes token accounting and receipt import.
+Remote or unsaved activity requires a native local record before Kestrel can
+observe it. Project hooks and approval still control scientific audits and
+feedback. Stop the watcher with Ctrl-C to retain its last saved view.
+
 ## Monitor Claude Code writes
 
 From the project directory that contains `kestrel.verify.json`, preview with `kestrel init --agent claude-code --project`. Repeat with `--apply` to explicitly authorize synchronous, record-only audits for that manifest. Add `--advisory` only to intentionally enable model-facing advice. Kestrel updates the project's `.claude/settings.local.json`, preserving unrelated settings and hooks. Keep this machine-local file out of version control. Launch Claude Code normally from the project and use its usual project trust and tool approvals.

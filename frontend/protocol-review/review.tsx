@@ -12,7 +12,7 @@ import {ChevronDown, ChevronRight, RightPanelClose, RightPanelOpen} from "@futur
 import {
   actionPath, assessmentName, bashCommand, callFor, checkCounts, checkedSpans, undeclaredActivity,
   addMarks, coverage, coverageDocument, coverageSummary, evidenceMarks, viewState, type Mark, type ViewState,
-  checkStatus, linearSessions, completionFindings,
+  capture, checkStatus, linearSessions, completionFindings,
   earlierFailure, entryRef, experiment, findingGroups, findings,
   compliance, deliveries, findingsAt, followUpChecks, proposalChecks, index, label, laterPass, missingRoot, monitorAt, monitorLabel, observations,
   obsLabel, record, statusName, submissionAt, summaries, versions,
@@ -80,6 +80,18 @@ function Disclosure({id, title, defaultOpen, onOpenChange, children}: {
 
 function RunTitle() {
   if (experiment) return <h1 className="experiment-title">{experiment.title}</h1>;
+  if (capture) return <section id="protocol" aria-label="Local session capture">
+    <h1>Local harness observation</h1>
+    <p>Scanned <time dateTime={capture.observed_at}>{new Date(capture.observed_at).toLocaleString()}</time></p>
+    <Disclosure title="Capture coverage">
+      <EvidenceTable headings={["Harness", "Sources", "Sessions", "Observations", "Unavailable"]}
+        rows={capture.stores.map(row => ({key: row.harness, cells: [
+          row.harness, row.stores_found ? row.sources : "Store missing",
+          row.sessions, row.observations, row.unavailable,
+        ]}))} />
+      <p className="muted">Coverage follows records saved by each harness. Reload to view a newer scan.</p>
+    </Disclosure>
+  </section>;
   const protocol = run?.protocol || record.findings[0]?.protocol;
   const mode = run && {confirm: "confirmation", explore: "exploration", draft: "protocol draft"}[run.mode];
   return (
@@ -96,7 +108,7 @@ function RunTitle() {
 }
 
 function ProtocolCompliance() {
-  if (linearSessions.size) return null;
+  if (capture || linearSessions.size) return null;
   if (!compliance) return (
     <section aria-label="Final protocol compliance" className="final-compliance">
       <h2>Final protocol compliance</h2>

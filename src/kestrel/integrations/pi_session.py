@@ -279,6 +279,7 @@ def _read_pi_session(
     count = 0
     tail = False
     session_id = None
+    workspace = None
     seen: dict[str, str] = {}
     observations = []
     selections: dict[str, tuple[str | None, str | None, RecordRef]] = {}
@@ -297,6 +298,7 @@ def _read_pi_session(
             if entry.get("type") != "session" or entry.get("version") != 3 or not session_id:
                 raise ValueError("expected a Pi v3 session header")
             has_parent = bool(entry.get("parentSession"))
+            workspace = _text(entry.get("cwd"))
             if project is not None:
                 if entry.get("cwd") != str(project):
                     raise ValueError("session header cwd does not match the authorized project")
@@ -368,4 +370,5 @@ def _read_pi_session(
         ignored_partial_tail=tail,
         observations=observations,
         has_parent_session=has_parent,
+        workspace=workspace,
     )

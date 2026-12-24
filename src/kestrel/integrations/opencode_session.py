@@ -137,3 +137,56 @@ def read_opencode_session(path: Path) -> ObservedSession:
         observations=observations,
         has_parent_session=metadata.get("parentID") is not None,
     )
+
+
+def read_opencode_database(path: Path) -> list[ObservedSession]:
+    """Read local session metadata from the OpenCode session_v2 SQLite store."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    sessions = []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.execute("PRAGMA query_only = ON")
+        db.execute("BEGIN")
+        for session_id, workspace, parent, fork in db.execute(
+            "SELECT id, directory, parent_id, fork_session_id FROM session_v2 ORDER BY id"
+        ):
+            observations = []
+            digest = hashlib.sha256()
+            rows = db.execute(
+                """
+                SELECT id, 'message', type, time_created, NULL, NULL
+                FROM session_message WHERE session_id = ?
+                UNION ALL
+                SELECT message_id || ':' || ordinal, 'part', type, time_created,
+                       json_extract(data, '$.tool'), json_extract(data, '$.state.status')
+                FROM session_part WHERE session_id = ?
+                ORDER BY 4, 2 DESC, 1
+                """,
+                (session_id, session_id),
+            )
+            line = 0
+            for line, row in enumerate(rows, 1):
+                identity, category, kind, timestamp, tool, status = row
+                raw = json.dumps(row, separators=(",", ":")).encode()
+                digest.update(raw + b"\n")
+                if category == "message" and kind in {"user", "assistant"}:
+                    observed = "user" if kind == "user" else "assistant_message"
+                elif category == "part" and kind == "tool":
+                    observed = "tool_result" if status in {"completed", "error"} else "tool_call"
+                else:
+                    continue
+                observations.append(Observation(
+                    id=identity, parent_id=None, kind=observed,
+                    record=RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest()),
+                    recorded_at=datetime.fromtimestamp(timestamp / 1000, UTC).isoformat(),
+                    tool_name=_text(tool), failed=status == "error" if status else None,
+                ))
+            sessions.append(ObservedSession(
+                source_format="opencode_db/v1", session_id=session_id, source_path=str(path),
+                source_prefix_sha256=digest.hexdigest(), complete_lines=line,
+                ignored_partial_tail=False, observations=observations, workspace=workspace,
+                has_parent_session=bool(parent or fork),
+            ))
+    return sessions

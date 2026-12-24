@@ -4,18 +4,20 @@ import base64
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import Field, ValidationError
 
+from kestrel.api.files import atomic_write_text
 from kestrel.integrations.antigravity_session import read_antigravity_session
 from kestrel.integrations.claude_session import read_claude_sessions
 from kestrel.integrations.codex_session import read_codex_sessions
 from kestrel.integrations.pi_session import read_pi_session
 from kestrel.models.common import StrictModel
-from kestrel.models.observation import Observation
+from kestrel.models.observation import Observation, ObservedSession
 from kestrel.reports.experiment import ExpectedCheck, Experiment, ExperimentRun
 from kestrel.reports.provenance import build_research_record, observation_ref
 from kestrel.verification import Audit, Finding, Status, Verdict
@@ -484,6 +486,9 @@ def write_review(
     stage_runs: list[Path] | None = None,
     experiment: Experiment | None = None,
     coverage: Path | None = None,
+    observed_sessions: Sequence[ObservedSession] | None = None,
+    capture: dict | None = None,
+    replace_snapshot: bool = False,
 ) -> None:
     viewed = read_coverage(coverage) if coverage else None
     run_bytes = run.read_bytes() if run else None
@@ -497,7 +502,11 @@ def write_review(
         else:
             missing_root = True
     other_sessions = bool(claude_sessions or codex_sessions or antigravity_sessions)
-    if not any((paths, run, other_sessions, experiment, follow_ups, stage_runs)):
+    if observed_sessions is not None and (paths or run or other_sessions or layout or submissions):
+        raise ValueError("Captured sessions must be reviewed separately from a scoped run.")
+    if observed_sessions is None and not any(
+        (paths, run, other_sessions, experiment, follow_ups, stage_runs)
+    ):
         raise ValueError("Supply a run receipt, a recorded session, or an audit.")
     audits = [Audit.model_validate_json(path.read_bytes()) for path in follow_ups or []]
     stage_experiment_runs: list[ExperimentRun] = []
@@ -535,7 +544,8 @@ def write_review(
         )
     if other_sessions and (run or paths or submissions):
         raise ValueError("Other agent transcripts do not accept Pi runs, sessions, or submissions.")
-    indexed = [read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths)]
+    indexed = list(observed_sessions or [])
+    indexed.extend(read_pi_session(path) for path in dict.fromkeys(p.resolve() for p in paths))
     if claude_sessions:
         indexed.extend(read_claude_sessions(claude_sessions))
     if codex_sessions:
@@ -548,7 +558,7 @@ def write_review(
     }
     raw = {}
     for session in indexed:
-        if session.source_format != "pi_session/v3":
+        if observed_sessions is not None or session.source_format != "pi_session/v3":
             continue
         observations = {obs.record.line: obs for obs in session.observations}
         with Path(session.source_path).open("rb") as stream:
@@ -625,7 +635,31 @@ def write_review(
             "Stage sessions must be unique and identified by a trace or worker relationship"
         )
     remaining = sorted(known - set(assigned))
-    if other_sessions:
+    if observed_sessions is not None:
+        by_format: dict[str, list[str]] = {}
+        for session in indexed:
+            by_format.setdefault(session.source_format, []).append(session.session_id)
+            workspace = Path(session.workspace).name if session.workspace else "Saved session"
+            index.session_labels[session.session_id] = f"{workspace} ({session.session_id[-8:]})"
+        names = {
+            "pi_session/v3": "Pi",
+            "claude_jsonl/v1": "Claude Code",
+            "codex_rollout/v1": "Codex",
+            "gemini_jsonl/v1": "Gemini CLI",
+            "antigravity_jsonl/v1": "Antigravity",
+            "opencode_db/v1": "OpenCode",
+            "opencode_export/v1": "OpenCode exports",
+        }
+        index.stages.extend(
+            Stage(name=names[fmt], sessions=group) for fmt, group in sorted(by_format.items())
+        )
+        for source in record["sources"]:
+            source.pop("source_path", None)
+        record["observations"] = [
+            {key: value for key, value in obs.items() if value is not None}
+            for obs in record["observations"]
+        ]
+    elif other_sessions:
         if remaining:
             only_claude = claude_sessions and not (codex_sessions or antigravity_sessions)
             name = "Claude Code" if only_claude else "Runs"
@@ -662,6 +696,7 @@ def write_review(
     )
     payload = {
         "experiment": experiment.model_dump(mode="json") if experiment else None,
+        "capture": capture,
         "run": receipt.model_dump(
             mode="json", exclude={"proposal_reviews": {"__all__": {"project", "transcript"}}},
         ) if receipt else None,
@@ -696,8 +731,9 @@ def write_review(
         },
     }
     # JSON stays inert, including if a trace contains closing script tags.
+    separators = (",", ":") if capture is not None else None
     replacements = {
-        "DATA": json.dumps(payload).replace("<", "\\u003c"),
+        "DATA": json.dumps(payload, separators=separators).replace("<", "\\u003c"),
         "D3LICENSE": assets.joinpath("LICENSE").read_text(encoding="utf-8"),
         "D3": assets.joinpath("d3-hierarchy.min.js")
         .read_text(encoding="utf-8")
@@ -708,5 +744,8 @@ def write_review(
     }
     template = assets.joinpath("review.html").read_text(encoding="utf-8")
     html = re.sub(r"@@([A-Z0-9]+)@@", lambda match: replacements[match[1]], template)
-    with out.open("x", encoding="utf-8") as stream:
-        stream.write(html)
+    if replace_snapshot:
+        atomic_write_text(out, html)
+    else:
+        with out.open("x", encoding="utf-8") as stream:
+            stream.write(html)
