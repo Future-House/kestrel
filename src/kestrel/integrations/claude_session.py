@@ -8,6 +8,7 @@ from pathlib import Path
 
 from kestrel.integrations.tool_details import tool_command, tool_path
 from kestrel.models.observation import (
+    ModelTelemetry,
     Observation,
     ObservedSession,
     RecordedAdvisory,
@@ -200,6 +201,18 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                 message_id = _text(message.get("id"))
                 identity = f"response:{message_id}" if message_id else f"row:{uuid}"
                 sample = _usage(message, identity) if message_id else None
+                reason = _text(message.get("stop_reason"))
+                telemetry = ModelTelemetry(
+                    reported_model=_text(message.get("model")),
+                    stop_reason=reason,
+                    signal_record=ref if reason else None,
+                    explicit_refusal=reason if reason == "refusal" else None,
+                    truncated=(
+                        reason == "max_tokens" if reason in {
+                            "max_tokens", "end_turn", "stop_sequence", "tool_use", "refusal",
+                        } else None
+                    ),
+                )
                 current = Observation(
                     id=identity,
                     kind="assistant",
@@ -207,12 +220,20 @@ def _read(path: Path, *, expected_workspace: str | None = None) -> ObservedSessi
                     record=ref,
                     recorded_at=timestamp,
                     usage=sample,
+                    model_telemetry=telemetry,
                 )
                 prior = assistants.get(identity)
                 if prior is None or _usage_rank(current) > _usage_rank(prior):
                     assistants[identity] = current
                 elif _usage_rank(current) == _usage_rank(prior) and current.usage != prior.usage:
                     raise ValueError(f"conflicting Claude response usage at line {line}")
+                if prior and prior.model_telemetry and prior.model_telemetry.stop_reason:
+                    if reason and prior.model_telemetry.stop_reason != reason:
+                        raise ValueError(f"conflicting Claude stop reasons at line {line}")
+                    assistants[identity].model_telemetry = prior.model_telemetry
+                elif reason:
+                    # The final stop metadata can arrive on a different row from usage.
+                    assistants[identity].model_telemetry = telemetry
             elif kind == "user":
                 observations.append(
                     Observation(

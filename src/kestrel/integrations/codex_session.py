@@ -9,7 +9,13 @@ from pathlib import Path
 
 from kestrel.integrations.advice import advisory_text
 from kestrel.integrations.tool_details import exit_code, tool_command, tool_path
-from kestrel.models.observation import Observation, ObservedSession, RecordedAdvisory, RecordRef
+from kestrel.models.observation import (
+    ModelTelemetry,
+    Observation,
+    ObservedSession,
+    RecordedAdvisory,
+    RecordRef,
+)
 from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSnapshot, UsageSource
 from kestrel.verification import Audit
 
@@ -210,6 +216,7 @@ def read_codex_session(path: Path) -> ObservedSession:
     observations: list[Observation] = []
     responses: dict[tuple[str, str], UsageSnapshot] = {}
     calls: dict[str, set[str]] = {}
+    requested: dict[str, tuple[str, RecordRef]] = {}
     with path.open("rb") as stream:
         for line, raw in enumerate(stream, 1):
             if not raw.endswith(b"\n"):
@@ -237,7 +244,21 @@ def read_codex_session(path: Path) -> ObservedSession:
                 raise ValueError(f"unexpected Codex rollout header at line {line}")
             checksum = hashlib.sha256(raw).hexdigest()
             ref = RecordRef(line=line, sha256=checksum)
-            if kind == "token_usage_record" and payload.get("thread_id") == session_id:
+            if kind == "turn_context":
+                turn, model = _text(payload.get("turn_id")), _text(payload.get("model"))
+                if turn and model:
+                    requested[turn] = (model, ref)
+            elif kind == "event_msg" and payload.get("type") == "model_reroute":
+                before, after = _text(payload.get("from_model")), _text(payload.get("to_model"))
+                if before and after:
+                    observations.append(Observation(
+                        id=f"reroute:{line}", parent_id=None, record=ref, recorded_at=timestamp,
+                        kind="model_reroute",
+                        model_telemetry=ModelTelemetry(
+                            requested_model=before, fallback_model=after,
+                        ),
+                    ))
+            elif kind == "token_usage_record" and payload.get("thread_id") == session_id:
                 # Only this rollout's per-response measurement is additive, never
                 # cumulative turn/thread totals or event_msg token_count snapshots.
                 turn = _text(payload.get("turn_id"))
@@ -270,6 +291,7 @@ def read_codex_session(path: Path) -> ObservedSession:
                         raise ValueError(f"conflicting Codex response usage at line {line}")
                     continue
                 responses[turn, response] = snapshot
+                selection = requested.get(turn)
                 observations.append(
                     Observation(
                         id=obs_id,
@@ -278,6 +300,11 @@ def read_codex_session(path: Path) -> ObservedSession:
                         kind="assistant",
                         recorded_at=timestamp,
                         usage=snapshot,
+                        model_telemetry=ModelTelemetry(
+                            requested_model=selection[0] if selection else None,
+                            request_record=selection[1] if selection else None,
+                            reported_model=snapshot.model,
+                        ),
                     )
                 )
             elif (

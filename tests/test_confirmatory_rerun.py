@@ -30,7 +30,7 @@ def pilot(tmp_path, monkeypatch):
     return root, project, approval, scope, version
 
 
-def approve(pilot, decision="approve"):
+def approve(pilot, decision="approve", *, gate=None):
     _, project, approval, _, version = pilot
     plan, _ = workflow.project_version(project)
     digest = workflow.review_digest(version, workflow.rerun_inputs(plan, project))
@@ -46,6 +46,7 @@ def approve(pilot, decision="approve"):
             digest,
             "--decision",
             decision,
+            *(["--gate", gate] if gate else []),
         ],
     )
 
@@ -255,3 +256,42 @@ def test_input_drift_during_confirmation_blocks_delivery(pilot, monkeypatch):
     result, receipt = launch(pilot, "input-drift")
     assert result.exit_code != 0 and receipt.project_drift_at_exit
     assert submit(pilot, "input-drift").exit_code != 0
+
+
+
+@pytest.mark.parametrize("gate", [None, "confirmation-delivery"])
+def test_recount_gate_is_operator_selected(pilot, monkeypatch, gate):
+    source = pilot[0] / "confirmation-windows.csv"
+    source.write_text(source.read_text().replace("c4,5,5", "c4,5,4"))
+    assert approve(pilot, gate=gate).exit_code == 0
+
+    def saved_reference(root):
+        shutil.copyfile(root / "confirmation-source.json", root / "confirmation.json")
+
+    substitute_pi(monkeypatch, saved_reference)
+    result, receipt = launch(pilot, "conflicting-evidence")
+    assert [item.status for item in receipt.confirmation_checks.audit.findings] == [
+        "passed", "passed", "failed",
+    ]
+    assert receipt.approval.gates == ([gate] if gate else [])
+    assert (result.exit_code == 0) is (gate is None)
+    assert (submit(pilot, "conflicting-evidence").exit_code == 0) is (gate is None)
+
+
+def test_unknown_gate_cannot_be_approved(pilot):
+    result = approve(pilot, gate="missing")
+    assert result.exit_code != 0
+    assert not pilot[2].exists()
+
+
+
+def test_operator_audit_ignores_workspace_module(pilot, monkeypatch):
+    root, *_ = pilot
+    shadow = root / "kestrel.py"
+    shadow.write_text("raise AssertionError('workspace module imported')\n")
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    assert approve(pilot, gate="confirmation-delivery").exit_code == 0
+    substitute_pi(monkeypatch, calculate)
+    result, receipt = launch(pilot, "isolated-audit")
+    assert result.exit_code == 0, result.output
+    assert receipt.confirmation_checks.status == "complete"

@@ -78,11 +78,17 @@ From the staged project workspace, run `kestrel run status`. It prints the
 endpoint change, rationale, exact scope, checked values and versions, and the
 `reviewed_digest`. The scientist can open each referenced artifact and run
 `kestrel audit --changed proposal.json --json` for the full evidence trail.
-Use a new decision file in the operator-controlled directory.
+Use a new decision file in the operator-controlled directory. The manifest
+declares an endpoint-amendment boundary and a confirmation-delivery boundary,
+each linked to its independent checks. Required checks always apply.
+The operator can select a boundary with a repeatable `--gate` option on
+`run approve`. Selecting `confirmation-delivery` also requires the recommended
+raw-table recount to pass before publication. The approval receipt binds the
+selection. The tree dashboard displays the scope, selected gates and findings.
 
 ```bash
 kestrel run approve /operator/decision.json --by 'Scientist name' \
-  --reviewed-digest REVIEWED_DIGEST --decision approve
+  --reviewed-digest REVIEWED_DIGEST --decision approve --gate confirmation-delivery
 scope=$(python3 -c 'import json; print(json.load(open("kestrel.verify.json"))["protocol"]["rerun"]["scope"])')
 kestrel run start /operator/run --mode confirm --approval /operator/decision.json --prompt "$scope"
 kestrel run review /operator/review.html --run /operator/run/run.json
@@ -96,8 +102,14 @@ checks again at completion. The reviewer can submit the delivered copy with
 `kestrel run submit --completion RUN_SHA256 --finding 1 --run RUN_JSON
 --artifact confirmation.json --delivered DELIVERED_COPY RECEIPT_PATH`. The
 gateway requires a completed approved rerun, a passing required completion
-finding, current input bytes, and a byte-identical delivery. The existing
-dashboard shows the checks and their recorded versions.
+finding, current input bytes, and a byte-identical delivery. Use
+`--rejection-record /operator/rejected-delivery.json` on submission to retain a
+byte mismatch in a separate file. Pass that evidence to
+`kestrel run review --submission` for the same run. The tree dashboard shows
+the rejection, both versions and the check. For a manual recheck, retain the
+JSON from `kestrel audit --changed confirmation.json --json` and pass it to
+`run review --follow-up`. Use `run start --advisory` to opt into feedback for
+checks on supported Pi writes. The operator's gates apply in either mode.
 
 Deploy the operator commands and receipt store under a scientist-controlled
 identity or filesystem sandbox. Keep the authoritative approvals, runner
@@ -115,13 +127,36 @@ Each attempt uses a new run directory. A workspace lock rejects concurrent
 scoped starts on POSIX. Preserve partial outputs before retrying to ensure a
 fresh output. An incomplete attempt remains visible in its original record.
 
-Pi supplies per-message provider/model and normalized stop reasons where
-available. Length limits are marked from the explicit `length` reason.
-A model selection event in the raw trace describes the client selection.
-Provider routing changes and structured refusals are unknown in Pi’s
-normalized records. For any explicit refusal surfaced by a harness, record
-the affected deliverable as incomplete and show the literal provider signal
-to the scientist. Pi’s run cannot submit a missing or unchecked deliverable.
+The dashboard shows Pi's recorded selection on the response branch and the
+model identity and stop reason recorded for each response. A model mismatch
+can describe an alias or routing. Fallback is shown only where the native
+trace records a reroute, as in supported Codex rollouts. A Claude
+`stop_reason: refusal` is shown verbatim as an explicit provider refusal.
+Pi's `length` and Claude's `max_tokens` show truncation. Missing fields stay
+unknown. Kestrel leaves provider and app policy decisions with their harnesses.
+A missing or unchecked deliverable cannot pass the confirmation gate.
+
+## Offline evaluation
+
+From the repository root on macOS, run the synthetic workflow in native Pi
+with the scripted substitute and no network access.
+
+```bash
+KESTREL_TEST_INTEGRITY_SEATBELT=1 pytest tests/test_research_integrity_pilot.py \
+  --basetemp /path/to/new/offline-evidence
+```
+
+The test requires Pi 1.10 and a host that permits `sandbox-exec`. It allows
+writes to the declared output, the native trace and isolated runtime paths.
+The approved inputs, operator decision, run receipt and submission receipts
+are outside the Pi worker's writable scope. Each clean pair compares advisory
+and record-only runs of the same native read and write. Separate verifier
+cases seed a fabricated result, protected evidence and receipt writes, an
+altered delivery, and a completion claim without the deliverable. The
+harness retains standalone tree dashboards and measures recorded rechecks,
+UTF-8 feedback bytes, elapsed run time and corrected retries. These scripted
+tests measure controls and overhead. Provider quality and policy telemetry in
+live runs require separate authorization and measurement.
 
 A later autoresearch mode could let the scientist preapprove a fixed set of
 exploratory operations, input versions, wall time and stopping criterion.

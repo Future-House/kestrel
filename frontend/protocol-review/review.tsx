@@ -159,8 +159,9 @@ function FindingOutcome({finding}: {finding: AuditFinding}) {
 function CompletionChecks() {
   const completion = run?.confirmation_checks;
   if (!completion) return null;
-  const findings = completionFindings.filter(item => item.requirement.level === "required");
-  const accepted = findings.filter(item => item.disposition?.decision === "accepted").length;
+  const findings = completionFindings;
+  const required = findings.filter(item => item.requirement.level === "required");
+  const accepted = required.filter(item => item.disposition?.decision === "accepted").length;
   const title = completion.status === "complete" ?
     (accepted ? "Workspace complete with accepted deviations" : "Workspace confirmation complete") :
     "Workspace confirmation incomplete";
@@ -468,6 +469,28 @@ function ReviewCoverage() {
   );
 }
 
+function AnalysisBoundaries() {
+  const boundaries = run?.project?.protocol.analysis_boundaries;
+  if (!boundaries?.length) return null;
+  const required = new Set(run?.project?.protocol.requirements
+    .filter(requirement => requirement.level === "required").map(requirement => requirement.id));
+  const selected = new Set(run?.approval?.gates);
+  return (
+    <Disclosure title="Analysis boundaries" defaultOpen>
+      <EvidenceTable headings={["Scope and handoff", "Independent checks"]} rows={boundaries.map(boundary => ({
+        key: boundary.id,
+        cells: [<><strong>{boundary.handoff === "approval" ? "Scientist approval" : "Delivery"}</strong>
+          <div>{boundary.scope}</div></>,
+          <>{boundary.checks.map(check => <div key={check}>
+            {check} <small>{selected.has(boundary.id) ? "Selected gate" :
+              required.has(check) ? "Required by protocol" : "Advisory"}</small>
+          </div>)}</>],
+      }))} />
+      {run?.preflight?.detail && <p>{run.preflight.detail}</p>}
+    </Disclosure>
+  );
+}
+
 function ProposalReviews() {
   const reviews = run?.proposal_reviews;
   if (!reviews?.length) return null;
@@ -705,6 +728,7 @@ function SubmissionIndex() {
         <CardContent>
           <h4>{delivery.artifact}</h4>
           <p>Receipt recorded <time>{delivery.recorded_at}</time></p>
+          {delivery.rejection && <p className="failed">{delivery.rejection}</p>}
           {delivery.scoped_decision && <ScopedDecisionDetails decision={delivery.scoped_decision} />}
           <SubmissionEvidence result={versions.deliveries[i]} />
         </CardContent>
@@ -731,6 +755,38 @@ function monitorReason(obs: Observation) {
     : "The audit did not complete. This trace has no recorded reason.");
 }
 
+function ModelEvidence({obs}: {obs: Observation}) {
+  const signal = obs.model_telemetry;
+  const identity = (provider?: string | null, model?: string | null) =>
+    provider || model ? `${provider ?? "Provider unrecorded"} / ${model ?? "Model unrecorded"}` : "Unrecorded";
+  return <EvidenceTable headings={["Model telemetry", "Saved trace"]} rows={[
+    {key: "request", cells: ["Requested or selected", identity(signal?.requested_provider, signal?.requested_model)]},
+    {key: "response", cells: ["Reported response identity", identity(
+      signal?.reported_provider ?? obs.usage?.provider, signal?.reported_model ?? obs.usage?.model,
+    )]},
+    {key: "fallback", cells: ["Observable fallback", signal?.fallback_model ?? "Unknown"]},
+    {key: "refusal", cells: ["Explicit provider refusal", signal?.explicit_refusal ?? "Unknown"]},
+    {key: "truncation", cells: ["Output truncation", signal?.truncated == null ? "Unknown" :
+      (signal.truncated ? "Recorded" : "Length limit not indicated")]},
+    {key: "stop", cells: ["Stop reason", signal?.stop_reason ?? "Unrecorded"]},
+  ]} />;
+}
+
+function SessionModelEvidence({stage}: {stage?: Stage}) {
+  const entries = (stage?.sessions ?? []).flatMap(id => (sessions.get(id) ?? []).filter(
+    obs => obs.kind === "assistant" || obs.kind === "model_reroute",
+  ));
+  if (!entries.length) return null;
+  return <Disclosure title="Model telemetry">
+    <p className="muted">Saved harness records can omit identity and routing metadata.</p>
+    {entries.map((obs, i) => <Disclosure key={obs.ref} title={
+      obs.kind === "model_reroute" ? "Observed fallback" :
+      `Response ${i + 1}${obs.model_telemetry?.explicit_refusal ? " (refusal)" :
+        obs.model_telemetry?.truncated ? " (truncated)" : ""}`
+    }><ModelEvidence obs={obs} /><RecordLink id={obs.ref}>View record</RecordLink></Disclosure>)}
+  </Disclosure>;
+}
+
 function EventMeasurements({obs}: {obs: Observation}) {
   const usage = obs.usage;
   const measurements = [
@@ -743,6 +799,7 @@ function EventMeasurements({obs}: {obs: Observation}) {
     {obs.probe_elapsed_seconds != null && <p>Audit probe {obs.probe_elapsed_seconds.toFixed(3)} s</p>}
     {obs.audit && <p>Verifier run {obs.audit.elapsed_seconds.toFixed(3)} s</p>}
     {measurements.length > 0 && <p>{measurements.join(", ")}</p>}
+    {(obs.kind === "assistant" || obs.kind === "model_reroute") && <ModelEvidence obs={obs} />}
   </>;
 }
 
@@ -1261,6 +1318,8 @@ function Review() {
                     {details ?? <p className="muted">Select a node to see its details.</p>}
                   </div>
                 </CardContent>
+                <AnalysisBoundaries />
+                <SessionModelEvidence stage={stage} />
                 <ProposalReviews />
                 <FollowUpChecks />
                 <SubmissionIndex />

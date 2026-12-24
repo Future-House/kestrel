@@ -66,6 +66,7 @@ class Approval(StrictModel):
     approved_at: datetime
     decision: Literal["approve", "revise", "decline"] = "approve"
     rerun_inputs: dict[str, str] | None = None
+    gates: list[str] = Field(default_factory=list)
 
 
 class ConfirmationChecks(StrictModel):
@@ -136,6 +137,7 @@ class SubmissionReceipt(StrictModel):
     protocol_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     recorded_at: datetime
     scoped_decision: ScopedDecision | None = None
+    rejection: str | None = None
 
     @model_validator(mode="after")
     def validate_check_record(self):
@@ -216,6 +218,18 @@ def check_confirmation_plan(project: Project) -> None:
 
     rerun = project.protocol.rerun
     if rerun:
+        for boundary in project.protocol.analysis_boundaries:
+            for requirement in project.protocol.requirements:
+                if requirement.id not in boundary.checks:
+                    continue
+                if BUILTINS[requirement.verifier].method != "deterministic":
+                    raise ValueError(f"Boundary {boundary.id} needs a deterministic verifier.")
+                for subject in project.subjects:
+                    if subject.kind != requirement.applies_to:
+                        continue
+                    paths = subject.evidence.values()
+                    if (rerun.review_artifact in paths) != (boundary.handoff == "approval"):
+                        raise ValueError(f"Boundary {boundary.id} crosses its declared handoff.")
         inputs = {artifact_path(name) for name in rerun.inputs}
         review_path = artifact_path(rerun.review_artifact)
         if (
@@ -279,16 +293,29 @@ def review_digest(version: ProtocolVersion, inputs: dict[str, str] | None) -> st
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def selected_checks(project: Project, gates: list[str]) -> set[str]:
+    boundaries = {item.id: item for item in project.protocol.analysis_boundaries}
+    if len(gates) != len(set(gates)) or not set(gates) <= boundaries.keys():
+        raise ValueError("Select distinct analysis boundaries declared by the approved protocol.")
+    return {check for gate in gates for check in boundaries[gate].checks}
+
+
 def rerun_audit(
     manifest: Path,
     version: ProtocolVersion,
     inputs: dict[str, str],
     *,
     changed: str | None = None,
-    isolated: bool = False,
+    gates: list[str] | None = None,
 ) -> ConfirmationChecks:
-    args = [sys.executable, *(["-I"] if isolated else []),
-            "-m", "kestrel", "audit", str(manifest), "--json"]
+    # Use the same trusted Kestrel as the caller and exclude workspace imports.
+    package_root = Path(__file__).resolve().parents[2]
+    args = [
+        sys.executable, "-I", "-c",
+        "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+        "runpy.run_module('kestrel', run_name='__main__')",
+        str(package_root), "audit", str(manifest.resolve()), "--json",
+    ]
     if changed is not None:
         args.extend(["--changed", changed])
     try:
@@ -321,10 +348,28 @@ def rerun_audit(
             detail="The audit did not capture the approved protocol and evidence versions.",
             audit=report,
         )
-    blocked = any(
+    required = set()
+    if gates is not None:
+        try:
+            project, current = project_version(manifest)
+        except (OSError, ValueError):
+            current = None
+        if current != version:
+            return ConfirmationChecks(
+                status="incomplete", assessment=AssessmentState.OUTSTANDING,
+                detail="The approved project changed during the audit.", audit=report,
+            )
+        selected_checks(project, gates)
+        required = {
+            check for boundary in project.protocol.analysis_boundaries
+            if boundary.id in gates and (changed is None or boundary.handoff == "approval")
+            for check in boundary.checks
+        }
+    recorded = {finding.requirement.id for finding in report.findings}
+    blocked = not required <= recorded or any(
         finding.status != Status.PASSED
         for finding in report.findings
-        if finding.requirement.level == "required"
+        if finding.requirement.level == "required" or finding.requirement.id in required
     )
     return ConfirmationChecks(status="incomplete" if blocked else "complete", audit=report)
 
@@ -347,7 +392,10 @@ def finish_confirmation(receipt: Run, manifest: Path) -> ConfirmationChecks:
     assert receipt.project is not None
     if receipt.project.protocol.rerun:
         assert receipt.approval and receipt.approval.rerun_inputs and receipt.protocol
-        return rerun_audit(manifest, receipt.protocol, receipt.approval.rerun_inputs)
+        return rerun_audit(
+            manifest, receipt.protocol, receipt.approval.rerun_inputs,
+            gates=receipt.approval.gates,
+        )
     try:
         report = audit(receipt.project, manifest.parent, BUILTINS)
     except (OSError, ValueError):
@@ -397,6 +445,7 @@ def check_approval(path: Path | None, project: Path, version: ProtocolVersion) -
     plan, current = project_version(project)
     if current != version or approval.rerun_inputs != rerun_inputs(plan, project):
         raise ValueError("Rerun inputs or project changed. Request a new review.")
+    selected_checks(plan, approval.gates)
     return approval
 
 
@@ -413,6 +462,9 @@ def status(
         plan, version = project_version(project)
         typer.echo(version.model_dump_json(indent=2))
         check_confirmation_plan(plan)
+        for boundary in plan.protocol.analysis_boundaries:
+            typer.echo(f"{boundary.id} ({boundary.handoff}). {boundary.scope}")
+            typer.echo("  Checks: " + ", ".join(boundary.checks))
         if rerun := plan.protocol.rerun:
             inputs = rerun_inputs(plan, project, allow_missing=True)
             assert inputs is not None
@@ -444,7 +496,9 @@ def status(
                 raise ValueError("Review evidence did not pass the required check.")
             if missing:
                 raise ValueError("Stage all declared inputs before approval.")
-        check_approval(approval, project, version)
+        recorded = check_approval(approval, project, version)
+        if recorded.gates:
+            typer.echo("Selected gates: " + ", ".join(recorded.gates))
         typer.echo("Confirmation available with recorded operator approval.")
     except (OSError, ValueError) as exc:
         typer.echo(f"Confirmation unavailable. {exc}")
@@ -458,6 +512,9 @@ def approve(
     by: Annotated[str, typer.Option(help="Scientist recording the approval.")],
     project: Manifest = DEFAULT_PROJECT,
     decision: Annotated[str, typer.Option(help="approve, revise, or decline.")] = "approve",
+    gate: Annotated[
+        list[str] | None, typer.Option(help="Require a declared analysis boundary. Repeatable.")
+    ] = None,
 ) -> None:
     """Record the scientist's approval of the exact reviewed manifest."""
     try:
@@ -471,10 +528,14 @@ def approve(
             raise ValueError("Approval requires the reviewed digest and scientist name.")
         if decision not in ("approve", "revise", "decline"):
             raise ValueError("Choose approve, revise, or decline.")
+        gates = gate or []
+        selected_checks(plan, gates)
         if decision == "approve" and (rerun := plan.protocol.rerun):
             assert inputs is not None
             if (
-                rerun_audit(project, version, inputs, changed=rerun.review_artifact).status
+                rerun_audit(
+                    project, version, inputs, changed=rerun.review_artifact, gates=gates,
+                ).status
                 != "complete"
             ):
                 raise ValueError("Cannot approve while required review evidence is incomplete.")
@@ -485,6 +546,7 @@ def approve(
             approved_at=datetime.now(UTC),
             decision=decision,
             rerun_inputs=inputs,
+            gates=gates,
         )
         with NamedTemporaryFile(mode="w", dir=approval.parent, encoding="utf-8") as stream:
             stream.write(record.model_dump_json(indent=2) + "\n")
@@ -547,6 +609,9 @@ def start(
         list[Path] | None,
         typer.Option(help="Completed native proposal trace for delivery evidence.")
     ] = None,
+    advisory: Annotated[
+        bool, typer.Option("--advisory", help="Opt in to model-facing feedback on live rechecks.")
+    ] = False,
     print_mode: Annotated[
         bool,
         typer.Option("--print", help="Run a single live Pi turn without the interactive UI."),
@@ -637,6 +702,8 @@ def start(
             project.name,
             "--kestrel-live-audit",
         ]
+        if advisory:
+            command.append("--kestrel-advisory")
         if print_mode:
             command.append("--print")
         if mode == "confirm" and project_version(project)[1] != version:
@@ -670,6 +737,7 @@ def start(
                     version,
                     approved.rerun_inputs,
                     changed=spec.protocol.rerun.review_artifact,
+                    gates=approved.gates,
                 )
                 if receipt.preflight.status != "complete":
                     raise ValueError("Required rerun review check incomplete. Inspect run.json.")
@@ -782,7 +850,10 @@ def disposition(
         )
         # Validate the amended receipt without writing to, or rerunning, the source.
         report = Audit.model_validate(report.model_dump())
-        receipt.confirmation_checks = confirmation_checks(report)
+        if receipt.project and receipt.project.protocol.rerun:
+            receipt.confirmation_checks.audit = report
+        else:
+            receipt.confirmation_checks = confirmation_checks(report)
         out = external_path(out, Path(receipt.project_path))
         _write_new_receipt(out, receipt.model_dump_json(indent=2))
         typer.echo(
@@ -824,6 +895,9 @@ def submit(
     completion: Annotated[
         str | None, typer.Option(help="SHA-256 of the run receipt containing the completion audit.")
     ] = None,
+    rejection_record: Annotated[
+        Path | None, typer.Option(help="New evidence file for a rejected rerun delivery.")
+    ] = None,
 ) -> None:
     """Record delivered bytes and apply any approved scoped acceptance check."""
     from kestrel.integrations.pi_session import read_pi_session
@@ -840,6 +914,10 @@ def submit(
         project = Path(receipt.project_path)
         out = external_path(out, project)
         delivered = external_path(delivered, project)
+        if rejection_record is not None:
+            rejection_record = external_path(rejection_record, project)
+            if rejection_record == out:
+                raise ValueError("Select a separate file for rejection evidence.")
         path = artifact_path(artifact)
         if path is None or not delivered.is_file():
             raise ValueError("Supply an artifact path and a regular delivered file.")
@@ -870,6 +948,10 @@ def submit(
             raise ValueError("The designated check must capture one version of the artifact.")
 
         rerun = receipt.project.protocol.rerun if receipt.project else None
+        gate_checks = (
+            selected_checks(receipt.project, receipt.approval.gates)
+            if rerun and receipt.approval else set()
+        )
         if rerun and (
             completion is None
             or artifact not in receipt.project.outputs
@@ -885,6 +967,9 @@ def submit(
             or receipt.confirmation_checks.status != "complete"
             or audit.findings[finding].status != Status.PASSED
             or audit.findings[finding].requirement.level != "required"
+            or not gate_checks <= {row.requirement.id for row in audit.findings}
+            or any(row.status != Status.PASSED for row in audit.findings
+                   if row.requirement.id in gate_checks)
             or not _current_project(project, receipt)
             or not receipt.approval.rerun_inputs
             or rerun_inputs(receipt.project, project) != receipt.approval.rerun_inputs
@@ -910,8 +995,10 @@ def submit(
             after.st_ctime_ns,
         ):
             raise ValueError("Delivered file changed while its fingerprint was being captured.")
-        if rerun and digest != checked_digest:
-            raise ValueError("Rerun delivery differs from the checked output.")
+        rejection = (
+            "Rerun delivery differs from the checked output."
+            if rerun and digest != checked_digest else None
+        )
         decision = None
         if scoped:
             assert config is not None
@@ -957,12 +1044,18 @@ def submit(
             protocol_sha256=receipt.protocol.protocol_sha256,
             recorded_at=datetime.now(UTC),
             scoped_decision=decision,
+            rejection=rejection,
         )
         contents = (
             submission.model_dump_json(indent=2, exclude_none=True)
             if decision is None
             else submission.model_dump_json(indent=2)
         )
+        if rejection:
+            if rejection_record is not None:
+                _write_new_receipt(rejection_record, contents)
+                rejection += f" Rejected delivery recorded at {rejection_record}."
+            raise ValueError(rejection)
         _write_new_receipt(out, contents)
         if decision is not None:
             typer.echo(f"Submission {decision.disposition.replace('_', ' ')} at {out}.")

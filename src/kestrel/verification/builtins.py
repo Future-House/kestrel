@@ -17,7 +17,12 @@ from kestrel.verification.balance import PAIRED_DIRECTION_BALANCE
 from kestrel.verification.design import BATCH_CONFOUNDING
 from kestrel.verification.scientific import SCIENTIFIC
 from kestrel.verification.subset import SUBSET_FRACTION
-from kestrel.verification.tabular import CSV_ROW_COUNT, ROW_COUNT_ID
+from kestrel.verification.tabular import (
+    CSV_ROW_COUNT,
+    PAIRED_LOWER_ID,
+    PAIRED_LOWER_SIGNAL,
+    ROW_COUNT_ID,
+)
 
 _ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "-")
 EXACT_ID_RULE = "exact matching with case and hyphens significant"
@@ -142,6 +147,7 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
         "paired_direction_balance/v1": PAIRED_DIRECTION_BALANCE,
         "subset_fraction/v1": SUBSET_FRACTION,
         ROW_COUNT_ID: CSV_ROW_COUNT,
+        PAIRED_LOWER_ID: PAIRED_LOWER_SIGNAL,
         "exact_quote/v1": Verifier(
             "deterministic",
             ("citation", "source"),

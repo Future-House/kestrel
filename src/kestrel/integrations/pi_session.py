@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from kestrel.models.observation import (
     ArtifactVersion,
+    ModelTelemetry,
     Observation,
     ObservedSession,
     RecordedToolCall,
@@ -280,6 +281,7 @@ def _read_pi_session(
     session_id = None
     seen: dict[str, str] = {}
     observations = []
+    selections: dict[str, tuple[str | None, str | None, RecordRef]] = {}
     for line, raw in enumerate(records, 1):
         if not raw.endswith(b"\n"):
             tail = True
@@ -318,6 +320,20 @@ def _read_pi_session(
             continue
         seen[entry_id] = checksum
         obs = _observe(entry, RecordRef(line=line, sha256=checksum), kind, session_id)
+        selection = selections.get(parent)
+        if kind == "model_change":
+            selection = (_text(entry.get("provider")), _text(entry.get("modelId")), obs.record)
+        if selection is not None:
+            selections[entry_id] = selection
+        if obs.kind == "assistant" and obs.usage:
+            obs.model_telemetry = ModelTelemetry(
+                requested_provider=selection[0] if selection else None,
+                requested_model=selection[1] if selection else None,
+                request_record=selection[2] if selection else None,
+                reported_provider=obs.usage.provider, reported_model=obs.usage.model,
+                stop_reason=obs.usage.extra["pi_stop_reason"],
+                truncated=obs.usage.extra["truncated"],
+            )
         observations.append(obs)
         if content is not None and kind == "message" and obs.kind in roles:
             content[entry_id] = _visible_message(entry, obs.kind)

@@ -198,3 +198,28 @@ test("Viewed marks follow the evidence checksum, and folding never marks a findi
   assert.deepEqual(record.coverageDocument(marks),
     {schema_version: "kestrel.review_coverage/v1", viewed: marks});
 });
+
+
+test("Paired-window tool results keep recorded model stops and reroutes visible", async () => {
+  const observations = [
+    tool("saved-confirmation", "Write", "confirmation.json"),
+    {id: "reroute", ref: "s/reroute", kind: "model_reroute", parent_id: "saved-confirmation"},
+    {id: "refusal", ref: "s/refusal", kind: "assistant", parent_id: "reroute",
+      model_telemetry: {explicit_refusal: "refusal"}},
+    {id: "length", ref: "s/length", kind: "assistant", parent_id: "saved-confirmation",
+      model_telemetry: {truncated: true}},
+  ];
+  const record = await load("paired-window-telemetry", {
+    index: {stages: [], workers: [], handoffs: [], submissions: []},
+    versions: {handoffs: [], submissions: [], deliveries: []}, raw: {},
+    record: {observations, findings: [],
+      summaries: [{session_id: "s", observation_refs: observations.map(obs => obs.ref)}]},
+  });
+  const steps = record.runNodes("s", {keep: new Set(), unfolded: new Set()});
+  assert.deepEqual(steps.slice(1).map(step => step.title), [
+    "Observed model fallback", "Provider refusal", "Truncated response",
+  ]);
+  assert.deepEqual(steps.slice(1).map(step => step.parent), [
+    "saved-confirmation", "reroute", "saved-confirmation",
+  ]);
+});
