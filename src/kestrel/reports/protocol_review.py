@@ -326,8 +326,11 @@ def _compliance(
     ):
         if (
             isinstance(item, SubmissionReceipt)
-            and item.scoped_decision is not None
-            and item.scoped_decision.disposition != "accepted"
+            and (
+                item.rejection is not None
+                or (item.scoped_decision is not None
+                    and item.scoped_decision.disposition != "accepted")
+            )
         ):
             continue
         if item.check is None:

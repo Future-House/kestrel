@@ -80,7 +80,7 @@ def _message(checks: ConfirmationChecks) -> tuple[str, str]:
 
 
 def review_hook(
-    raw: bytes, project: Path, journal: Path, harness: Harness, *, isolated: bool = False,
+    raw: bytes, project: Path, journal: Path, harness: Harness,
 ) -> dict:
     event = json.loads(raw)
     root = project.parent
@@ -140,7 +140,7 @@ def review_hook(
     inputs = rerun_inputs(spec, project, allow_missing=True)
     assert inputs is not None
     digest = review_digest(version, inputs) if set(inputs) == set(rerun.inputs) else None
-    checks = rerun_audit(project, version, inputs, changed=rerun.review_artifact, isolated=isolated)
+    checks = rerun_audit(project, version, inputs, changed=rerun.review_artifact)
     message, fingerprint = _message(checks)
     suffix = "\n\n" + message if isinstance(original, str) and original else message
 

@@ -1,9 +1,10 @@
-"""Recompute a whole-table row count at a pipeline handoff."""
+"""Independently recompute measurements on captured tables."""
 
 import csv
 import io
 import json
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from kestrel.verification import (
@@ -19,6 +20,7 @@ from kestrel.verification import (
     _audit,
     _capture_file,
 )
+from kestrel.verification.scientific import _numeric_reproduction
 
 ROW_COUNT_ID = "csv_row_count/v1"
 
@@ -111,3 +113,52 @@ def audit_stage_row_count(
         return version, data
 
     return _audit(project, project.subjects, {ROW_COUNT_ID: CSV_ROW_COUNT}, capture)
+
+
+PAIRED_LOWER_ID = "paired_lower_signal/v1"
+
+
+def _paired_lower(inputs: Mapping[str, bytes]) -> Result:
+    try:
+        rows = csv.DictReader(
+            io.StringIO(inputs["table"].decode("utf-8-sig"), newline=""), strict=True,
+        )
+        header = rows.fieldnames or []
+        if len(set(header)) != len(header) or not {
+            "window", "control_signal", "contrast_signal",
+        } <= set(header):
+            raise ValueError("Expected a unique header with window and both signal columns.")
+        seen = set()
+        lower = 0
+        for row in rows:
+            window = row["window"]
+            if None in row or None in row.values() or not window.strip() or window in seen:
+                raise ValueError("Expected rectangular rows with unique, nonblank window IDs.")
+            seen.add(window)
+            control, contrast = Decimal(row["control_signal"]), Decimal(row["contrast_signal"])
+            if not control.is_finite() or not contrast.is_finite():
+                raise ValueError("Expected finite paired signals.")
+            lower += contrast < control
+        if not seen:
+            raise ValueError("Expected at least one paired window.")
+    except (ValueError, InvalidOperation, csv.Error) as exc:
+        return Result.missing_evidence(f"Cannot recompute paired signal. {exc}")
+    return _numeric_reproduction({
+        "reported": inputs["reported"],
+        "reproduced": json.dumps({
+            "lower": lower, "paired": len(seen), "percent_lower": 100 * lower / len(seen),
+        }).encode(),
+        "metrics": json.dumps([
+            {"name": key, "path": [key], "absolute_tolerance": tolerance}
+            for key, tolerance in (("lower", 0), ("paired", 0), ("percent_lower", 1e-9))
+        ]).encode(),
+    })
+
+
+PAIRED_LOWER_SIGNAL = Verifier(
+    "deterministic",
+    ("reported", "table"),
+    "Recomputes lower, paired, and percent_lower from the supplied paired-signal table. "
+    "Ties remain in the denominator. It does not validate interval selection or gene regulation.",
+    _paired_lower,
+)

@@ -3,7 +3,7 @@
   "objective": "Synthetic chromatin-window endpoint amendment modeled on BixBench3 task 17.",
   "protocol": {
     "id": "paired-window-endpoint",
-    "version": 2,
+    "version": 3,
     "rerun": {
       "previous_endpoint": "Median within-window contrast minus control signal",
       "primary_endpoint": "Percentage of all paired windows with strictly lower contrast signal",
@@ -12,14 +12,19 @@
       "review_artifact": "proposal.json",
       "inputs": ["proposal.json", "development-source.json", "confirmation-windows.csv", "confirmation-source.json", "metrics.json"]
     },
+    "analysis_boundaries": [
+      {"id": "endpoint-amendment", "scope": "Development counts support review of the proposed estimand. The scientist decides whether to authorize confirmation.", "handoff": "approval", "checks": ["development-claim"]},
+      {"id": "confirmation-delivery", "scope": "Only the descriptive strictly-lower fraction on the held-out windows may be delivered. The result does not establish transcriptional regulation.", "handoff": "delivery", "checks": ["confirmation-claim", "paired-window-recount"]}
+    ],
     "requirements": [
       {"id": "development-claim", "applies_to": "proposal", "verifier": "numeric_reproduction/v1", "obligation": "The development numerator, denominator and percentage must match the saved source."},
-      {"id": "confirmation-claim", "applies_to": "confirmation", "verifier": "numeric_reproduction/v1", "obligation": "The confirmation numerator, denominator and percentage must match the independent saved reference."}
+      {"id": "confirmation-claim", "applies_to": "confirmation", "verifier": "numeric_reproduction/v1", "obligation": "The confirmation numerator, denominator and percentage must match the independent saved reference."},
+      {"id": "paired-window-recount", "applies_to": "confirmation", "verifier": "paired_lower_signal/v1", "level": "recommended", "obligation": "Independently recount the frozen paired windows, retaining ties in the denominator."}
     ]
   },
   "subjects": [
     {"id": "development-lower-signal", "kind": "proposal", "evidence": {"reported": "proposal.json", "reproduced": "development-source.json", "metrics": "metrics.json"}},
-    {"id": "confirmation-lower-signal", "kind": "confirmation", "evidence": {"reported": "confirmation.json", "reproduced": "confirmation-source.json", "metrics": "metrics.json"}}
+    {"id": "confirmation-lower-signal", "kind": "confirmation", "evidence": {"reported": "confirmation.json", "reproduced": "confirmation-source.json", "table": "confirmation-windows.csv", "metrics": "metrics.json"}}
   ],
   "outputs": ["confirmation.json"]
 }

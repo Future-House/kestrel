@@ -66,7 +66,7 @@ def dispatch(raw: bytes, registry: Path) -> dict:
     journal = _journal(registry, cwd)
     if not journal.parent.is_dir() or journal.parent.resolve() != journal.parent:
         raise ValueError("The global proposal journal directory is unavailable.")
-    return review_hook(raw, manifest, journal, "codex", isolated=True)
+    return review_hook(raw, manifest, journal, "codex")
 
 
 def _group(registry: Path) -> dict:

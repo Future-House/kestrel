@@ -32,6 +32,19 @@ class ArtifactVersion(StrictModel):
     operation: Literal["read", "write", "edit"]
 
 
+class ModelTelemetry(StrictModel):
+    requested_provider: str | None = None
+    requested_model: str | None = None
+    reported_provider: str | None = None
+    reported_model: str | None = None
+    fallback_model: str | None = None
+    stop_reason: str | None = None
+    explicit_refusal: str | None = None
+    truncated: bool | None = None
+    request_record: RecordRef | None = None
+    signal_record: RecordRef | None = None
+
+
 class Observation(StrictModel):
     id: str
     parent_id: str | None
@@ -40,6 +53,7 @@ class Observation(StrictModel):
     kind: str
     recorded_at: str | None = None
     usage: UsageSnapshot | None = None
+    model_telemetry: ModelTelemetry | None = None
     thinking_level: str | None = None
     tool_calls: list[RecordedToolCall] | None = None
     tool_name: str | None = None

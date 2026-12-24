@@ -47,6 +47,12 @@ export type Observation = {
   failed: boolean | null;
   recorded_at: string | null;
   usage: Usage | null;
+  model_telemetry?: {
+    requested_provider: string | null; requested_model: string | null;
+    reported_provider: string | null; reported_model: string | null;
+    fallback_model: string | null; stop_reason: string | null;
+    explicit_refusal: string | null; truncated: boolean | null;
+  } | null;
   tool_name: string | null;
   tool_command?: string;
   tool_path?: string;
@@ -106,8 +112,12 @@ export type Payload = {
   run: {
     mode: "confirm" | "explore" | "draft";
     protocol: (Protocol & {protocol_sha256: string}) | null;
+    approval?: {gates?: string[]} | null;
+    preflight?: {status: string; detail: string | null} | null;
     project: {
-      protocol: {requirements: Requirement[]};
+      protocol: {requirements: Requirement[]; analysis_boundaries?: {
+        id: string; scope: string; handoff: "approval" | "delivery"; checks: string[];
+      }[]};
       subjects: {id: string; kind: string; evidence?: Record<string, string>}[];
       outputs?: string[] | null;
     } | null;
@@ -144,7 +154,7 @@ export type Payload = {
     submissions: SubmissionVersion[];
     deliveries: SubmissionVersion[];
   };
-  deliveries: {artifact: string; recorded_at: string; scoped_decision?: {
+  deliveries: {artifact: string; recorded_at: string; rejection?: string | null; scoped_decision?: {
     disposition: "accepted" | "review_required" | "failed"; reason: string; artifact_sha256: string;
     request?: {settings: {system: string; perturbation?: string; control?: string};
       proposal: {claim: {id: string; context: string; outcome: string}; value: string};
@@ -306,6 +316,9 @@ export function workerName(id: string) {
   return "Worker " + (peers.indexOf(id) + 1);
 }
 export function obsLabel(obs: Observation) {
+  if (obs.kind === "model_reroute") return "Observed model fallback";
+  if (obs.model_telemetry?.explicit_refusal) return "Provider refusal";
+  if (obs.model_telemetry?.truncated) return "Truncated response";
   if (obs.kind === "protocol_draft_requested") return "Protocol draft requested";
   const action = obs.tool_name;
   if (action && ["bash", "run_command", "exec_command", "shell_command"].includes(action)) return "Command";
@@ -610,14 +623,18 @@ export function foldSteps(steps: Step[], keep: ReadonlySet<string>, unfolded: Re
 
 export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded: ReadonlySet<string>}): Step[] {
   const entries = sessions.get(id) ?? [];
-  let visible = entries.filter(obs => obs.kind === "tool_result" || obs.failed ||
+  const visible = entries.filter(obs => obs.kind === "tool_result" || obs.failed ||
     obs.kind === "protocol_draft_requested" ||
     (obs.kind === "verification" && !toolTargets.has(obs.ref)));
-  if (!visible.length) visible = entries.filter(obs => ["user", "assistant"].includes(obs.kind));
-  const visibleIds = new Set(visible.map(obs => obs.id));
-  const steps = visible.map((obs, index): Step => {
+  const actions = new Set(visible.map(obs => obs.id));
+  const signals = new Set(entries.filter(obs => obs.kind === "model_reroute" ||
+    obs.model_telemetry?.explicit_refusal || obs.model_telemetry?.truncated).map(obs => obs.ref));
+  const stepsToShow = entries.filter(obs => actions.has(obs.id) || signals.has(obs.ref) ||
+    (!visible.length && ["user", "assistant"].includes(obs.kind)));
+  const visibleIds = new Set(stepsToShow.map(obs => obs.id));
+  const steps = stepsToShow.map((obs, index): Step => {
     // Imported main threads supply saved order, rather than Pi branch ancestry.
-    let parent = linearSessions.has(id) ? visible[index - 1]?.id ?? null : null;
+    let parent = linearSessions.has(id) ? stepsToShow[index - 1]?.id ?? null : null;
     for (const entry of ancestors(obs)) {
       if (visibleIds.has(entry.id)) {
         parent = entry.id;
@@ -647,7 +664,7 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
   const anchors = [...index.workers.map(worker => worker.parent),
     ...index.handoffs.flatMap(handoff => [handoff.sender, handoff.receiver]),
     ...index.submissions.map(submission => submission.source)].flatMap(entry => entryRef(entry) ?? []);
-  const keep = new Set([...fold.keep, ...anchors, ...writes.map(item => item.ref),
+  const keep = new Set([...fold.keep, ...anchors, ...signals, ...writes.map(item => item.ref),
     ...between.flatMap(item => item.actions)]);
   return foldSteps(steps, keep, fold.unfolded, !linearSessions.has(id));
 }

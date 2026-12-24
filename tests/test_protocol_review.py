@@ -753,3 +753,54 @@ def test_coverage_marks_disposition_evidence_and_goes_stale(tmp_path):
     args = ["review", str(out), "--run", str(run), "--coverage", str(tmp_path / "bad.json")]
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 2 and "kestrel.review_coverage/v1" in result.output
+
+
+def test_fellows_model_telemetry_preserves_source_and_unknowns(tmp_path):
+    """Synthetic telemetry for the paired-window handoff, independent of scientific scoring."""
+    from tests.test_claude_session import row
+    from tests.test_codex_session import HEADER, record, response
+
+    pi = tmp_path / "pi.jsonl"
+    pi.write_text("".join(json.dumps(entry) + "\n" for entry in [
+        {"type": "session", "id": "paired-window", "version": 3},
+        {"type": "model_change", "id": "first", "provider": "fixture", "modelId": "selected"},
+        {"type": "model_change", "id": "other", "provider": "fixture", "modelId": "other-branch"},
+        {"type": "message", "id": "answer", "parentId": "first", "message": {
+            "role": "assistant", "provider": "fixture", "model": "reported", "stopReason": "length",
+        }},
+    ]))
+    pi_report = tmp_path / "pi-review.html"
+    write_review(pi_report, sessions=[pi])
+    telemetry = payload(pi_report)["record"]["observations"][-1]["model_telemetry"]
+    assert telemetry["requested_model"] == "selected" and telemetry["request_record"]["line"] == 2
+    assert telemetry["reported_model"] == "reported" and telemetry["truncated"] is True
+    assert telemetry["fallback_model"] is telemetry["explicit_refusal"] is None
+
+    codex = tmp_path / "codex.jsonl"
+    codex.write_bytes(
+        HEADER
+        + record("turn_context", model="requested", turn_id="turn")
+        + record("event_msg", type="model_reroute", from_model="requested", to_model="fallback")
+        + response(None, model="reported")
+        + response(None, turn_id="another", response_id="no-telemetry")
+    )
+    claude = tmp_path / "claude.jsonl"
+    claude.write_bytes(
+        row("a", [], session="paired-window-claude",
+            message={"model": "fixture", "usage": {"output_tokens": 1}})
+        + row("b", [], session="paired-window-claude",
+              message={"model": "fixture", "stop_reason": "refusal"})
+    )
+    desktop_report = tmp_path / "desktop-review.html"
+    write_review(desktop_report, codex_sessions=[codex], claude_sessions=[claude])
+    observed = payload(desktop_report)["record"]["observations"]
+    refusal = next(item["model_telemetry"] for item in observed
+                   if item["model_telemetry"]["explicit_refusal"])
+    assert refusal["explicit_refusal"] == "refusal" and refusal["signal_record"]["line"] == 2
+    fallback = next(item["model_telemetry"] for item in observed if item["kind"] == "model_reroute")
+    assert fallback["fallback_model"] == "fallback" and fallback["reported_model"] is None
+    reported = next(item["model_telemetry"] for item in observed
+                    if item["model_telemetry"]["reported_model"] == "reported")
+    assert reported["requested_model"] == "requested" and reported["fallback_model"] is None
+    missing = next(item["model_telemetry"] for item in observed if "no-telemetry" in item["id"])
+    assert all(value is None for value in missing.values())

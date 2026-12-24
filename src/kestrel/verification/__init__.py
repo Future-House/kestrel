@@ -119,6 +119,13 @@ class ConfirmatoryRerun(StrictModel):
         return self
 
 
+class AnalysisBoundary(StrictModel):
+    id: Text
+    scope: Text
+    handoff: Literal["approval", "delivery"]
+    checks: Annotated[list[Text], Field(min_length=1)]
+
+
 class Protocol(StrictModel):
     id: Text
     version: Annotated[int, Field(strict=True, ge=1)]
@@ -126,14 +133,31 @@ class Protocol(StrictModel):
 
     rerun: ConfirmatoryRerun | None = None
 
+    analysis_boundaries: list[AnalysisBoundary] = Field(default_factory=list)
+
     def digest(self) -> str:
-        data = self.model_dump_json(exclude={"rerun"} if self.rerun is None else None)
+        excluded = set()
+        if self.rerun is None:
+            excluded.add("rerun")
+        if not self.analysis_boundaries:
+            excluded.add("analysis_boundaries")
+        data = self.model_dump_json(exclude=excluded)
         return hashlib.sha256(data.encode()).hexdigest()
 
     @model_validator(mode="after")
     def unique_requirements(self) -> Protocol:
-        if len({r.id for r in self.requirements}) != len(self.requirements):
+        ids = {r.id for r in self.requirements}
+        if len(ids) != len(self.requirements):
             raise ValueError("requirement IDs must be unique")
+        assigned = [check for boundary in self.analysis_boundaries for check in boundary.checks]
+        if (
+            len({b.id for b in self.analysis_boundaries}) != len(self.analysis_boundaries)
+            or len(set(assigned)) != len(assigned)
+            or not set(assigned) <= ids
+        ):
+            raise ValueError("Analysis boundaries must name unique IDs and distinct known checks.")
+        if self.analysis_boundaries and self.rerun is None:
+            raise ValueError("Analysis boundaries require a scoped rerun.")
         return self
 
 

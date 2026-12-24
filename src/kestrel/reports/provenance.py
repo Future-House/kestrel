@@ -140,7 +140,7 @@ def build_research_record(
                         exclude={
                             key for key in (
                                 "tool_calls", "advisory", "workspace_path", "tool_command",
-                                "tool_path", "tool_exit_code",
+                                "tool_path", "tool_exit_code", "model_telemetry",
                             )
                             if getattr(obs, key) is None
                         },
