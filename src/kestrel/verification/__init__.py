@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import stat
 import time
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Literal
 
 from pydantic import Field, FiniteFloat, model_validator
 
@@ -21,6 +24,8 @@ from kestrel.models.scoped_evidence import ScopedHandoff
 
 Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
 _MAX_EVIDENCE_BYTES = 1_048_576
+_MAX_STREAM_FILE_BYTES = 256 * _MAX_EVIDENCE_BYTES
+_MAX_STREAM_AUDIT_BYTES = 512 * _MAX_EVIDENCE_BYTES
 
 
 class Status(StrEnum):
@@ -273,6 +278,19 @@ class Verifier:
     check: Callable[[Mapping[str, bytes]], Result]
 
 
+@dataclass(frozen=True)
+class StreamingVerifier:
+    """An opt-in verifier that reads from independently opened, read-only snapshots."""
+
+    method: Method
+    roles: tuple[str, ...]
+    limitation: str
+    check: Callable[[Mapping[str, BinaryIO]], Result]
+
+
+VerifierSpec = Verifier | StreamingVerifier
+
+
 class Finding(Result):
     requirement: Requirement
     subject_id: str
@@ -329,14 +347,19 @@ class Audit(StrictModel):
         return self
 
 
-def _capture(root: Path, name: str) -> tuple[Evidence, bytes]:
+def _evidence_path(root: Path, name: str) -> Path:
     path = Path(name)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("evidence paths must be relative to the project, without '..'")
+    path = (root / path).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("evidence resolves outside the project")
+    return path
+
+
+def _capture(root: Path, name: str) -> tuple[Evidence, bytes]:
     try:
-        if path.is_absolute() or ".." in path.parts:
-            raise ValueError("evidence paths must be relative to the project, without '..'")
-        path = (root / path).resolve()
-        if not path.is_relative_to(root):
-            raise ValueError("evidence resolves outside the project")
+        path = _evidence_path(root, name)
     except FileNotFoundError:
         return Evidence(path=name, state="missing"), b""
     except (OSError, RuntimeError, ValueError) as exc:
@@ -359,10 +382,95 @@ def _capture_file(path: Path, name: str) -> tuple[Evidence, bytes]:
     return Evidence(path=name, state="read", sha256=hashlib.sha256(data).hexdigest()), data
 
 
+@dataclass(frozen=True)
+class _Snapshot:
+    evidence: Evidence
+    path: Path | None = None
+    size: int = 0
+
+
+def _capture_snapshot(root: Path, name: str, target: Path, budget: int) -> _Snapshot:
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        original = _evidence_path(root, name)
+        flags = (
+            os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+        with os.fdopen(os.open(original, flags), "rb") as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("evidence must be a regular file")
+            with target.open("xb") as snapshot:
+                while chunk := source.read(_MAX_EVIDENCE_BYTES):
+                    size += len(chunk)
+                    if size > _MAX_STREAM_FILE_BYTES:
+                        raise ValueError(
+                            f"streaming evidence exceeds {_MAX_STREAM_FILE_BYTES} bytes"
+                        )
+                    if size > budget:
+                        raise ValueError("streaming evidence exceeds the remaining audit budget")
+                    digest.update(chunk)
+                    snapshot.write(chunk)
+            after = os.fstat(source.fileno())
+            if (
+                size != before.st_size
+                or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns
+                or not os.path.samestat(after, original.stat())
+            ):
+                raise ValueError("evidence changed while capturing its snapshot")
+    except FileNotFoundError as exc:
+        if not target.exists():
+            return _Snapshot(Evidence(path=name, state="missing"))
+        target.unlink()
+        return _Snapshot(Evidence(path=name, state="unavailable", detail=str(exc)))
+    except (OSError, RuntimeError, ValueError) as exc:
+        target.unlink(missing_ok=True)
+        return _Snapshot(Evidence(path=name, state="unavailable", detail=str(exc)))
+    return _Snapshot(Evidence(path=name, state="read", sha256=digest.hexdigest()), target, size)
+
+
+def _snapshot_bytes(snapshot: _Snapshot) -> tuple[Evidence, bytes]:
+    if snapshot.path is None:
+        return snapshot.evidence, b""
+    if snapshot.size > _MAX_EVIDENCE_BYTES:
+        return Evidence(
+            path=snapshot.evidence.path,
+            state="unavailable",
+            detail=f"evidence exceeds {_MAX_EVIDENCE_BYTES} bytes",
+        ), b""
+    return snapshot.evidence, snapshot.path.read_bytes()
+
+
+def _run_check(
+    verifier: VerifierSpec, inputs: dict[str, bytes | _Snapshot],
+) -> Result:
+    if isinstance(verifier, Verifier):
+        byte_inputs = {role: data for role, data in inputs.items() if isinstance(data, bytes)}
+        result = verifier.check(MappingProxyType(byte_inputs))
+    else:
+        with ExitStack() as stack:
+            streams = {}
+            for role, data in inputs.items():
+                if isinstance(data, bytes):
+                    streams[role] = stack.enter_context(io.BufferedReader(io.BytesIO(data)))
+                else:
+                    assert data.path is not None
+                    streams[role] = stack.enter_context(data.path.open("rb"))
+            result = verifier.check(MappingProxyType(streams))
+    for span in result.spans or []:
+        data = inputs.get(span.role)
+        if data is None or span.end > (len(data) if isinstance(data, bytes) else data.size):
+            raise ValueError("span outside the captured evidence")
+    return result
+
+
 def audit(
     project: Project,
     root: Path,
-    registry: Mapping[str, Verifier],
+    registry: Mapping[str, VerifierSpec],
     *,
     changed_path: Path | None = None,
 ) -> Audit:
@@ -381,41 +489,76 @@ def audit(
         if changed is None
         or any(Path(os.path.abspath(root / path)) == changed for path in subject.evidence.values())
     )
-    return _audit(
-        project,
-        subjects,
-        registry,
-        lambda name: _capture(root, name),
-        changed_path=changed.relative_to(root).as_posix() if changed is not None else None,
-    )
+    relative_change = changed.relative_to(root).as_posix() if changed is not None else None
+    with ExitStack() as stack:
+        budget = _MAX_STREAM_AUDIT_BYTES
+        directory = None
+        index = 0
+
+        def snapshot(name: str) -> _Snapshot:
+            nonlocal budget, directory, index
+            if directory is None:
+                directory = Path(stack.enter_context(TemporaryDirectory(prefix="kestrel-audit-")))
+            index += 1
+            captured = _capture_snapshot(root, name, directory / str(index), budget)
+            budget -= captured.size
+            return captured
+
+        return _audit(
+            project, subjects, registry, lambda name: _capture(root, name),
+            snapshot=snapshot, changed_path=relative_change,
+        )
 
 
 def _audit(
     project: Project,
     subjects: Iterable[Subject],
-    registry: Mapping[str, Verifier],
+    registry: Mapping[str, VerifierSpec],
     capture: Callable[[str], tuple[Evidence, bytes]],
     *,
+    snapshot: Callable[[str], _Snapshot] | None = None,
     changed_path: str | None = None,
 ) -> Audit:
     start = time.perf_counter()
     unknown = sorted({r.verifier for r in project.protocol.requirements} - registry.keys())
     if unknown:
         raise ValueError(f"unknown verifiers: {', '.join(unknown)}")
+    subjects = tuple(subjects)
+    stream_paths = {
+        subject.evidence[role]
+        for subject in subjects
+        for requirement in project.protocol.requirements
+        if requirement.applies_to == subject.kind
+        and isinstance(verifier := registry[requirement.verifier], StreamingVerifier)
+        for role in verifier.roles
+        if role in subject.evidence
+    } if snapshot is not None else set()
     findings = []
     captures: dict[str, tuple[Evidence, bytes]] = {}
+    snapshots: dict[str, _Snapshot] = {}
     for subject in subjects:
         for req in project.protocol.requirements:
             if req.applies_to != subject.kind:
                 continue
             verifier = registry[req.verifier]
             evidence: dict[str, Evidence] = {}
-            inputs: dict[str, bytes] = {}
+            inputs: dict[str, bytes | _Snapshot] = {}
             for role in verifier.roles:
                 path = subject.evidence.get(role)
                 if path is None:
                     evidence[role] = Evidence(path=None, state="missing")
                     continue
+                if snapshot is not None and path in stream_paths:
+                    if path not in snapshots:
+                        snapshots[path] = snapshot(path)
+                    recorded = snapshots[path]
+                    if isinstance(verifier, StreamingVerifier):
+                        evidence[role] = recorded.evidence
+                        if recorded.evidence.state == "read":
+                            inputs[role] = recorded
+                        continue
+                    if path not in captures:
+                        captures[path] = _snapshot_bytes(recorded)
                 if path not in captures:
                     captures[path] = capture(path)
                 evidence[role], data = captures[path]
@@ -431,10 +574,7 @@ def _audit(
                 result = Result.missing_evidence(f"Missing evidence: {', '.join(missing)}.")
             else:
                 try:
-                    result = verifier.check(MappingProxyType(inputs))
-                    for span in result.spans or []:
-                        if span.role not in inputs or span.end > len(inputs[span.role]):
-                            raise ValueError("span outside the captured evidence")
+                    result = _run_check(verifier, inputs)
                     if verifier.method == "model_assisted" and result.status in (
                         Status.PASSED,
                         Status.FAILED,

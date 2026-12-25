@@ -284,6 +284,7 @@ def main() -> None:
     source.add_argument("--proposal-registry", type=Path)
     parser.add_argument("--require-project-cwd", action="store_true")
     parser.add_argument("--draft-protocol", action="store_true")
+    parser.add_argument("--handoff-sha256")
     parser.add_argument("--approval", type=Path)
     parser.add_argument("--proposal-reviews", type=Path)
     parser.add_argument(
@@ -298,6 +299,13 @@ def main() -> None:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
             raise ValueError("hook input exceeds limit")
+        if args.handoff_sha256 is not None:
+            from kestrel.integrations.claude_handoff import handoff_hook
+
+            if args.harness != "claude-code" or args.project is None:
+                raise ValueError("A handoff check requires a Claude Code project.")
+            print(json.dumps(handoff_hook(raw, args.project, args.handoff_sha256, args.approval)))
+            return
         if args.proposal_registry is not None:
             from kestrel.integrations.codex_proposals import dispatch
 

@@ -5,7 +5,7 @@ import json
 import math
 from collections.abc import Mapping
 from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, Context, Decimal
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
 from pydantic import Field, FiniteFloat, TypeAdapter, field_validator, model_validator
 
@@ -13,7 +13,15 @@ from kestrel.models.common import StrictModel
 from kestrel.models.evidence import EvaluationEvidence, EvidenceRef, EvidenceStatus
 from kestrel.variants.detection import VariantDetection, VariantOutcome, classify
 from kestrel.variants.models import Direction
-from kestrel.verification import NumericComparison, Result, Status, Text, Verifier
+from kestrel.verification import (
+    NumericComparison,
+    Result,
+    Status,
+    StreamingVerifier,
+    Text,
+    Verifier,
+    VerifierSpec,
+)
 
 
 class ReportedMeasurement(StrictModel):
@@ -26,9 +34,13 @@ class ReportedMeasurement(StrictModel):
     outcome: EvidenceRef
 
 
-def _identity(inputs: Mapping[str, bytes]) -> Result:
-    ref = EvidenceRef.model_validate_json(inputs["identity"])
-    actual = "sha256:" + hashlib.sha256(inputs["artifact"]).hexdigest()
+def _identity(inputs: Mapping[str, BinaryIO]) -> Result:
+    limit = 1_048_576
+    identity = inputs["identity"].read(limit + 1)
+    if len(identity) > limit:
+        return Result(status=Status.ERROR, detail="The identity declaration exceeds 1 MiB.")
+    ref = EvidenceRef.model_validate_json(identity)
+    actual = "sha256:" + hashlib.file_digest(inputs["artifact"], "sha256").hexdigest()
     if actual == ref.sha256:
         return Result(status=Status.PASSED, detail="Captured bytes match the declared SHA-256.")
     return Result(
@@ -243,7 +255,7 @@ def _numeric_reproduction(inputs: Mapping[str, bytes]) -> Result:
     )
 
 
-SCIENTIFIC: Mapping[str, Verifier] = {
+SCIENTIFIC: Mapping[str, VerifierSpec] = {
     "numeric_reproduction/v1": Verifier(
         "deterministic",
         ("reported", "reproduced", "metrics"),
@@ -251,7 +263,7 @@ SCIENTIFIC: Mapping[str, Verifier] = {
         "and validity of the analysis require separate review.",
         _numeric_reproduction,
     ),
-    "artifact_identity/v1": Verifier(
+    "artifact_identity/v1": StreamingVerifier(
         "deterministic",
         ("identity", "artifact"),
         "Byte identity only; the supplied URI is not resolved. Does not establish authenticity, "

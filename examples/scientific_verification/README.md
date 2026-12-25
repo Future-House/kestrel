@@ -52,3 +52,19 @@ registry = project_registry("project_verifiers:REGISTRY")
 ```
 
 Use `kestrel audit --changed PATH` to check subjects that name the project-relative path. Exit status `0` means an audit ran, even when findings fail; `2` means it could not run. Read the finding statuses before accepting the result.
+
+
+## Sequence handoff
+
+The streaming example checks the preservation step in protein-variant modeling
+work such as [Soojung Yang’s FutureHouse fellowship](https://www.futurehouse.org/fellows/soojung-yang).
+It is designed around published GFP fluorescence records packaged for local
+supervised analysis.
+
+Declare the built-in `fluorescence_sft_handoff/v1` in your project. Assign `reference` to a CSV
+with columns `variant_id`, `sequence`, and `fluorescence_score` in that
+order, and `delivered` to a JSONL export in lexicographic ID order. The export
+has one JSON object per variant with `variant_id` and a `messages` array.
+The user message contains the fixture question and full sequence, and the
+assistant message contains the original score string. The exact prompt text
+is in [the verifier](../../src/kestrel/verification/sequence_handoff.py).

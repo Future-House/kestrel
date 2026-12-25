@@ -181,6 +181,7 @@ class _HookHarness:
 
 
 _CLAUDE_MARKER = " # kestrel-managed-claude-v1 sha256="
+_CLAUDE_HANDOFF_MARKER = " # kestrel-managed-claude-handoff-v1 sha256="
 _HOOK_HARNESSES = {
     "claude-code": _HookHarness(
         "Claude Code", ".claude/settings.local.json", "PostToolUse", "Write|Edit|MultiEdit",
@@ -292,10 +293,43 @@ def _managed_hook(hooks: dict, target: Path, marker: str) -> tuple[str, int] | N
     return owned
 
 
+def _handoff_group(manifest: Path, approval: Path | None) -> dict:
+    from kestrel.verification import Project
+    from kestrel.verification.builtins import BUILTINS
+
+    data = manifest.read_bytes()
+    project = Project.model_validate_json(data)
+    if not project.outputs or set(project.outputs) - {
+        path for subject in project.subjects for path in subject.evidence.values()
+    }:
+        raise ValueError("Handoff verification requires declared outputs with audit evidence.")
+    verifier_ids = {requirement.verifier for requirement in project.protocol.requirements}
+    if unknown := verifier_ids - BUILTINS.keys():
+        names = ", ".join(sorted(unknown))
+        raise ValueError(f"Handoff verification has unknown verifiers: {names}.")
+    command = shlex.join([
+        sys.executable, "-m", "kestrel.integrations.command_hooks",
+        "--harness", "claude-code", "--project", str(manifest),
+        "--handoff-sha256", hashlib.sha256(data).hexdigest(),
+        *(["--approval", str(approval)] if approval is not None else []),
+    ])
+    return _sealed_group(
+        {"hooks": [{"type": "command", "command": command, "timeout": 30}]},
+        _CLAUDE_HANDOFF_MARKER,
+    )
+
+
+def _remove_hook(hooks: dict, owned: tuple[str, int]) -> None:
+    event, index = owned
+    hooks[event].pop(index)
+    if not hooks[event]:
+        del hooks[event]
+
+
 def _hook_settings(
     harness: str, action: str, manifest: Path, *, apply: bool = False, advisory: bool = False,
     draft_protocol: bool = False, approval: Path | None = None,
-    proposal_reviews: Path | None = None,
+    proposal_reviews: Path | None = None, handoff: bool = False,
 ) -> None:
     spec = _HOOK_HARNESSES[harness]
     target = manifest.parent / spec.settings
@@ -304,6 +338,12 @@ def _hook_settings(
     if not isinstance(hooks, dict):
         raise ValueError(f"Expected a {spec.label} settings object with a hook list at {target}.")
     owned = _managed_hook(hooks, target, spec.marker)
+    owned_handoff = (
+        _managed_hook(hooks, target, _CLAUDE_HANDOFF_MARKER) if harness == "claude-code" else None
+    )
+    if owned_handoff is not None and owned_handoff[0] != "Stop":
+        raise ValueError(f"Managed Claude Code handoff hook is outside Stop at {target}.")
+    current_handoff = hooks["Stop"][owned_handoff[1]] if owned_handoff else None
     current = hooks[owned[0]][owned[1]] if owned else None
     if harness == "antigravity" and current is None and spec.settings_key in settings:
         raise ValueError(f"Existing Antigravity hook definition at {target}.")
@@ -331,6 +371,11 @@ def _hook_settings(
         proposal_reviews=proposal_reviews,
     )
     unchanged = bool(owned and owned[0] == event and current == desired)
+    desired_handoff = None
+    if action != "remove" and (handoff or owned_handoff) and not draft_protocol:
+        if not isinstance(hooks.get("Stop", []), list):
+            raise ValueError(f"Expected a Claude Code hook list for Stop at {target}.")
+        desired_handoff = _handoff_group(manifest, approval)
     if action == "status":
         if current is None:
             state = "not installed"
@@ -345,18 +390,22 @@ def _hook_settings(
         else:
             state = "update available; existing hook may send advice until updated and restarted"
         typer.echo(f"{spec.label} hook: {state} ({target})")
+        if owned_handoff:
+            handoff_state = (
+                "up to date" if desired_handoff == current_handoff else "update available"
+            )
+            typer.echo(f"Claude Code handoff audit: {handoff_state} ({target})")
         return
-    if action == "remove" and not owned:
+    if action == "remove" and not owned and not owned_handoff:
         typer.echo(f"{spec.label} hook is not installed: {target}")
         return
-    if action == "init" and unchanged:
+    if action == "init" and unchanged and current_handoff == desired_handoff:
         typer.echo(f"{spec.label} hook is up to date: {target}")
         return
     if owned and (action == "remove" or owned[0] != event):
-        previous_event, index = owned
-        hooks[previous_event].pop(index)
-        if not hooks[previous_event]:
-            del hooks[previous_event]
+        _remove_hook(hooks, owned)
+    if owned_handoff and (action == "remove" or desired_handoff is None):
+        _remove_hook(hooks, owned_handoff)
     if action == "remove":
         if not hooks:
             settings.pop(spec.settings_key, None)
@@ -367,6 +416,12 @@ def _hook_settings(
             hooks[event][owned[1]] = desired
         else:
             hooks.setdefault(event, []).append(desired)
+        if desired_handoff is not None:
+            if owned_handoff:
+                hooks["Stop"][owned_handoff[1]] = desired_handoff
+            else:
+                hooks.setdefault("Stop", []).append(desired_handoff)
+            typer.echo(f"Authorize Claude Code handoff audits for {manifest}.")
         settings[spec.settings_key] = hooks
         if draft_protocol:
             typer.echo(f"Request a protocol draft at Claude Code startup in {manifest.parent}.")
@@ -649,11 +704,16 @@ def init(
         bool, typer.Option(help="Ask Claude Code to draft a protocol before starting research.")
     ] = False,
     commit_trailers: TrailersOption = False,
+    handoff: Annotated[
+        bool, typer.Option(help="Audit declared outputs when a Claude Code turn ends.")
+    ] = False,
     approval: Annotated[
         Path | None, typer.Option(help="Require a matching external approval for Claude audits.")
     ] = None,
 ) -> None:
     """Preview or install the selected agent's adapter."""
+    if handoff and (agent != Agent.claude or not project or draft_protocol or commit_trailers):
+        _abort(ValueError("--handoff requires Claude Code project auditing."))
     if approval is not None and (
         agent not in {Agent.claude, Agent.antigravity} or not project or draft_protocol
     ):
@@ -692,6 +752,7 @@ def init(
             _manage_project_adapter(
                 agent, "init", manifest, apply=apply, advisory=advisory,
                 draft_protocol=draft_protocol, approval=approval,
+                **({"handoff": True} if handoff else {}),
             )
             if agent == Agent.gemini:
                 typer.echo("Launch the local CLI with KESTREL_GEMINI_LOCAL=1 gemini.")

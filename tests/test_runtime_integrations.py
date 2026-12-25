@@ -255,7 +255,10 @@ def test_codex_requires_completed_local_target_before_reading_evidence(tmp_path,
     assert read_codex_session(rollout).observations == saved
 
 
-@pytest.mark.parametrize("raw", [b"{", b"[]", b"{}", b"x" * 1_048_577])
+@pytest.mark.parametrize(
+    "raw", [b"{", b"[]", b"{}", b"x" * 1_048_577],
+    ids=["truncated-json", "array", "missing-fields", "over-limit"],
+)
 def test_hook_process_malformed_input_does_not_block_or_leak(tmp_path, raw):
     result = subprocess.run(
         [
