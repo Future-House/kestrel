@@ -352,6 +352,39 @@ def test_pi_auto_discovers_and_unloads_managed_extension(tmp_path, monkeypatch):
     assert "--kestrel-project" not in help_text()
 
 
+def test_claude_uninstall_removes_only_what_the_install_created(pi, tmp_path, monkeypatch):
+    (Path(os.environ["PATH"]) / "claude").touch(mode=0o755)
+    study = tmp_path / "study"
+    study.mkdir()
+    monkeypatch.chdir(study)
+    manifest = study / "kestrel.verify.json"
+    manifest.touch()
+    agent = ("--agent", "claude-code")
+    local = study / ".claude" / "settings.local.json"
+    for _ in range(2):  # A reinstall after removal behaves like the first install.
+        invoke("init", *agent, "--project", "--apply")
+        installed = local.read_bytes()
+        invoke("init", *agent, "--project", "--apply")
+        assert local.read_bytes() == installed
+        assert "Preview only" in invoke("uninstall", *agent)
+        assert local.read_bytes() == installed
+        invoke("uninstall", *agent, "--apply")
+        assert list(study.iterdir()) == [manifest]
+
+    invoke("init", *agent, "--project", "--apply")
+    shared = local.with_name("settings.json")
+    shared.write_text("{}")
+    invoke("uninstall", *agent, "--apply")
+    assert not local.exists() and shared.read_text() == "{}"
+
+    rule = {"permissions": {"allow": ["Edit(/confirmation.json)"]}}
+    local.write_text(json.dumps(rule))
+    invoke("init", *agent, "--project", "--apply")
+    assert json.loads(local.read_bytes())["permissions"] == rule["permissions"]
+    invoke("uninstall", *agent, "--apply")
+    assert json.loads(local.read_bytes()) == rule
+
+
 def test_claude_startup_draft_and_live_audit_are_separate_modes(pi, tmp_path, monkeypatch):
     from kestrel.integrations.command_hooks import protocol_draft_hook
 

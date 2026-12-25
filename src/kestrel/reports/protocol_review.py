@@ -471,6 +471,24 @@ def _disposed(record: dict, receipt: Run | None):
             yield item["ref"], finding
 
 
+def _subagent_workers(sessions: Sequence[ObservedSession]) -> list[Worker]:
+    """Place each subagent under the recorded tool call that launched it."""
+    calls = {
+        # Observations follow file order, so a saved result replaces its call.
+        (session.session_id, obs.tool_call_id): obs.id
+        for session in sessions for obs in session.observations
+        if obs.kind in {"tool_call", "tool_result"} and obs.tool_call_id
+    }
+    return [
+        Worker(
+            parent={"session_id": key[0], "observation_id": calls[key]},
+            child_session_id=session.session_id, label=session.label,
+        )
+        for session in sessions
+        if (key := (session.parent_session_id, session.parent_tool_call_id)) in calls
+    ]
+
+
 def write_review(
     out: Path,
     *,
@@ -572,6 +590,10 @@ def write_review(
         if len(raw.get(session.session_id, {})) != len(observations):
             raise ValueError("Pi records disappeared during export")
     index = Layout.model_validate_json(layout.read_bytes()) if layout else Layout()
+    placed = {worker.child_session_id for worker in index.workers}
+    index.workers.extend(
+        worker for worker in _subagent_workers(indexed) if worker.child_session_id not in placed
+    )
     children = {worker.child_session_id: worker.parent.session_id for worker in index.workers}
     if len(children) != len(index.workers):
         raise ValueError("Each worker session can have only one recorded parent")
@@ -640,7 +662,8 @@ def write_review(
         for session in indexed:
             by_format.setdefault(session.source_format, []).append(session.session_id)
             workspace = Path(session.workspace).name if session.workspace else "Saved session"
-            index.session_labels[session.session_id] = f"{workspace} ({session.session_id[-8:]})"
+            short = session.session_id.rpartition("/agent-")[2][-8:]
+            index.session_labels[session.session_id] = f"{session.label or workspace} ({short})"
         names = {
             "pi_session/v3": "Pi",
             "claude_jsonl/v1": "Claude Code",
@@ -669,7 +692,10 @@ def write_review(
             "codex_rollout/v1": "Codex",
             "antigravity_jsonl/v1": "Antigravity",
         }
-        by_session = {session.session_id: names[session.source_format] for session in indexed}
+        by_session = {
+            session.session_id: session.label or names[session.source_format]
+            for session in indexed
+        }
         for stage in index.stages:
             for number, identity in enumerate(stage.sessions, 1):
                 name = by_session.get(identity, "Worker")

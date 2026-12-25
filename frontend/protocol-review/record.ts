@@ -45,6 +45,7 @@ export type Observation = {
   kind: string;
   parent_id: string | null;
   failed: boolean | null;
+  tool_denial?: string;
   recorded_at: string | null;
   usage: Usage | null;
   model_telemetry?: {
@@ -75,6 +76,7 @@ type Tokens = {input: number | null; output: number | null; total: number | null
 type Usage = {
   provider: string | null; model: string | null; tokens: Tokens;
   cost: {amount: number | null; currency: string | null; kind: string} | null;
+  completeness?: string;
 };
 type Summary = {
   assistant_messages: number;
@@ -150,7 +152,8 @@ export type Payload = {
     observations: Observation[];
     findings: Finding[];
     summaries: {session_id: string; observation_refs: string[]; summary: Summary}[];
-    sources?: {ignored_partial_tail: boolean; session_id?: string; source_format?: string}[];
+    sources?: {ignored_partial_tail: boolean; session_id?: string; source_format?: string;
+      parent_session_id?: string}[];
   };
   versions: {
     handoffs: {status: VersionStatus; sender: Capture | null; receiver: Capture | null;
@@ -224,9 +227,12 @@ export const followUpChecks = new Map(
 export const linearSessions = new Set((record.sources ?? []).flatMap(source =>
   source.source_format && source.source_format !== "pi_session/v3" && source.session_id
     ? [source.session_id] : []));
+/** Transcripts saved by subagents, whose requests the root session's recorded total covers. */
+export const subagents = new Set((record.sources ?? []).flatMap(source =>
+  source.parent_session_id && source.session_id ? [source.session_id] : []));
 export const observations = new Map(record.observations.map(obs => [obs.ref, obs]));
 const writeTools = (session: string) => linearSessions.has(session)
-  ? ["Write", "Edit", "MultiEdit", "apply_patch", "write_file", "edit_file"] : ["write", "edit"];
+  ? ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch", "write_file", "edit_file"] : ["write", "edit"];
 const completion = run?.confirmation_checks?.audit;
 export const completionFindings: Finding[] = completion?.findings.map((finding, i) => ({
   ...finding,
@@ -342,7 +348,8 @@ export function findingsAt(ref: string) {
   return findingsByEvent.get(ref) ?? [];
 }
 export function checkCounts(entries: Observation[]) {
-  const executionErrors = entries.filter(obs => obs.failed).length;
+  const executionErrors = entries.filter(obs => obs.failed && !obs.tool_denial).length;
+  const denials = entries.filter(obs => obs.tool_denial).length;
   let failures = 0;
   let passes = 0;
   let rechecks = 0;
@@ -356,7 +363,7 @@ export function checkCounts(entries: Observation[]) {
       }
     }
   }
-  return {executionErrors, failures, passes, rechecks};
+  return {executionErrors, denials, failures, passes, rechecks};
 }
 export function workerHealth(id: string) {
   const trace = sessions.get(id);
@@ -364,7 +371,7 @@ export function workerHealth(id: string) {
   if (trace.some(obs => submissionAt.get(obs.ref)?.some(i => versions.submissions[i]?.status === "mismatch"))) {
     return {text: "Submitted version differs", style: "failed"};
   }
-  const {executionErrors, failures, passes, rechecks} = checkCounts(trace);
+  const {executionErrors, denials, failures, passes, rechecks} = checkCounts(trace);
   if (failures) return {text: failures + (failures === 1 ? " failed check" : " failed checks"), style: "failed"};
   if (linearSessions.has(id) && passes + rechecks > 0) {
     const total = passes + rechecks;
@@ -372,10 +379,33 @@ export function workerHealth(id: string) {
   }
   if (executionErrors) return {text: executionErrors + (executionErrors === 1 ? " execution error" : " execution errors"), style: "failed"};
   if (trace.some(obs => obs.monitor_outcome === "unavailable")) return {text: "Audit unavailable", style: "failed"};
+  if (denials) return {text: denials + (denials === 1 ? " denied action" : " denied actions")};
   if (trace.some(obs => obs.monitor_outcome === "no_matching_subject")) return {text: "Check missing"};
   if (rechecks) return {text: rechecks + (rechecks === 1 ? " passing recheck" : " passing rechecks"), style: "passed"};
   const results = trace.filter(obs => obs.kind === "tool_result").length;
   return {text: results + (results === 1 ? " tool result" : " tool results")};
+}
+
+/** Claude Code shell results. Kestrel does not infer which files a command changed. */
+export function uncheckedCommands(id: string) {
+  const claude = record.sources?.some(source =>
+    source.session_id === id && source.source_format === "claude_jsonl/v1");
+  return claude ? (sessions.get(id) ?? []).filter(obs =>
+    obs.kind === "tool_result" && obs.tool_name === "Bash" && !obs.tool_denial).length : 0;
+}
+
+/** Rows for the session's own recorded total, with unreadable values stated. */
+export function sessionTotals(id: string): [string, string][] {
+  if (subagents.has(id)) return [["Session cost at list prices", "Included in the parent session total"]];
+  const total = (sessions.get(id) ?? []).find(obs => obs.kind === "session_usage")?.usage;
+  if (!total) return linearSessions.has(id) && summaries.get(id)!.assistant_messages > 0
+    ? [["Session cost at list prices", "Not recorded in this transcript"]] : [];
+  const unavailable = "Unavailable (unrecognized record format)";
+  return [
+    ["Session tokens", total.tokens.total?.toLocaleString() ?? unavailable],
+    ["Session cost at list prices", total.cost?.amount != null ?
+      total.cost.currency + " " + total.cost.amount.toFixed(4) : unavailable],
+  ];
 }
 
 function nativeMessage(obs: Observation): Message | undefined {
@@ -626,7 +656,8 @@ export function foldSteps(steps: Step[], keep: ReadonlySet<string>, unfolded: Re
 }
 
 export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded: ReadonlySet<string>}): Step[] {
-  const entries = sessions.get(id) ?? [];
+  // Session totals describe the whole trace and belong in its usage panel.
+  const entries = (sessions.get(id) ?? []).filter(obs => obs.kind !== "session_usage");
   const visible = entries.filter(obs => obs.kind === "tool_result" || obs.failed ||
     obs.kind === "protocol_draft_requested" ||
     (obs.kind === "verification" && !toolTargets.has(obs.ref)));
@@ -654,12 +685,12 @@ export function runNodes(id: string, fold?: {keep: ReadonlySet<string>; unfolded
     const path = audit?.audit?.changed_path || actionPath(obs) || "";
     const command = bashCommand(obs)?.split("\n", 1)[0]?.replace(/^\/bin\/(?:ba|z)?sh -lc ['"]?/, "");
     const text = revised ? "Submitted version differs" :
-      check ? checkStatus(check) : obs.failed ? "Execution error" : monitor;
+      check ? checkStatus(check) : obs.tool_denial ? "Permission denied" : obs.failed ? "Execution error" : monitor;
     return {
       key: obs.id, parent, ref: revised ? obs.ref : check?.ref || (monitor ? audit.ref : obs.ref),
       source: obs.ref, title: [obsLabel(obs), command?.slice(0, 90) || path.split("/").at(-1)]
         .filter(Boolean).join(" "),
-      detail: text, style: revised ? "failed" : check?.status || (obs.failed || audit.monitor_outcome === "unavailable" ? "failed" : ""),
+      detail: text, style: revised ? "failed" : check?.status || ((obs.failed && !obs.tool_denial) || audit.monitor_outcome === "unavailable" ? "failed" : ""),
     };
   });
   if (!fold) return steps;

@@ -49,6 +49,8 @@ def local_stores() -> list[Store]:
         Store("Codex", codex / "sessions", "**/rollout-*.jsonl", read_codex_session),
         Store("Codex", codex / "archived_sessions", "**/rollout-*.jsonl", read_codex_session),
         Store("Claude Code", claude / "projects", "*/*.jsonl", read_claude_session),
+        Store("Claude Code", claude / "projects", "*/*/subagents/agent-*.jsonl",
+              read_claude_session),
         Store("Pi", pi, "**/*.jsonl", read_pi_session),
         Store("Gemini CLI", gemini_config() / "tmp", "*/chats/session-*.jsonl",
               lambda path: read_gemini_sessions([path], separate=True)),
@@ -72,7 +74,9 @@ class Captured:
 def _fingerprint(path: Path) -> tuple:
     metadata = path.stat()
     info = [(metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)]
-    sidecars = [path.with_suffix(".kestrel"), Path(str(path) + "-wal")]
+    sidecars = [
+        path.with_suffix(".kestrel"), path.with_suffix(".meta.json"), Path(str(path) + "-wal"),
+    ]
     if path.name == "transcript_full.jsonl":
         canonical = path.with_name("transcript.kestrel")
         if canonical not in sidecars:
@@ -234,14 +238,16 @@ def refresh(
     selected = []
     for (harness, _, _), session in by_content.items():
         selected.append(session)
-        overview[harness]["sessions"] += 1
+        overview[harness]["sessions"] += session.parent_session_id is None
         overview[harness]["observations"] += len(session.observations)
     for harness, session in passthrough:
         selected.append(session)
-        overview[harness]["sessions"] += 1
+        overview[harness]["sessions"] += session.parent_session_id is None
         overview[harness]["observations"] += len(session.observations)
-    selected.sort(key=lambda item: item.observations[-1].recorded_at or ""
-                  if item.observations else "", reverse=True)
+    # Cumulative usage records close a transcript without a timestamp of their own.
+    selected.sort(key=lambda item: next(
+        (obs.recorded_at for obs in reversed(item.observations) if obs.kind != "session_usage"), "",
+    ) or "", reverse=True)
     return selected, {"stores": list(overview.values()), "unavailable": unavailable}, captured
 
 
@@ -283,7 +289,8 @@ def watch_sessions(
                         replace_snapshot=True,
                     )
                     atomic_write_text(out / "capture.json", json.dumps(snapshot, indent=2) + "\n")
-                    typer.echo(f"{len(sessions)} saved sessions. Dashboard {out / 'review.html'}")
+                    count = sum(row["sessions"] for row in status["stores"])
+                    typer.echo(f"{count} saved sessions. Dashboard {out / 'review.html'}")
                 cached = updated
                 if once:
                     break
