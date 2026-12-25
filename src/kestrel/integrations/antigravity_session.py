@@ -17,6 +17,12 @@ from uuid import UUID
 from pydantic import Field
 
 from kestrel.integrations.advice import advisory_text
+from kestrel.integrations.antigravity_handoff import (
+    HANDOFF_SCHEMA,
+    HandoffReceipt,
+    pending_handoff_steps,
+    stop_handoff_hook,
+)
 from kestrel.integrations.tool_details import exit_code, tool_command, tool_path
 from kestrel.models.common import StrictModel
 from kestrel.models.observation import Observation, ObservedSession, RecordedAdvisory, RecordRef
@@ -208,8 +214,22 @@ def _hook(
     receipts: Path | None,
     phase: str,
     advise: bool,
+    *,
+    handoff_sha256: str | None = None,
 ):
     from kestrel.verification.run import check_approval, project_version
+
+    if phase == "stop":
+        if handoff_sha256 is None:
+            return {}
+        return stop_handoff_hook(
+            event,
+            project,
+            handoff_sha256,
+            approval,
+            receipts_override=receipts,
+            advisory=advise,
+        )
 
     root = project.parent
     if project.resolve() != project:
@@ -226,19 +246,23 @@ def _hook(
             return {}
     elif receipts.resolve() != receipts or receipts.is_relative_to(root) or not receipts.is_dir():
         return {}
-    if approval is not None:
-        plan, version = project_version(project)
-        check_approval(approval, project, version)
-    else:
-        plan = Project.model_validate_json(project.read_bytes())
-        _, version = project_version(project)
     if phase == "pre-invocation":
         if event.get("hookEventName") != "PreInvocation":
             return {}
         end = event.get("initialNumSteps")
         if type(end) is not int:
             return {}
-        steps = []
+        steps: list[dict] = []
+        if handoff_sha256 is not None:
+            steps.extend(pending_handoff_steps(receipts, conversation, advisory=advise))
+        if not advise and handoff_sha256 is not None:
+            return {"injectSteps": steps} if steps else {}
+        if approval is not None:
+            plan, version = project_version(project)
+            check_approval(approval, project, version)
+        else:
+            plan = Project.model_validate_json(project.read_bytes())
+            _, version = project_version(project)
         for path in sorted(receipts.glob(f"{conversation}-*.json")):
             item = Receipt.model_validate_json(path.read_bytes())
             if (
@@ -262,6 +286,12 @@ def _hook(
                 }
             )
         return {"injectSteps": steps} if steps else {}
+    if approval is not None:
+        plan, version = project_version(project)
+        check_approval(approval, project, version)
+    else:
+        plan = Project.model_validate_json(project.read_bytes())
+        _, version = project_version(project)
     if event.get("hookEventName") != "PostToolUse" or event.get("error"):
         return {}
     call = event.get("toolCall")
@@ -367,7 +397,8 @@ def read_antigravity_session(path: Path) -> ObservedSession:
     if folder.name == "logs" and folder.parent.name == ".system_generated":
         folder = folder.parent.parent
     conversation = _conversation(folder.name)
-    known = {}
+    known: dict[int, Receipt] = {}
+    handoffs: dict[str, tuple[HandoffReceipt, bool]] = {}
     for receipts in _receipt_dirs(path):
         if receipts.is_symlink():
             raise ValueError("Antigravity receipt directory cannot be a symlink.")
@@ -376,7 +407,19 @@ def read_antigravity_session(path: Path) -> ObservedSession:
         for file in sorted(receipts.glob("*.json")):
             if file.is_symlink():
                 raise ValueError("Antigravity receipt cannot be a symlink.")
-            item = Receipt.model_validate_json(file.read_bytes())
+            raw_bytes = file.read_bytes()
+            if file.name.startswith("handoff-") or json.loads(raw_bytes).get(
+                "schema_version"
+            ) == HANDOFF_SCHEMA:
+                handoff = HandoffReceipt.model_validate_json(raw_bytes)
+                if handoff.conversation != conversation:
+                    raise ValueError("Conflicting Antigravity handoff receipt.")
+                warned = file.with_suffix(".warned").is_file()
+                existing = handoffs.get(handoff.fingerprint)
+                if existing is None or (warned and not existing[1]):
+                    handoffs[handoff.fingerprint] = (handoff, warned)
+                continue
+            item = Receipt.model_validate_json(raw_bytes)
             if item.conversation != conversation or item.step in known:
                 raise ValueError("Conflicting Antigravity audit receipt.")
             known[item.step] = item
@@ -387,6 +430,8 @@ def read_antigravity_session(path: Path) -> ObservedSession:
     observations = []
     count = 0
     tail = False
+    last_ref: RecordRef | None = None
+    last_stamp: str | None = None
     calls: list[dict] = []
     results: list[Observation] = []
     audit_obs: dict[int, tuple[Observation, Observation, str | None]] = {}
@@ -406,6 +451,8 @@ def read_antigravity_session(path: Path) -> ObservedSession:
             seen[step] = occurrence
             stamp = _text(row.get("created_at"))
             ref = RecordRef(line=line, sha256=hashlib.sha256(raw).hexdigest())
+            last_ref = ref
+            last_stamp = stamp
             identity = f"step:{step}" if occurrence == 1 else f"step:{step}:line:{line}"
             kind = row.get("type")
             content = _text(row.get("content"))
@@ -495,8 +542,42 @@ def read_antigravity_session(path: Path) -> ObservedSession:
         match = delivered.get(expected.strip()) if expected else None
         if match and match.record.line > obs.record.line:
             obs.advisory = match
-    if not count:
+    if not count or last_ref is None:
         raise ValueError("Expected a nonempty Antigravity transcript.")
+    for handoff, warned in sorted(
+        handoffs.values(), key=lambda pair: (pair[0].recorded_at, pair[0].fingerprint)
+    ):
+        if handoff.verification_state == "incomplete" or handoff.audit is None:
+            outcome: Literal["checked", "no_matching_subject", "unavailable"] = "unavailable"
+            reason = handoff.incomplete_reason or "audit_unavailable"
+        elif not handoff.audit.findings:
+            outcome = "no_matching_subject"
+            reason = None
+        else:
+            outcome = "checked"
+            reason = (
+                "in_session_warning_undelivered"
+                if handoff.warning and handoff.delivery == "pending_user_markdown" and not warned
+                else None
+            )
+        advisory_match = (
+            delivered.get(handoff.advice.strip()) if handoff.advice else None
+        )
+        observations.append(
+            Observation(
+                id=f"handoff:{handoff.fingerprint[:16]}",
+                parent_id=None,
+                record=last_ref,
+                kind="verification",
+                origin="kestrel_reported",
+                recorded_at=handoff.recorded_at or last_stamp,
+                tool_name="handoff_audit",
+                audit=handoff.audit,
+                advisory=advisory_match,
+                monitor_outcome=outcome,
+                monitor_reason=reason,
+            )
+        )
     return ObservedSession(
         source_format=SOURCE_FORMAT,
         session_id=conversation,
@@ -513,8 +594,9 @@ def main():
     parser.add_argument("--project", required=True, type=Path)
     parser.add_argument("--approval", type=Path, default=None)
     parser.add_argument("--receipts", type=Path, default=None)
-    parser.add_argument("--event", choices=("post-tool", "pre-invocation"), required=True)
+    parser.add_argument("--event", choices=("post-tool", "pre-invocation", "stop"), required=True)
     parser.add_argument("--advisory", action="store_true")
+    parser.add_argument("--handoff-sha256", default=None)
     options = parser.parse_args()
     try:
         raw = sys.stdin.buffer.read(1_048_577)
@@ -529,6 +611,7 @@ def main():
                 options.receipts,
                 options.event,
                 options.advisory,
+                handoff_sha256=options.handoff_sha256,
             )
             if isinstance(event, dict)
             else {}

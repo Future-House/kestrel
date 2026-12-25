@@ -231,6 +231,54 @@ Claude Code dispatches the hook. An independent `kestrel audit` at the point
 that consumes the artifact can verify the data even if the session is interrupted
 or the hook never runs.
 
+### Verify Antigravity handoffs
+
+In a trusted project with declared `outputs` backed by built-in verifiers, opt in
+to project-scoped Antigravity handoff audits with:
+
+```sh
+kestrel init --agent antigravity --project --handoff
+kestrel init --agent antigravity --project --handoff --apply
+```
+
+Add `--approval APPROVAL` to require an external operator approval receipt, and
+add `--advisory` only to opt in separately to model-facing advice. `kestrel init`
+adds sealed `Stop` and `PreInvocation` handlers under `kestrel-verification` in
+`.agents/hooks.json` alongside the existing `PostToolUse` native write/edit
+watcher while preserving unrelated user hooks. `kestrel status --agent antigravity`
+reports both the live hook and handoff audit state, and
+`kestrel uninstall --agent antigravity --apply` removes only the unmodified
+`kestrel-verification` entry.
+
+Antigravity App (`~/.gemini/antigravity/brain/`) and Antigravity CLI
+(`~/.gemini/antigravity-cli/brain/`) both dispatch `.agents/hooks.json` `Stop` at
+turn completion. The managed `Stop` hook audits all declared outputs, including
+files over 1 MiB produced by Bash or child processes, writes a standalone `Audit`
+JSON under `~/.local/state/kestrel/antigravity-handoffs` (or `$XDG_STATE_HOME`),
+binds a `HandoffReceipt` in `transcript.kestrel/` beside the native transcript,
+and returns `{}` so it never forces continuation or sends advice to the model.
+Because Antigravity `Stop` cannot render a passive inline warning on its own,
+Kestrel records a deduplicated notification in `notifications.jsonl` under the
+handoffs state directory and delivers an inline user-only warning
+(`metadata.user_markdown` with empty `systemMessage`) on the next `PreInvocation`
+turn. If `PreInvocation` never runs, or if the manifest changed, approval fails,
+or local transcript binding is unavailable, `read_antigravity_session()` exposes
+an explicit incomplete-verification or undelivered-warning state. Open standalone
+receipts or transcripts with the existing review UI:
+
+```sh
+kestrel run review review.html --antigravity-session /path/to/transcript.jsonl \
+  --follow-up /path/to/handoff-audit.json
+```
+
+When a surface cannot run `Stop` or establish local completion, run the
+operator-side completion audit directly:
+
+```sh
+python -m kestrel.integrations.antigravity_handoff --project kestrel.verify.json \
+  --transcript /path/to/transcript.jsonl
+```
+
 ## Monitor Gemini CLI writes
 
 Gemini CLI 0.72.0 can run the advisory command from a trusted project. Live recording requires advisory mode because the receipt is linked through a marker sent to the model. With no explicit `--mode advisory`, the updated command does not run Gemini audits. For non-steering use, remove any old Gemini hook and use session import with `kestrel audit`. From the project directory, preview with `kestrel init --agent gemini --project --advisory` and repeat with `--apply`. Kestrel adds one sealed entry to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving other settings and hooks. `kestrel status --agent gemini` reports it, and `kestrel uninstall --agent gemini --apply` removes only the unmodified managed entry. Kestrel refuses to rewrite a settings file that is not plain JSON, such as one with comments. To configure it manually instead, add a `write_file` matcher to `hooks.AfterTool` in the project's `.gemini/settings.json`, preserving existing entries. Replace `/absolute/path/to/venv/bin/python` with the interpreter containing Kestrel and use the approved manifest's resolved absolute path. Quote paths with spaces for the shell that runs the hook.

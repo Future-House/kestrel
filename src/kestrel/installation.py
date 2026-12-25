@@ -293,7 +293,7 @@ def _managed_hook(hooks: dict, target: Path, marker: str) -> tuple[str, int] | N
     return owned
 
 
-def _handoff_group(manifest: Path, approval: Path | None) -> dict:
+def _validate_handoff_manifest(manifest: Path) -> bytes:
     from kestrel.verification import Project
     from kestrel.verification.builtins import BUILTINS
 
@@ -307,6 +307,11 @@ def _handoff_group(manifest: Path, approval: Path | None) -> dict:
     if unknown := verifier_ids - BUILTINS.keys():
         names = ", ".join(sorted(unknown))
         raise ValueError(f"Handoff verification has unknown verifiers: {names}.")
+    return data
+
+
+def _handoff_group(manifest: Path, approval: Path | None) -> dict:
+    data = _validate_handoff_manifest(manifest)
     command = shlex.join([
         sys.executable, "-m", "kestrel.integrations.command_hooks",
         "--harness", "claude-code", "--project", str(manifest),
@@ -494,6 +499,7 @@ def _opencode_settings(action: str, manifest: Path, *, apply: bool = False) -> N
 
 
 _ANTIGRAVITY_MARKER = " # kestrel-managed-antigravity-v1 sha256="
+_ANTIGRAVITY_HANDOFF_MARKER = " # kestrel-managed-antigravity-handoff-v1 sha256="
 _ANTIGRAVITY_KEY = "kestrel-verification"
 
 
@@ -503,7 +509,12 @@ def _sealed_handler(handler: dict, marker: str = _ANTIGRAVITY_MARKER) -> dict:
 
 
 def _antigravity_command(
-    manifest: Path, event: str, *, advisory: bool = False, approval: Path | None = None
+    manifest: Path,
+    event: str,
+    *,
+    advisory: bool = False,
+    approval: Path | None = None,
+    handoff_sha256: str | None = None,
 ) -> str:
     return shlex.join(
         [
@@ -516,12 +527,17 @@ def _antigravity_command(
             event,
             *(["--advisory"] if advisory else []),
             *(["--approval", str(approval)] if approval is not None else []),
+            *(["--handoff-sha256", handoff_sha256] if handoff_sha256 is not None else []),
         ]
     )
 
 
 def _antigravity_definition(
-    manifest: Path, *, advisory: bool = False, approval: Path | None = None
+    manifest: Path,
+    *,
+    advisory: bool = False,
+    approval: Path | None = None,
+    handoff_sha256: str | None = None,
 ) -> dict:
     post_group = _sealed_group(
         {
@@ -539,26 +555,60 @@ def _antigravity_definition(
         _ANTIGRAVITY_MARKER,
     )
     definition: dict = {"PostToolUse": [post_group]}
-    if advisory:
+    if advisory or handoff_sha256 is not None:
         definition["PreInvocation"] = [
             _sealed_handler(
                 {
                     "type": "command",
                     "command": _antigravity_command(
-                        manifest, "pre-invocation", advisory=True, approval=approval
+                        manifest,
+                        "pre-invocation",
+                        advisory=advisory,
+                        approval=approval,
+                        handoff_sha256=handoff_sha256,
                     ),
                     "timeout": 15,
                 },
                 _ANTIGRAVITY_MARKER,
             )
         ]
+    if handoff_sha256 is not None:
+        definition["Stop"] = [
+            _sealed_handler(
+                {
+                    "type": "command",
+                    "command": _antigravity_command(
+                        manifest,
+                        "stop",
+                        advisory=advisory,
+                        approval=approval,
+                        handoff_sha256=handoff_sha256,
+                    ),
+                    "timeout": 30,
+                },
+                _ANTIGRAVITY_HANDOFF_MARKER,
+            )
+        ]
     return definition
 
 
-def _verify_antigravity_entry(entry: object, target: Path) -> Path | None:
+def _verify_sealed_flat_handler(handlers: object, target: Path, marker: str) -> list[str]:
+    if not isinstance(handlers, list) or len(handlers) != 1 or not isinstance(handlers[0], dict):
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    handler = handlers[0]
+    cmd = handler.get("command")
+    if not isinstance(cmd, str) or marker not in cmd:
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    original, _, _ = cmd.rpartition(marker)
+    if handler != _sealed_handler({**handler, "command": original}, marker):
+        raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
+    return shlex.split(original)
+
+
+def _verify_antigravity_entry(entry: object, target: Path) -> tuple[Path | None, bool]:
     if not isinstance(entry, dict):
         raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
-    unknown_keys = set(entry) - {"PostToolUse", "PreInvocation"}
+    unknown_keys = set(entry) - {"PostToolUse", "PreInvocation", "Stop"}
     if unknown_keys or "PostToolUse" not in entry:
         raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
     post = entry["PostToolUse"]
@@ -575,17 +625,12 @@ def _verify_antigravity_entry(entry: object, target: Path) -> Path | None:
         if idx + 1 < len(arguments):
             approval = Path(arguments[idx + 1])
     if "PreInvocation" in entry:
-        pre = entry["PreInvocation"]
-        if not isinstance(pre, list) or len(pre) != 1 or not isinstance(pre[0], dict):
-            raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
-        handler = pre[0]
-        pre_cmd = handler.get("command")
-        if not isinstance(pre_cmd, str) or _ANTIGRAVITY_MARKER not in pre_cmd:
-            raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
-        original, _, _ = pre_cmd.rpartition(_ANTIGRAVITY_MARKER)
-        if handler != _sealed_handler({**handler, "command": original}, _ANTIGRAVITY_MARKER):
-            raise ValueError(f"Modified or unmanaged Antigravity hook at {target}.")
-    return approval
+        _verify_sealed_flat_handler(entry["PreInvocation"], target, _ANTIGRAVITY_MARKER)
+    has_handoff = False
+    if "Stop" in entry:
+        _verify_sealed_flat_handler(entry["Stop"], target, _ANTIGRAVITY_HANDOFF_MARKER)
+        has_handoff = True
+    return approval, has_handoff
 
 
 def _antigravity_settings(
@@ -595,12 +640,13 @@ def _antigravity_settings(
     apply: bool = False,
     advisory: bool = False,
     approval: Path | None = None,
+    handoff: bool = False,
 ) -> None:
     target = manifest.parent / ".agents/hooks.json"
     before, settings = _read_settings(target)
     current = settings.get(_ANTIGRAVITY_KEY)
-    existing_approval = (
-        _verify_antigravity_entry(current, target) if current is not None else None
+    existing_approval, has_handoff = (
+        _verify_antigravity_entry(current, target) if current is not None else (None, False)
     )
     if current is not None and approval is None:
         approval = existing_approval
@@ -610,18 +656,53 @@ def _antigravity_settings(
         approval = external_path(approval, manifest)
         _, version = project_version(manifest)
         check_approval(approval, manifest, version)
-    desired = _antigravity_definition(manifest, advisory=advisory, approval=approval)
+    effective_handoff = handoff or has_handoff
+    handoff_sha256: str | None = None
+    if action != "remove" and effective_handoff:
+        if action == "status":
+            try:
+                handoff_sha256 = hashlib.sha256(_validate_handoff_manifest(manifest)).hexdigest()
+            except (OSError, ValueError):
+                handoff_sha256 = None
+        else:
+            handoff_sha256 = hashlib.sha256(_validate_handoff_manifest(manifest)).hexdigest()
+    desired = _antigravity_definition(
+        manifest, advisory=advisory, approval=approval, handoff_sha256=handoff_sha256
+    )
     unchanged = current == desired
     if action == "status":
+        record_def = _antigravity_definition(
+            manifest,
+            advisory=False,
+            approval=approval,
+            handoff_sha256=handoff_sha256 if has_handoff else None,
+        )
+        advisory_def = _antigravity_definition(
+            manifest,
+            advisory=True,
+            approval=approval,
+            handoff_sha256=handoff_sha256 if has_handoff else None,
+        )
         if current is None:
             state = "not installed"
-        elif current == _antigravity_definition(manifest, advisory=False, approval=approval):
+        elif current == record_def:
             state = "up to date (record-only live audit)"
-        elif current == _antigravity_definition(manifest, advisory=True, approval=approval):
+        elif current == advisory_def:
+            state = "up to date (model-facing advice enabled)"
+        elif current["PostToolUse"] == record_def["PostToolUse"]:
+            state = "up to date (record-only live audit)"
+        elif current["PostToolUse"] == advisory_def["PostToolUse"]:
             state = "up to date (model-facing advice enabled)"
         else:
             state = "update available; existing hook may send advice until updated and restarted"
         typer.echo(f"Antigravity hook: {state} ({target})")
+        if has_handoff:
+            handoff_up_to_date = handoff_sha256 is not None and current in (
+                record_def,
+                advisory_def,
+            )
+            handoff_state = "up to date" if handoff_up_to_date else "update available"
+            typer.echo(f"Antigravity handoff audit: {handoff_state} ({target})")
         return
     if action == "remove" and current is None:
         typer.echo(f"Antigravity hook is not installed: {target}")
@@ -635,6 +716,8 @@ def _antigravity_settings(
     else:
         verb = "Update" if current is not None else "Install"
         settings[_ANTIGRAVITY_KEY] = desired
+        if effective_handoff:
+            typer.echo(f"Authorize Antigravity handoff audits for {manifest}.")
         mode = (
             "model-facing advice enabled" if advisory else "record-only; no model-facing advice"
         )
@@ -684,6 +767,7 @@ def _manage_project_adapter(agent: Agent, action: str, manifest: Path, **options
             apply=options.get("apply", False),
             advisory=options.get("advisory", False),
             approval=options.get("approval"),
+            handoff=options.get("handoff", False),
         )
     else:
         _hook_settings(agent.value, action, manifest, **options)
@@ -705,15 +789,21 @@ def init(
     ] = False,
     commit_trailers: TrailersOption = False,
     handoff: Annotated[
-        bool, typer.Option(help="Audit declared outputs when a Claude Code turn ends.")
+        bool,
+        typer.Option(help="Audit declared outputs when a Claude Code or Antigravity turn ends."),
     ] = False,
     approval: Annotated[
         Path | None, typer.Option(help="Require a matching external approval for Claude audits.")
     ] = None,
 ) -> None:
     """Preview or install the selected agent's adapter."""
-    if handoff and (agent != Agent.claude or not project or draft_protocol or commit_trailers):
-        _abort(ValueError("--handoff requires Claude Code project auditing."))
+    if handoff and (
+        agent not in {Agent.claude, Agent.antigravity}
+        or not project
+        or draft_protocol
+        or commit_trailers
+    ):
+        _abort(ValueError("--handoff requires Claude Code or Antigravity project auditing."))
     if approval is not None and (
         agent not in {Agent.claude, Agent.antigravity} or not project or draft_protocol
     ):

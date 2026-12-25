@@ -80,7 +80,11 @@ def _fingerprint(path: Path) -> tuple:
     for sidecar in sidecars:
         if sidecar.is_symlink():
             continue
-        files = sidecar.glob("*.json") if sidecar.is_dir() else [sidecar]
+        files = (
+            [*sidecar.glob("*.json"), *sidecar.glob("*.warned")]
+            if sidecar.is_dir()
+            else [sidecar]
+        )
         for file in sorted(files):
             if file.is_symlink():
                 continue
