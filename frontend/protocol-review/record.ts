@@ -320,6 +320,7 @@ export function workerName(id: string) {
   return "Worker " + (peers.indexOf(id) + 1);
 }
 export function obsLabel(obs: Observation) {
+  if (obs.kind === "verification" && obs.id.startsWith("handoff:")) return "Codex handoff audit";
   if (obs.kind === "model_reroute") return "Observed model fallback";
   if (obs.model_telemetry?.explicit_refusal) return "Provider refusal";
   if (obs.model_telemetry?.truncated) return "Truncated response";
@@ -330,7 +331,9 @@ export function obsLabel(obs: Observation) {
   return statusName(action || obs.kind);
 }
 export function monitorLabel(obs: Observation) {
-  if (obs.monitor_outcome === "unavailable") return "Audit unavailable";
+  if (obs.monitor_outcome === "unavailable") {
+    return obs.monitor_reason?.startsWith("codex_handoff_") ? "Verification incomplete" : "Audit unavailable";
+  }
   if (obs.monitor_outcome === "no_matching_subject") {
     if (obs.monitor_reason === "path_undeclared") return "No check configured";
     if (obs.monitor_reason === "no_applicable_check") return "No applicable check";

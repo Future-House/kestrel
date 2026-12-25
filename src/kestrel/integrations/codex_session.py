@@ -21,9 +21,11 @@ from kestrel.models.usage import Completeness, TokenCounts, UsageScope, UsageSna
 from kestrel.verification import Audit
 
 SOURCE_FORMAT = "codex_rollout/v1"
-_AUDIT_VERSIONS = {"0.176.0-alpha.11", "0.178.0-alpha.5", "0.179.0-alpha.5.1", "0.179.0"}
 _DESKTOP_180 = "0.180.0-alpha.5.1"
-_VERSIONS = {"0.174.0", _DESKTOP_180, *_AUDIT_VERSIONS}
+_AUDIT_VERSIONS = {
+    "0.176.0-alpha.11", "0.178.0-alpha.5", "0.179.0-alpha.5.1", "0.179.0", _DESKTOP_180,
+}
+_VERSIONS = {"0.174.0", *_AUDIT_VERSIONS}
 _PATCH_HEADER = re.compile(r"\*\*\* (Add|Update) File: ([a-zA-Z0-9_][a-zA-Z0-9_.-]*)")
 _COUNTERS = {
     "input": "input_tokens",
@@ -255,6 +257,8 @@ def read_codex_session(path: Path) -> ObservedSession:
                 ):
                     raise ValueError("expected a supported Codex paginated rollout header")
                 read_receipts = strict_identity and version in _AUDIT_VERSIONS
+                header_sha256 = hashlib.sha256(raw).hexdigest()
+                session_ids = {session_id, payload["session_id"]}
                 has_parent = (
                     not strict_identity
                     or payload.get("forked_from_id") is not None
@@ -269,6 +273,20 @@ def read_codex_session(path: Path) -> ObservedSession:
                 turn, model = _text(payload.get("turn_id")), _text(payload.get("model"))
                 if turn and model:
                     requested[turn] = (model, ref)
+            elif (
+                version == _DESKTOP_180 and kind == "event_msg"
+                and payload.get("type") == "task_complete"
+                and (turn := _text(payload.get("turn_id")))
+                and payload.get("root_turn_id") == turn
+            ):
+                from kestrel.integrations.codex_handoff import review_handoff
+
+                check = review_handoff(
+                    path.resolve(), session_ids=session_ids, header_sha256=header_sha256,
+                    turn=turn, workspace=workspace, record=ref, timestamp=timestamp,
+                )
+                if check is not None:
+                    observations.append(check)
             elif kind == "event_msg" and payload.get("type") == "model_reroute":
                 before, after = _text(payload.get("from_model")), _text(payload.get("to_model"))
                 if before and after:
