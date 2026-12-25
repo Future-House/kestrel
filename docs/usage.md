@@ -77,6 +77,29 @@ location. If the selected assertion is absent, the requirement is
 The researcher or observer still selects the correct evidence and independently
 validates how the table was calculated when necessary.
 
+## Verify a large dataset handoff
+
+Use `StreamingVerifier` for checks that read large inputs incrementally. The
+operator supplies custom verifiers through the existing trusted registry
+option. The manifest names the verifier and supplies its evidence paths.
+
+```sh
+kestrel audit /path/to/kestrel.verify.json
+```
+
+The built-in `fluorescence_sft_handoff/v1` compares the `reference` CSV with a
+`delivered` training JSONL. See
+[the sequence handoff contract](../examples/scientific_verification#sequence-handoff)
+for the required schema.
+
+Kestrel captures streaming evidence into private temporary snapshots, records a
+SHA-256 fingerprint while copying each input, and gives the checks read-only
+streams over those snapshots. The same capture backs checks that share an
+evidence path. Streaming captures allow up to 256 MiB per file and 512 MiB per
+audit. Files that exceed either budget, or change during capture, are reported
+as unavailable. Existing byte-based checks still have their 1 MiB limit.
+`artifact_identity/v1` streams the file it fingerprints.
+
 ## Check a tabular handoff
 
 Run the following commands from the Kestrel checkout to check the local Python stage at handoff.
@@ -178,6 +201,35 @@ From the project directory that contains `kestrel.verify.json`, preview with `ke
 The managed `PostToolUse` hook matches `Write`, `Edit`, and `MultiEdit`. Claude Code stores successful audit output in its transcript, where Kestrel links it to the native tool result. Advisory mode additionally returns `additionalContext`. Record-only and advisory CLI behavior were exercised with Claude Code 2.1.321 and a local scripted endpoint. Prior Claude Agent ACP validation used advisory mode, version 0.114.0 with the Claude Code 2.1.333 backend and no client filesystem capabilities.
 
 `kestrel status --agent claude-code` reports the managed hook. Repeat `kestrel init --agent claude-code --project` to preview migrating a legacy installation or updating the Python path. Applying without `--advisory` selects record-only mode. Restart Claude Code afterward; an older process or interpreter may still send advice until replaced. Run `kestrel uninstall --agent claude-code` to preview removal and repeat with `--apply` to remove only the unmodified managed hook. A changed managed entry is left in place for manual review.
+
+### Verify Claude Code handoffs
+
+In a trusted project, declare the handoff files in `outputs` and use each output
+as evidence for a built-in verifier. Opt in with:
+
+```sh
+kestrel init --agent claude-code --project --handoff
+kestrel init --agent claude-code --project --handoff --apply
+```
+
+Start a fresh Claude Code session. The managed `Stop` hook audits the pinned
+manifest at turn completion, including files written by scripts through Bash.
+It saves an audit receipt in Kestrel's user state directory and reports failed
+or incomplete checks as a warning to the user. It runs without model-facing
+advice and does not block Claude Code. Reapply the setup after an intentional
+manifest change. The normal project uninstall removes both managed hooks.
+
+On macOS and Linux the default receipt location is
+`~/.local/state/kestrel/claude-handoffs`. If `XDG_STATE_HOME` is set, Kestrel
+uses that base directory. Open an audit using the existing review UI:
+
+```sh
+kestrel run review review.html --follow-up /path/to/handoff-receipt.json
+```
+
+Claude Code dispatches the hook. An independent `kestrel audit` at the point
+that consumes the artifact can verify the data even if the session is interrupted
+or the hook never runs.
 
 ## Monitor Gemini CLI writes
 
