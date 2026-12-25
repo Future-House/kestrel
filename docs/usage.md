@@ -410,7 +410,7 @@ Claude keeps one resource row per saved assistant response, preferring the most 
 
 ### Codex local patch audits and rollout import
 
-With Codex `0.176.0-alpha.11`, Kestrel can audit a successful native `apply_patch` that adds or updates one file in the study root. The hook requires an explicit local target and a matching completed `FileChange` in the active paginated rollout before opening the project manifest or evidence. It does not audit shell writes, nested paths, moves, deletions, patches to the manifest, or changes that resolve through a symlink.
+With Codex `0.176.0-alpha.11` or `0.180.0-alpha.5.1`, Kestrel can audit a successful native `apply_patch` that adds or updates one file in the study root. The hook requires an explicit local target and a matching completed `FileChange` in the active paginated rollout before opening the project manifest or evidence. It does not audit shell writes, nested paths, moves, deletions, patches to the manifest, or changes that resolve through a symlink.
 
 From the study root, preview with `kestrel init --agent codex --project` and repeat with `--apply`. Kestrel adds one sealed entry to `PostToolUse` in the project's `.codex/hooks.json`, preserving other entries; `kestrel status --agent codex` reports it and `kestrel uninstall --agent codex --apply` removes only the unmodified managed entry. Add `--advisory` only to intentionally enable model-facing advice. The installer writes the entry below with the current interpreter and manifest path. To configure it manually instead, add the following entry to `PostToolUse` in the trusted project's `.codex/hooks.json`, preserving existing entries. Replace `/abs/python` with the absolute path to the interpreter containing Kestrel and use the canonical absolute path to the approved manifest. Quote paths inside `command` if they contain spaces. Approve the project and this hook through Codex's normal trust controls. To remove the hook, remove only the entry you added.
 
@@ -443,6 +443,55 @@ kestrel report --codex --out .kestrel/exports/codex /path/to/rollout.jsonl
 ```
 
 The reader counts per-response `token_usage_record.usage`, not cumulative thread and turn snapshots. Assistant counts refer to captured provider responses. Tool provenance links saved calls and typed file-change and command completions; the raw rollout is not copied. A resumed rollout includes its appended records. Identical complete snapshots count once, and conflicting snapshots of one session are rejected. `usage` rejects combining a known fork with other sessions; `report` keeps separate summaries without loading parent history. Cost and billed spend are unavailable. `findings` reads private Kestrel receipts next to the rollout, linked to completed native writes. Keep the matching `rollout-*.kestrel/` directory under the same stem when moving or copying a rollout. A rollout without its receipts still supplies usage and tool provenance, but advisory text alone does not reconstruct findings.
+
+### Codex handoff verification
+
+In a local project with a reviewed `kestrel.verify.json`, declare the files that constitute the
+handoff in `outputs`. Each output must be evidence used by one of the manifest's verifiers.
+For fluorescence training exports, `artifact_identity/v1` can check the source bytes and
+`fluorescence_sft_handoff/v1` can compare all variant IDs, full sequences, and exact scores.
+Both verifiers stream large evidence within Kestrel's capture limits.
+
+```sh
+kestrel init --agent codex --project --handoff
+kestrel init --agent codex --project --handoff --apply
+kestrel status --agent codex
+```
+
+The preview displays the project registration. Applying it pins the manifest's exact bytes and
+installs project-local `UserPromptSubmit` and `Stop` hooks alongside the native patch hook.
+Start a fresh local Codex session and use [Codex's hook trust controls](https://developers.openai.com/codex/hooks)
+to approve the installed definitions. Add `--approval /path/outside/project/approval.json`
+when an independent `kestrel run approve` receipt is required. After reviewing a manifest change,
+repeat the explicit handoff setup and renew trust for any changed hooks. Uninstall with
+`kestrel uninstall --agent codex --apply` to remove Kestrel's unmodified managed hooks.
+The existing rollout and audit receipts remain available.
+
+At `Stop`, Kestrel checks the declared deliverables regardless of how they were created. The local
+sidecar records the Codex session and turn IDs, the pinned manifest and rollout header digests,
+the Stop payload digest, and the existing audit findings with input and output evidence digests.
+The saved Codex `task_complete` binds the receipt to a completed turn in the review. A successful
+`apply_patch` can additionally have its own audit linked to the native file-change result.
+
+A confirmed integrity violation produces a Codex hook warning. Missing evidence or a handoff
+that the hook could not record produces a verification-incomplete warning. Kestrel deduplicates
+identical warning requests within a session. `--handoff-advisory` is a separate opt-in that can
+continue Codex once with advice after a confirmed violation. `--advisory` still controls patch
+advice independently.
+
+Open the [existing Kestrel run review](#compare-claude-code-codex-and-antigravity-in-the-tree-dashboard)
+with the rollout and its matching `rollout-*.kestrel/` sidecar together:
+
+```sh
+kestrel run review review.html --codex-session /path/to/rollout.jsonl
+```
+
+If an expected turn has no usable Stop receipt, the review shows **Verification incomplete**.
+When neither hook runs, coverage is unknown. The review can confirm saved output evidence and
+turn provenance. Display of warnings depends on the Codex client. On the tested
+`0.180.0-alpha.5.1` build, the terminal UI rendered the warning, and the desktop app-server
+protocol exposed it in `hook/completed`. The noninteractive `codex exec` streams did not carry
+the warning text in the tested runs.
 
 ### OpenCode writes and saved sessions
 

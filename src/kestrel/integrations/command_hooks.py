@@ -298,13 +298,29 @@ def main() -> None:
     try:
         raw = sys.stdin.buffer.read(_MAX_INPUT + 1)
         if len(raw) > _MAX_INPUT:
+            if args.harness == "codex" and args.handoff_sha256 is not None:
+                print(json.dumps({
+                    "systemMessage": "Kestrel verification incomplete. Codex hook input exceeded "
+                    "the capture limit.",
+                }))
+                return
             raise ValueError("hook input exceeds limit")
         if args.handoff_sha256 is not None:
-            from kestrel.integrations.claude_handoff import handoff_hook
+            if args.project is None:
+                raise ValueError("A handoff check requires a registered project.")
+            if args.harness == "codex":
+                from kestrel.integrations.codex_handoff import handoff_hook
 
-            if args.harness != "claude-code" or args.project is None:
-                raise ValueError("A handoff check requires a Claude Code project.")
-            print(json.dumps(handoff_hook(raw, args.project, args.handoff_sha256, args.approval)))
+                response = handoff_hook(
+                    raw, args.project, args.handoff_sha256, args.approval, advisory=advisory,
+                )
+            elif args.harness == "claude-code":
+                from kestrel.integrations.claude_handoff import handoff_hook
+
+                response = handoff_hook(raw, args.project, args.handoff_sha256, args.approval)
+            else:
+                raise ValueError("Unsupported handoff harness.")
+            print(json.dumps(response))
             return
         if args.proposal_registry is not None:
             from kestrel.integrations.codex_proposals import dispatch

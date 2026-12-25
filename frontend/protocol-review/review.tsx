@@ -759,6 +759,8 @@ const monitorReasons: Record<string, string> = {
   audit_interrupted: "The audit process was interrupted or timed out.",
   audit_output_truncated: "The audit output exceeded the capture limit.",
   invalid_audit_record: "The audit returned an invalid record.",
+  codex_handoff_receipt_missing: "Kestrel could not link a usable handoff receipt to this completed turn.",
+  codex_handoff_evidence_missing: "At least one handoff check lacks readable evidence or a conclusive result.",
 };
 
 function monitorReason(obs: Observation) {
