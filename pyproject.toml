@@ -62,6 +62,8 @@ only-include = [
     "LICENSE",
     "pyproject.toml",
     "docs/usage.md",
+    "docs/trajectory-evaluation.md",
+    "docs/trajectory-study.md",
     "docs/pipelines.md",
     "examples/verification",
     "examples/protocol-review",
@@ -69,6 +71,7 @@ only-include = [
     "examples/model-comparison",
     "frontend/protocol-review",
 
+    "examples/trajectory_evaluation",
     "examples/scientific_verification",
     "examples/biology_revision",
     "examples/provenance",
