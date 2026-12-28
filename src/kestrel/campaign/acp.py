@@ -33,6 +33,7 @@ class _Client:
         self.live = False
         self.failure: Exception | None = None
         self.reply: list[str] = []
+        self.unsaved: list[str] = []
         self.tools: dict[str, dict[str, Any]] = {}
         self.usage: tuple[float | None, int | None] = (None, None)
 
@@ -62,6 +63,7 @@ class _Client:
         kind = update.session_update
         if kind == "agent_message_chunk" and update.content.type == "text":
             self.reply.append(update.content.text)
+            self.unsaved.append(update.content.text)
         elif kind in ("tool_call", "tool_call_update"):
             known = self.tools.setdefault(update.tool_call_id, {})
             changes = {
@@ -69,6 +71,7 @@ class _Client:
                 if (value := getattr(update, key)) is not None and value != known.get(key)
             }
             if changes:
+                self.save_text()
                 known.update(changes)
                 self.journal.event("tool_call", tool_call_id=update.tool_call_id, **known)
         elif kind == "usage_update":
@@ -81,6 +84,12 @@ class _Client:
             if usage != self.usage and usage != (None, None):
                 self.usage = usage
                 self.journal.usage(session_usd=usage[0], session_tokens=usage[1])
+
+    def save_text(self) -> None:
+        """Record what the agent said since its last action, so the log keeps their order."""
+        if text := "".join(self.unsaved).strip():
+            self.journal.event("message", text=text)
+        self.unsaved.clear()
 
     def on_connect(self, conn) -> None:
         pass
@@ -103,9 +112,11 @@ class _Session:
                 session_id=self.id, prompt=[TextContentBlock(type="text", text=text)]
             )
         except RequestError as error:
+            self._client.save_text()
             raise TurnRejected(str(error)) from error
         if self._client.failure is not None:
             raise self._client.failure
+        self._client.save_text()
         return Turn(response.stop_reason, "".join(self._client.reply))
 
     async def cancel(self) -> None:
@@ -183,7 +194,8 @@ async def acp_agent(
             raise Refused("The agent exited before it started a session.") from error
         info = hello.agent_info
         yield _Session(connection, client, session_id, {
-            "opened": opened, "protocol_version": hello.protocol_version,
+            "opened": opened, "can_resume": _resumes(hello) is not None,
+            "protocol_version": hello.protocol_version,
             "agent_name": info.name if info else None,
             "agent_version": info.version if info else None,
         })
@@ -195,16 +207,24 @@ async def acp_agent(
             await _stop(process)
 
 
+def _resumes(hello) -> str | None:
+    """How the agent says it can continue an earlier session."""
+    offered = hello.agent_capabilities
+    sessions = offered.session_capabilities if offered else None
+    if sessions and sessions.resume is not None:
+        return "resumed"
+    return "loaded" if offered and offered.load_session else None
+
+
 async def _open(connection, hello, attempt: dict[str, Any]) -> tuple[str, str]:
     cwd, previous = attempt["workspace"], attempt["resume_session"]
     if previous is None:
         return (await connection.new_session(cwd=cwd, mcp_servers=[])).session_id, "new"
-    offered = hello.agent_capabilities
-    sessions = offered.session_capabilities if offered else None
-    if sessions and sessions.resume is not None:
+    how = _resumes(hello)
+    if how == "resumed":
         await connection.resume_session(session_id=previous, cwd=cwd, mcp_servers=[])
-        return previous, "resumed"
-    if offered and offered.load_session:
+    elif how == "loaded":
         await connection.load_session(session_id=previous, cwd=cwd, mcp_servers=[])
-        return previous, "loaded"
-    raise Refused("This agent cannot resume sessions. Retry without resuming.")
+    else:
+        raise Refused("This agent cannot resume sessions. Retry without resuming.")
+    return previous, how

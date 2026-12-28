@@ -559,6 +559,97 @@ def test_two_controllers_cannot_run_the_same_task_or_workspace(lab):
             lab.run("c/main/b")
 
 
+def overlap(lab):
+    """The most attempts that were in progress at the same time."""
+    most = now = 0
+    for event in lab.store.events("c"):
+        now += {"running": 1, "ended": -1}.get(event["kind"], 0)
+        most = max(most, now)
+    return most
+
+
+def test_independent_tasks_run_at_once_and_a_dependent_task_waits(lab):
+    ready = lab.root / "ready"
+    lab.create(
+        *({"id": name, "prompt": f"meet {ready} 2\nwrite {name}.txt x", "outputs": [f"{name}.txt"]}
+          for name in ("a", "b")),
+        {"id": "join", "prompt": "write done.txt x", "depends_on": ["a", "b"]},
+        max_parallel=2, attempt_seconds=20,
+    )
+    assert asyncio.run(run_campaign(lab.store, "c", acp_agent))
+    assert overlap(lab) == 2
+    assert len(lab.lines("prompt")) == 3
+    kinds = [(e["subject"], e["kind"]) for e in lab.store.events("c")]
+    assert kinds.index(("c/main/join#1", "starting")) > max(
+        kinds.index((f"c/main/{name}#1", "ended")) for name in ("a", "b"))
+
+
+def test_a_run_never_exceeds_its_parallel_limit(lab):
+    lab.create(*({"id": name, "prompt": "pause 0.3"} for name in "abcd"), max_parallel=2)
+    assert asyncio.run(run_campaign(lab.store, "c", acp_agent))
+    assert overlap(lab) == 2
+
+
+def test_tasks_that_share_a_workspace_or_a_budget_take_turns(lab):
+    said = []
+    lab.create({"id": "a", "prompt": "pause 0.3\ncost 0.1", "reserve_usd": 1},
+               {"id": "b", "prompt": "cost 0.1", "reserve_usd": 1, "workspace": "a"},
+               {"id": "d", "prompt": "cost 0.1", "reserve_usd": 1},
+               {"id": "e", "prompt": "cost 0.1", "reserve_usd": 5},
+               max_parallel=4, max_usd=1.5)
+    assert not asyncio.run(run_campaign(lab.store, "c", acp_agent, lambda *r: said.append(r)))
+    assert overlap(lab) == 1
+    assert [(r[0], r[1]) for r in said if r[1] == "refused"] == [("c/main/e", "refused")]
+    assert lab.store.snapshot("c")["charged_usd"] == pytest.approx(0.3)
+
+
+def test_stopping_a_parallel_run_settles_every_attempt(lab):
+    lab.create(*({"id": name, "prompt": "wait"} for name in "ab"), max_parallel=2)
+
+    async def interrupt():
+        run = asyncio.create_task(run_campaign(lab.store, "c", acp_agent))
+        while len(lab.lines("prompt")) < 2:
+            await asyncio.sleep(0.02)
+        assert lab.store.is_running("c")
+        run.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await run
+
+    asyncio.run(asyncio.wait_for(interrupt(), 30))
+    assert [lab.task(name)["status"] for name in "ab"] == ["unknown", "unknown"]
+    assert not lab.store.is_running("c")
+
+
+def test_log_keeps_messages_and_actions_in_order(lab):
+    lab.create(draft("say first\ntool Search\nsay second"))
+    lab.run()
+    said = [e["data"].get("text") or e["data"].get("title") for e in lab.store.events("c")
+            if e["kind"] in ("message", "tool_call")]
+    assert said == ["first", "Search", "second"]
+    seq = lab.events("message")[0]["seq"]
+    assert next(e["seq"] for e in lab.store.events("c", after=seq)) > seq
+
+
+def test_a_message_corrects_a_held_task_in_the_same_session(lab):
+    lab.create(gated(lab, BAD), features=["resume"])
+    lab.run()
+    assert lab.events("session")[0]["data"]["can_resume"] is True
+    lab.run(retry=True, resume=True, message=GOOD)
+    assert lab.task()["status"] == "succeeded"
+    assert lab.events("starting")[1]["data"]["prompt"] == GOOD
+
+
+def test_old_outputs_are_set_aside_and_kept(lab):
+    lab.create(gated(lab, BAD))
+    lab.run()
+    with pytest.raises(Refused, match="Outputs already exist"):
+        lab.run(retry=True)
+    lab.run(retry=True, set_aside=True, message=GOOD)
+    assert lab.task()["status"] == "succeeded"
+    moved = lab.events("starting")[1]["data"]["set_aside"]
+    assert "33" in (Path(moved["folder"]) / "quote.json").read_text()
+
+
 def test_plan_rejects_unsafe_or_ambiguous_work(lab):
     with pytest.raises(ValueError, match="must be a relative path"):
         lab.create(draft("x", outputs=["../a"]))

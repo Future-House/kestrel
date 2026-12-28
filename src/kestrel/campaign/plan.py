@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import Field, StringConstraints, model_validator
@@ -18,6 +18,9 @@ class Limits(StrictModel):
     max_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_attempts: int | None = Field(default=None, gt=0)
     attempt_seconds: float = Field(default=3600, gt=0, allow_inf_nan=False)
+    max_parallel: int = Field(
+        default=1, gt=0, description="Attempts that one run may have in progress at once."
+    )
 
 
 class AgentSpec(StrictModel):
@@ -116,13 +119,18 @@ def load_plan(path: Path) -> Plan:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as error:
         raise ValueError(f"{path} is not valid YAML: {error}") from error
+    return resolve_plan(data, path.resolve().parent)
+
+
+def resolve_plan(data: Any, folder: Path) -> Plan:
+    """Validate a plan and make its paths, which are relative to ``folder``, absolute."""
     plan = Plan.model_validate(data)
     for item in plan.investigations:
         for task in item.tasks:
-            workspace = (path.resolve().parent / task.workspace).resolve()
+            workspace = (folder / task.workspace).resolve()
             if not workspace.is_dir():
                 raise ValueError(f"Workspace for task {task.id} does not exist at {workspace}.")
             task.workspace = str(workspace)
             if task.check is not None:
-                task.check = str((path.resolve().parent / task.check).resolve())
+                task.check = str((folder / task.check).resolve())
     return plan

@@ -114,6 +114,14 @@ class Agent:
             elif verb == "child":
                 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
                 log(f"child {child.pid}")
+            elif verb == "pause":
+                await asyncio.sleep(float(rest))
+            elif verb == "meet":  # Waits until this many agents have arrived.
+                folder, _, number = rest.partition(" ")
+                Path(folder).mkdir(exist_ok=True)
+                (Path(folder) / str(os.getpid())).touch()
+                while len(list(Path(folder).iterdir())) < int(number):
+                    await asyncio.sleep(0.02)
             elif verb == "wait":
                 await self.cancelled.wait()
                 return PromptResponse(stop_reason="cancelled")

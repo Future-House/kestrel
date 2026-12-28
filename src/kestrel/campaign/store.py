@@ -85,6 +85,7 @@ ACTIVE = (State.STARTING, State.RUNNING)
 # A task also has these states, which no attempt has.
 HELD = "held"  # The attempt succeeded, but a required check did not pass.
 ABANDONED = "abandoned"  # Not started, in an abandoned investigation.
+RETRYABLE = (State.FAILED, State.CANCELLED, HELD)
 
 
 class Refused(ValueError):
@@ -309,6 +310,10 @@ class Store:
         )
         return sum(self._charge(row, row["reserve_usd"]) for row in rows)
 
+    def campaigns(self) -> list[str]:
+        with self.transaction() as db:
+            return [row["id"] for row in db.execute("SELECT id FROM campaigns ORDER BY rowid")]
+
     def ready(self, campaign: str) -> list[str]:
         with self.transaction() as db:
             tasks = db.execute(
@@ -328,7 +333,14 @@ class Store:
                 ).fetchall()
                 tasks.append({
                     "id": task["id"], "investigation": task["investigation_id"],
-                    "status": self._status(db, task),
+                    "status": self._status(db, task), "prompt": task["prompt"],
+                    "agent": task["agent"], "workspace": task["workspace"],
+                    "outputs": json.loads(task["outputs"]), "reserve_usd": task["reserve_usd"],
+                    "gate": json.loads(task["gate"]) if task["gate"] else None,
+                    "needs": [need["needs"] for need in db.execute(
+                        "SELECT needs FROM dependencies WHERE task_id = ? ORDER BY needs",
+                        (task["id"],),
+                    )],
                     "attempts": [
                         {**dict(a), "handoff": json.loads(a["handoff"]) if a["handoff"] else None,
                          "checked": json.loads(a["checked"]) if a["checked"] else None,
@@ -342,7 +354,9 @@ class Store:
             ).fetchone()[0]
             return {
                 "id": campaign, "objective": row["objective"], "paused": bool(row["paused"]),
-                "limits": json.loads(row["limits"]), "charged_usd": self._charged(db, campaign),
+                "limits": Limits.model_validate_json(row["limits"]).model_dump(),
+                "agents": list(json.loads(row["agents"])),
+                "charged_usd": self._charged(db, campaign),
                 "attempts_without_cost": unknown, "tasks": tasks,
                 "investigations": [
                     {"id": item["id"], "objective": item["objective"],
@@ -354,22 +368,51 @@ class Store:
                 ],
             }
 
-    def events(self, campaign: str) -> list[dict[str, Any]]:
+    def events(self, campaign: str, after: int = 0) -> list[dict[str, Any]]:
+        """Events in order, without those up to the sequence number ``after``."""
         with self.transaction() as db:
             self._one(db, "campaigns", campaign)
             rows = db.execute(
-                "SELECT * FROM events WHERE campaign_id = ? ORDER BY seq", (campaign,)
+                "SELECT * FROM events WHERE campaign_id = ? AND seq > ? ORDER BY seq",
+                (campaign, after),
             )
             return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def _lock_file(self, name: str) -> int:
+        folder = self.root / "locks"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return os.open(folder / _hash(name), os.O_RDWR | os.O_CREAT, 0o600)
+
+    @contextmanager
+    def running(self, campaign: str) -> Iterator[None]:
+        """Show other processes that a run of this campaign is in progress."""
+        import fcntl
+
+        fd = self._lock_file(campaign)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)
+
+    def is_running(self, campaign: str) -> bool:
+        import fcntl
+
+        fd = self._lock_file(campaign)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
 
     @contextmanager
     def lock(self, task: str) -> Iterator[int]:
         """Hold a task's lock. The agent process inherits the descriptor."""
         import fcntl  # POSIX only, so the rest of Kestrel still imports elsewhere.
 
-        folder = self.root / "locks"
-        folder.mkdir(mode=0o700, exist_ok=True)
-        fd = os.open(folder / _hash(task), os.O_RDWR | os.O_CREAT, 0o600)
+        fd = self._lock_file(task)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -380,9 +423,15 @@ class Store:
             os.close(fd)  # The kernel releases the lock when the last holder closes it.
 
     def start(
-        self, task_id: str, *, retry: bool = False, resume: bool = False, agent: str | None = None
+        self, task_id: str, *, retry: bool = False, resume: bool = False, agent: str | None = None,
+        message: str | None = None, set_aside: bool = False,
     ) -> dict[str, Any]:
-        """Record a new attempt, or refuse it. The caller holds the task's lock."""
+        """Record a new attempt, or refuse it. The caller holds the task's lock.
+
+        ``message`` tells a retry what to correct. A resumed session receives only the message,
+        because it already holds the task's prompt. ``set_aside`` moves the last attempt's files
+        out of the workspace and into the store, where no agent works.
+        """
         with self.transaction() as db:
             task = self._one(db, "tasks", task_id)
             campaign = self._one(db, "campaigns", task["campaign_id"])
@@ -401,7 +450,7 @@ class Store:
                     f"Investigation {investigation['id']} is abandoned. Reopen it first."
                 )
             if retry:
-                if status not in (State.FAILED, State.CANCELLED, HELD):
+                if status not in RETRYABLE:
                     raise Refused(
                         f"Task {task_id} is {status}. "
                         "Only a failed, cancelled or held task can be retried."
@@ -438,7 +487,8 @@ class Store:
                         f"${limits.max_usd:.2f} limit, with ${charged:.2f} already charged."
                     )
             outputs = json.loads(task["outputs"])
-            if not resume and (old := [n for n in outputs if os.path.lexists(workspace / n)]):
+            old = [n for n in outputs if os.path.lexists(workspace / n)] if not resume else []
+            if old and not (retry and set_aside):
                 raise Refused(
                     f"Outputs already exist in {workspace}: {', '.join(old)}. "
                     "Move them so this attempt's files cannot be confused with them."
@@ -448,9 +498,18 @@ class Store:
                 "SELECT count(*) FROM attempts WHERE task_id = ?", (task_id,)
             ).fetchone()[0]
             identity = f"{task_id}#{number}"
+            if old:
+                folder = self.root / "set-aside" / _hash(identity)
+                for name in old:
+                    (folder / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    shutil.move(workspace / name, folder / name)
+            prompt = task["prompt"]
+            if message:
+                prompt = message if resume else f"{prompt}\n\n{message}"
             at = self._event(
                 db, campaign["id"], identity, "starting", agent=agent, inputs=inputs,
-                resumes=last["id"] if resume else None,
+                resumes=last["id"] if resume else None, prompt=prompt,
+                **({"set_aside": {"folder": str(folder), "files": old}} if old else {}),
             )
             db.execute(
                 "INSERT INTO attempts (id, task_id, agent, state, resumes, started_at)"
@@ -459,7 +518,7 @@ class Store:
             )
             return {
                 "id": identity, "campaign_id": campaign["id"], "task_id": task_id, "agent": agent,
-                "prompt": task["prompt"], "workspace": str(workspace), "outputs": outputs,
+                "prompt": prompt, "workspace": str(workspace), "outputs": outputs,
                 "inputs": inputs, "reserve_usd": task["reserve_usd"],
                 "seconds": limits.attempt_seconds,
                 "resume_session": last["session_id"] if resume else None,

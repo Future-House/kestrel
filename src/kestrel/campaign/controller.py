@@ -67,12 +67,11 @@ Adapter = Callable[
 
 
 async def run_task(
-    store: Store, task: str, adapter: Adapter, *,
-    retry: bool = False, resume: bool = False, agent: str | None = None,
+    store: Store, task: str, adapter: Adapter, **options: Any
 ) -> tuple[str, State, str | None]:
-    """Run one attempt and return its ID, final state and reason."""
+    """Run one attempt and return its ID, final state and reason. ``options`` go to the store."""
     with store.lock(task) as lock:
-        attempt = store.start(task, retry=retry, resume=resume, agent=agent)
+        attempt = store.start(task, **options)
         journal = Journal(store, attempt)
         sent = False
         reply = None
@@ -95,7 +94,9 @@ async def run_task(
             if not isinstance(error, Exception):
                 raise
         else:
-            state = store.finish(attempt["id"], state, reason=reason, reply=reply)
+            state = await _in_thread(
+                store.finish, attempt["id"], state, reason=reason, reply=reply
+            )
         return attempt["id"], state, store.explanation(attempt["id"])
 
 
@@ -143,25 +144,77 @@ def _describe(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
 
 
+async def _in_thread(function: Callable[..., Any], /, *args: Any, **options: Any) -> Any:
+    """Archive and check outputs without delaying the limits of attempts still in progress.
+
+    A cancelled caller waits, because it holds the lock that covers this work.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args, **options))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait({work})
+        raise
+
+
 async def run_campaign(
     store: Store, campaign: str, adapter: Adapter,
     report: Callable[[str, str, str | None], None] = lambda *_: None,
 ) -> bool:
-    """Run ready tasks one at a time, each at most once.
+    """Run ready tasks, each at most once and up to ``limits.max_parallel`` at a time.
 
     Return whether every task outside an abandoned investigation succeeded.
     """
-    store.recover()
-    tried: set[str] = set()
-    while ready := [task for task in store.ready(campaign) if task not in tried]:
-        tried.add(ready[0])
-        try:
-            report(*await run_task(store, ready[0], adapter))
-        except Refused as error:
-            report(ready[0], "refused", str(error))
-    view = store.snapshot(campaign)
+    with store.running(campaign):
+        store.recover()
+        await _dispatch(store, campaign, adapter, report)
+        view = store.snapshot(campaign)
     open_ = {item["id"] for item in view["investigations"] if not item["abandoned"]}
     return all(
         task["status"] == State.SUCCEEDED
         for task in view["tasks"] if task["investigation"] in open_
     )
+
+
+async def _dispatch(
+    store: Store, campaign: str, adapter: Adapter, report: Callable[[str, str, str | None], None]
+) -> None:
+    limit = store.snapshot(campaign)["limits"]["max_parallel"]
+    tried: set[str] = set()
+    # Refused while others ran. A workspace or a reservation may be free once one of them ends.
+    waiting: set[str] = set()
+    active: dict[asyncio.Task, tuple[str, int]] = {}
+    ends = 0
+    failure: Exception | None = None
+    try:
+        while True:
+            for task in store.ready(campaign) if failure is None else ():
+                if len(active) == limit:
+                    break
+                if task not in tried | waiting:
+                    tried.add(task)
+                    active[asyncio.create_task(run_task(store, task, adapter))] = (task, ends)
+            if not active:
+                break
+            done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+            before = ends
+            for turn, (task, started) in [(turn, active.pop(turn)) for turn in done]:
+                try:
+                    report(*turn.result())
+                    ends += 1
+                except Refused as error:
+                    if active or ends > started:
+                        waiting.add(task)
+                        tried.discard(task)
+                    else:
+                        report(task, "refused", str(error))
+                except Exception as error:  # Let the other attempts end before raising it.
+                    failure = failure or error
+            if ends > before or not active:
+                waiting.clear()
+    finally:
+        for turn in active:
+            turn.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+    if failure is not None:
+        raise failure
