@@ -285,7 +285,7 @@ def review_handoff(
         result = None
     incomplete = result is None or _incomplete(result)
     return Observation(
-        id=f"handoff:{turn}", parent_id=None, record=record, kind="verification",
+        id=f"codex-handoff:{turn}", parent_id=None, record=record, kind="verification",
         origin="kestrel_reported", recorded_at=timestamp, audit=result,
         monitor_outcome="unavailable" if incomplete else "checked",
         monitor_reason=(

@@ -64,6 +64,7 @@ class Observation(StrictModel):
     tool_call_id: str | None = None
     tool_result_id: str | None = None
     failed: bool | None = None
+    tool_denial: str | None = None
     excluded_usage: bool = False
     audit: Audit | None = None
     advisory: RecordedAdvisory | None = None
@@ -87,3 +88,7 @@ class ObservedSession:
     observations: list[Observation]
     has_parent_session: bool = False
     workspace: str | None = None
+    # A subagent saves its own transcript. Its parent launched it through this tool call.
+    parent_session_id: str | None = None
+    parent_tool_call_id: str | None = None
+    label: str | None = None

@@ -119,7 +119,7 @@ def invoke(manifest, event, *, phase="Stop", pin=None, **kwargs):
 
 
 def handoff(path):
-    checks = [x for x in read_codex_session(path).observations if x.id.startswith("handoff:")]
+    checks = [x for x in read_codex_session(path).observations if x.id.startswith("codex-handoff:")]
     assert len(checks) == 1
     assert checks[0].tool_result_id is None and checks[0].tool_name is None
     return checks[0]
