@@ -51,7 +51,7 @@ def test_claude_handoff_lifecycle(tmp_path, monkeypatch):
     hooks = json.loads(settings.read_text())["hooks"]
     assert "--handoff-sha256" in hooks["Stop"][1]["hooks"][0]["command"]
     assert hooks["Stop"][0] == existing["hooks"]["Stop"][0]
-    assert hooks["PostToolUse"][0]["matcher"] == "Write|Edit|MultiEdit"
+    assert hooks["PostToolUse"][0]["matcher"] == "Write|Edit|MultiEdit|NotebookEdit"
     status = cli.invoke(app, ["status", "--agent", "claude-code"])
     assert status.exit_code == 0, status.output
     assert "handoff audit: up to date" in status.output
