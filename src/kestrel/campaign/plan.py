@@ -38,6 +38,13 @@ class TaskSpec(StrictModel):
     outputs: list[str] = Field(
         default_factory=list, description="Files the attempt must create in its workspace."
     )
+    check: str | None = Field(
+        default=None,
+        description="Verification project for the outputs, relative to the plan file.",
+    )
+    on_failed_check: Literal["block", "record"] = Field(
+        default="block", description="Whether an unsettled required check holds dependent tasks."
+    )
     reserve_usd: float | None = Field(
         default=None, gt=0, allow_inf_nan=False,
         description="Held against max_usd until the attempt's cost is known.",
@@ -51,6 +58,8 @@ class TaskSpec(StrictModel):
                 raise ValueError(f"Output {name!r} must be a relative path inside the workspace.")
         if len(set(self.outputs)) != len(self.outputs):
             raise ValueError(f"Task {self.id} declares an output twice.")
+        if self.check is None and "on_failed_check" in self.model_fields_set:
+            raise ValueError(f"Task {self.id} sets on_failed_check without a check.")
         return self
 
 
@@ -102,7 +111,7 @@ class Plan(StrictModel):
 
 
 def load_plan(path: Path) -> Plan:
-    """Read a plan and make its workspaces absolute."""
+    """Read a plan and make its paths absolute."""
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as error:
@@ -114,4 +123,6 @@ def load_plan(path: Path) -> Plan:
             if not workspace.is_dir():
                 raise ValueError(f"Workspace for task {task.id} does not exist at {workspace}.")
             task.workspace = str(workspace)
+            if task.check is not None:
+                task.check = str((path.resolve().parent / task.check).resolve())
     return plan

@@ -95,15 +95,8 @@ async def run_task(
             if not isinstance(error, Exception):
                 raise
         else:
-            state, reason = _finish(store, attempt["id"], state, reason, reply)
-        return attempt["id"], state, reason
-
-
-def _finish(
-    store: Store, attempt: str, state: State, reason: str | None, reply: str | None
-) -> tuple[State, str | None]:
-    final = store.finish(attempt, state, reason=reason, reply=reply)
-    return final, reason if final == state else store.reason(attempt)
+            state = store.finish(attempt["id"], state, reason=reason, reply=reply)
+        return attempt["id"], state, store.explanation(attempt["id"])
 
 
 async def _turn(
@@ -154,7 +147,10 @@ async def run_campaign(
     store: Store, campaign: str, adapter: Adapter,
     report: Callable[[str, str, str | None], None] = lambda *_: None,
 ) -> bool:
-    """Run ready tasks one at a time, each at most once. Return whether every task succeeded."""
+    """Run ready tasks one at a time, each at most once.
+
+    Return whether every task outside an abandoned investigation succeeded.
+    """
     store.recover()
     tried: set[str] = set()
     while ready := [task for task in store.ready(campaign) if task not in tried]:
@@ -163,4 +159,9 @@ async def run_campaign(
             report(*await run_task(store, ready[0], adapter))
         except Refused as error:
             report(ready[0], "refused", str(error))
-    return all(task["status"] == State.SUCCEEDED for task in store.snapshot(campaign)["tasks"])
+    view = store.snapshot(campaign)
+    open_ = {item["id"] for item in view["investigations"] if not item["abandoned"]}
+    return all(
+        task["status"] == State.SUCCEEDED
+        for task in view["tasks"] if task["investigation"] in open_
+    )

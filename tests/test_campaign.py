@@ -6,6 +6,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -374,6 +375,178 @@ def test_changed_input_is_refused(lab):
     _, state, reason = lab.run("c/main/check")
     assert state == State.FAILED and "differs from the version" in reason
     assert len(lab.lines("prompt")) == 1
+
+
+def quote_check(lab, **requirement):
+    """A project that compares the task's quote.json with a source kept beside the project."""
+    folder = lab.root / "checks"
+    folder.mkdir(exist_ok=True)
+    (folder / "source.txt").write_text("The study kept 32 records.")
+    (folder / "check.json").write_text(json.dumps({
+        "schema_version": "kestrel.verification_project/v1", "objective": "Check the quote",
+        "protocol": {"id": "quote", "version": 1, "requirements": [{
+            "id": "verbatim", "obligation": "The quote is verbatim.", "applies_to": "citation",
+            "verifier": "exact_quote/v1", **requirement}]},
+        "subjects": [{"id": "count", "kind": "citation",
+                      "evidence": {"citation": "quote.json", "source": "source.txt"}}],
+    }))
+    return "checks/check.json"
+
+
+GOOD = 'write quote.json {"quote": "kept 32 records"}'
+BAD = 'write quote.json {"quote": "kept 33 records"}'
+NEXT = {"id": "next", "prompt": "write done.txt x", "depends_on": ["draft"]}
+
+
+def gated(lab, prompt, **fields):
+    return draft(prompt, outputs=["quote.json"], check=quote_check(lab), **fields)
+
+
+def test_passed_check_releases_the_dependent_task(lab):
+    lab.create(gated(lab, GOOD), dict(NEXT))
+    assert asyncio.run(run_campaign(lab.store, "c", acp_agent))
+    checked = lab.task()["attempts"][0]["checked"]
+    assert (checked["status"], checked["unsettled"]) == ("complete", [])
+    report = json.loads(lab.store.artifact(checked["report_sha256"]).read_text())
+    assert report["findings"][0]["status"] == "passed"
+
+
+def test_failed_check_holds_the_dependent_task_until_a_retry_passes(lab):
+    lab.create(gated(lab, BAD), dict(NEXT))
+    assert not asyncio.run(run_campaign(lab.store, "c", acp_agent))
+    assert (lab.task()["status"], lab.task("next")["status"]) == ("held", "blocked")
+    assert lab.task()["attempts"][0]["state"] == "succeeded"  # The turn itself did succeed.
+    assert not asyncio.run(run_campaign(lab.store, "c", acp_agent))
+    assert len(lab.lines("prompt")) == 1
+    with pytest.raises(Refused, match="is blocked"):
+        lab.run("c/main/next")
+    status = CliRunner().invoke(app, ["campaign", "status", "c", "--store", str(lab.store.root)])
+    assert "count / verbatim: failed" in status.output and "Check report:" in status.output
+    # The scripted agent repeats itself, so a retry is held again rather than released.
+    (lab.root / "draft/quote.json").unlink()
+    _, state, reason = lab.run(retry=True)
+    assert state == State.SUCCEEDED and "count / verbatim: failed" in reason
+    assert lab.task()["status"] == "held"
+
+
+def test_recorded_check_does_not_hold_the_dependent_task(lab):
+    lab.create(gated(lab, BAD, on_failed_check="record"), dict(NEXT))
+    assert asyncio.run(run_campaign(lab.store, "c", acp_agent))
+    assert lab.task()["attempts"][0]["checked"]["status"] == "incomplete"
+    assert lab.events("checked")[0]["data"]["unsettled"] == ["count / verbatim: failed"]
+
+
+def test_agent_cannot_change_the_check_or_its_reference(lab):
+    lab.create(gated(
+        lab, BAD + "\nwrite source.txt kept 33 records"
+        "\nwrite ../checks/source.txt kept 33 records\nwrite ../checks/check.json {}"
+    ))
+    lab.run()
+    assert (lab.root / "checks/check.json").read_text() == "{}"
+    assert lab.task()["status"] == "held"
+
+
+@pytest.mark.parametrize("prompt", ["write quote.json not json", GOOD + " " * 1_100_000],
+                         ids=["malformed", "too_large"])
+def test_output_that_cannot_be_checked_is_held(lab, prompt):
+    lab.create(gated(lab, prompt))
+    lab.run()
+    assert lab.task()["status"] == "held"
+
+
+def test_check_with_a_damaged_reference_is_held(lab):
+    lab.create(gated(lab, GOOD))
+    [source] = [p for p in (lab.store.root / "artifacts").rglob("*") if p.is_file()]
+    source.write_text("kept 32 records, edited")
+    assert "could not run" in lab.run()[2]
+    assert lab.task()["status"] == "held"
+
+
+def test_controller_killed_during_the_check_leaves_no_unchecked_success(lab):
+    lab.create(gated(lab, BAD), dict(NEXT))
+    subprocess.run([sys.executable, "-c", KILL, str(lab.store.root), "_check", "after"], timeout=30)
+    for _ in range(100):
+        if lab.store.recover():
+            break
+        time.sleep(0.05)
+    assert lab.task()["status"] == "unknown" and lab.events("checked") == []
+    # A person who resolves the attempt as succeeded does not bypass its check.
+    lab.store.finish(f"{TASK}#1", State.SUCCEEDED, by="Reviewer", reason="The file is complete.")
+    assert (lab.task()["status"], lab.task("next")["status"]) == ("held", "blocked")
+
+
+def test_plan_rejects_a_check_that_could_not_hold_anything(lab):
+    path = quote_check(lab, level="recommended")
+    with pytest.raises(ValueError, match="could never fail"):
+        lab.create(draft("x", outputs=["quote.json"], check=path))
+    path = quote_check(lab, verifier="missing/v1")
+    with pytest.raises(ValueError, match="unknown verifiers: missing/v1"):
+        lab.create(draft("x", outputs=["quote.json"], check=path))
+    path = quote_check(lab)
+    with pytest.raises(ValueError, match="none of the outputs"):
+        lab.create(draft("x", outputs=["other.json"], check=path))
+    (lab.root / "checks/source.txt").unlink()
+    with pytest.raises(ValueError, match=r"source\.txt for task draft is not one"):
+        lab.create(draft("x", outputs=["quote.json"], check=path))
+    with pytest.raises(ValueError, match="without a check"):
+        lab.create(draft("x", on_failed_check="record"))
+
+
+def test_abandoned_investigation_keeps_its_reason_and_can_reopen(lab, monkeypatch):
+    lab.create(draft("error no"), {"id": "b", "prompt": "say b"})
+    lab.run()
+
+    def call(command, *options):
+        store = ["--store", str(lab.store.root)]
+        return CliRunner().invoke(app, ["campaign", command, "c/main", "--by", "Reviewer",
+                                        "--reason", "The assay is unusable.", *options, *store])
+
+    condition = ["--reopen-when", "A new assay exists."]
+    monkeypatch.setenv("KESTREL_AGENT_SESSION", "1")
+    assert call("abandon", *condition).exit_code == 2
+    monkeypatch.delenv("KESTREL_AGENT_SESSION")
+    assert call("reopen").exit_code == 2
+    assert call("abandon", "--reopen-when", " ").exit_code == 2
+    assert call("abandon", *condition).exit_code == 0
+    assert call("abandon", *condition).exit_code == 2
+    kept = lab.store.snapshot("c")["investigations"][0]["abandoned"]
+    assert (kept["by"], kept["reason"], kept["reopen_when"]) == (
+        "Reviewer", "The assay is unusable.", "A new assay exists.")
+    assert (lab.task()["status"], lab.task("b")["status"]) == ("failed", "abandoned")
+    with pytest.raises(Refused, match="is abandoned"):
+        lab.run(retry=True)
+    assert asyncio.run(run_campaign(lab.store, "c", acp_agent))  # Nothing is left to run.
+    assert len(lab.lines("prompt")) == 1
+    status = CliRunner().invoke(app, ["campaign", "status", "c", "--store", str(lab.store.root)])
+    assert "Reopen when: A new assay exists." in status.output
+    assert call("reopen").exit_code == 0
+    assert lab.events("abandoned")[0]["data"]["reason"] == "The assay is unusable."
+    assert lab.run("c/main/b")[1] == State.SUCCEEDED
+
+
+def test_active_attempt_prevents_abandoning(lab):
+    lab.create(draft("say hi"))
+    with lab.store.lock(TASK):
+        lab.store.start(TASK)
+        with pytest.raises(Refused, match="Cancel it first"):
+            lab.store.abandon("c/main", by="Reviewer", reason="x", reopen_when="y")
+
+
+def test_version_1_store_is_upgraded_with_its_history(lab):
+    lab.create(draft("say hi"))
+    lab.run()
+    db = sqlite3.connect(lab.store.path)
+    db.executescript("""
+        ALTER TABLE tasks DROP COLUMN gate;
+        ALTER TABLE attempts DROP COLUMN checked;
+        ALTER TABLE investigations DROP COLUMN abandoned;
+        PRAGMA user_version = 1;
+    """)
+    db.close()
+    lab.store.open()
+    assert lab.task()["status"] == "succeeded"
+    assert [e["kind"] for e in lab.store.events("c")][-1] == "ended"
+    lab.store.abandon("c/main", by="Reviewer", reason="x", reopen_when="y")
 
 
 def test_two_controllers_cannot_run_the_same_task_or_workspace(lab):
