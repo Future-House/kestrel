@@ -13,6 +13,7 @@ from kestrel.usage.cli import usage_command
 from kestrel.verification.cli import app as verification_app
 from kestrel.verification.cli import audit_command
 from kestrel.verification.run import app as run_app
+from kestrel.workspace.cli import workspace
 
 
 class AssuranceCommands(TyperGroup):
@@ -41,6 +42,7 @@ app.command("usage")(usage_command)
 app.command("findings")(findings_command)
 app.command("report")(report_command)
 app.command("watch-sessions")(watch_sessions)
+app.command()(workspace)
 app.add_typer(run_app, name="run")
 app.add_typer(campaign_app, name="campaign")
 app.add_typer(verification_app, name="verify", hidden=True)

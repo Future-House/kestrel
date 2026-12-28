@@ -1,0 +1,5 @@
+@import "../../canvas/src/style.css";
+@source "./";
+
+#workspace { height: 100%; }
+dialog::backdrop { background: rgb(0 0 0 / 0.45); }

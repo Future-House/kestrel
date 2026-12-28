@@ -40,12 +40,15 @@ sql = ["psycopg[binary]>=3.2,<4"]
 gepa = ["gepa==0.1.4"]
 # Campaign agents that speak the Agent Client Protocol over stdio.
 acp = ["agent-client-protocol>=1.2,<2"]
+# The local web workspace. ty reads Python code for its map, which also needs Node.js 20 or later.
+workspace = ["agent-client-protocol>=1.2,<2", "ty==1.5.0"]
 # Excel evidence export and import.
 review = ["openpyxl>=3.1,<4"]
 # Offline publication figures for saved-batch reports.
 reports = ["matplotlib>=3.8,<4"]
 dev = [
     "agent-client-protocol>=1.2,<2",
+    "ty==1.5.0",
     "pytest>=8",
     "pytest-asyncio>=0.23",
     "httpx>=0.28,<1",

@@ -1,0 +1,270 @@
+"""The local workspace service, over real campaign stores and scripted agents."""
+
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from kestrel.cli import app
+from kestrel.workspace.server import Server, Workspace
+from tests.test_campaign import BAD, GOOD, NEXT, Lab, draft, gated
+
+
+class Client:
+    def __init__(self, lab, code=None):
+        self.lab = lab
+        self.server = Server(Workspace(lab.store.root, code))
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+
+    def send(self, method, path, body=None, **headers):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
+        given = {"Authorization": f"Bearer {self.server.token}"} | {
+            name: value for name, value in headers.items() if value is not None}
+        for name in [name for name, value in headers.items() if value is None]:
+            given.pop(name)
+        connection.request(method, path, None if body is None else json.dumps(body), given)
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response, data
+
+    def get(self, path, status=200):
+        response, data = self.send("GET", path)
+        assert response.status == status, data
+        return json.loads(data)
+
+    def act(self, action, status=200, **fields):
+        response, data = self.send("POST", "/api/act", {"action": action, **fields})
+        assert response.status == status, data
+        return json.loads(data)
+
+    def until(self, check, seconds=20):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            view = self.get("/api/campaigns/c")
+            if check(view):
+                return view
+            time.sleep(0.05)
+        raise AssertionError(view)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.server.workspace.maps.close()
+
+
+@pytest.fixture
+def lab(tmp_path):
+    return Lab(tmp_path)
+
+
+@pytest.fixture
+def client(lab):
+    client = Client(lab)
+    yield client
+    client.close()
+
+
+def states(view):
+    return {task["id"].rpartition("/")[2]: task["status"] for task in view["tasks"]}
+
+
+def test_run_hold_correct_and_continue(lab, client):
+    lab.create(gated(lab, BAD), dict(NEXT), features=["resume"])
+    client.act("run", campaign="c")
+    view = client.until(lambda v: states(v)["draft"] == "held" and not v["running"])
+    assert states(view)["next"] == "blocked"
+    first, _ = view["tasks"]
+    assert first["retryable"] and "count / verbatim: failed" in first["attempts"][0]["explanation"]
+    report = client.get(f"/api/artifacts/{first['attempts'][0]['checked']['report_sha256'][7:]}")
+    assert report["intact"] and json.loads(report["text"])["findings"][0]["status"] == "failed"
+    client.act("retry", task="c/main/draft", resume=True, message=GOOD)
+    client.until(lambda v: states(v) == {"draft": "succeeded", "next": "ready"})
+    client.act("run", campaign="c")
+    view = client.until(lambda v: states(v)["next"] == "succeeded")
+    inputs = view["tasks"][1]["attempts"][0]["handoff"]["input_checksums"]
+    assert inputs == {"quote.json": view["tasks"][0]["attempts"][1]["handoff"]["outputs"][0]
+                      ["sha256"]}
+    seen = view["events"][3]["seq"]
+    later = client.get(f"/api/campaigns/c?after={seen}")["events"]
+    assert [e["seq"] for e in later] == [e["seq"] for e in view["events"] if e["seq"] > seen]
+    assert client.get("/api/files?task=c/main/draft") == inputs
+
+
+def test_abandoned_work_stays_and_reopens(lab, client):
+    lab.create(draft("say hi"))
+    fields = {"investigation": "c/main", "by": "Reviewer", "reason": "No assay."}
+    client.act("abandon", 400, **fields)
+    client.act("abandon", **fields, reopen_when=" An assay exists. ")
+    assert client.get("/api/campaigns/c")["investigations"][0]["abandoned"]["reopen_when"] == (
+        "An assay exists.")
+    client.act("abandon", 409, **fields, reopen_when="x")
+    client.act("reopen", investigation="c/main", by="Reviewer", reason="It exists.")
+    kinds = [e["kind"] for e in client.get("/api/campaigns/c")["events"]]
+    assert kinds == ["created", "abandoned", "reopened"]
+
+
+def test_a_run_outlives_the_server(lab):
+    client = Client(lab)
+    lab.create(draft("pause 1\nwrite a.txt x", outputs=["a.txt"]))
+    client.act("run", campaign="c")
+    client.until(lambda v: states(v)["draft"] == "running")
+    client.close()
+    client = Client(lab)
+    assert client.get("/api/campaigns/c")["running"]
+    client.act("run", 409, campaign="c")
+    client.until(lambda v: states(v)["draft"] == "succeeded")
+    client.close()
+
+
+def test_concurrent_requests_start_one_run(lab, client):
+    lab.create(draft("pause 0.5"))
+    codes = []
+
+    def start():
+        codes.append(client.send("POST", "/api/act", {"action": "run", "campaign": "c"})[0].status)
+
+    threads = [threading.Thread(target=start) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(codes) == [200, 409, 409, 409, 409, 409]
+    client.until(lambda v: states(v)["draft"] == "succeeded")
+    assert len(lab.lines("prompt")) == 1
+
+
+def test_cancel_and_unknown_outcomes_need_a_person(lab, client):
+    lab.create(draft("wait"), {"id": "lost", "prompt": "crash"}, max_parallel=2)
+    client.act("run", campaign="c")
+    client.until(lambda v: states(v) == {"draft": "running", "lost": "unknown"})
+    client.act("cancel", task="c/main/draft")
+    view = client.until(lambda v: states(v)["draft"] == "cancelled")
+    assert not view["tasks"][1]["retryable"]
+    client.act("retry", 409, task="c/main/lost")
+    client.act("resolve", 400, attempt="c/main/lost#1", outcome="failed", by=" ", reason="x")
+    client.act("resolve", attempt="c/main/lost#1", outcome="failed", by="Reviewer", reason="Gone.")
+    assert states(client.get("/api/campaigns/c"))["lost"] == "failed"
+
+
+def test_a_command_that_is_refused_reports_why(lab, client):
+    lab.create(draft("stop refusal"), max_attempts=1)
+    lab.run()
+    client.act("retry", task="c/main/draft")
+    view = client.until(lambda v: v["launches"] and v["launches"][0]["exit_code"] is not None)
+    assert view["launches"][0]["refused"] and "reached 1 attempts" in view["launches"][0]["output"]
+
+
+def test_create_validates_like_a_plan_file(lab, client):
+    (lab.root / "w").mkdir()
+    plan = {"schema_version": "kestrel.campaign/v1", "id": "c", "objective": "Test",
+            "agents": {"a": {"command": ["agent"]}},
+            "investigations": [{"id": "main", "objective": "Test", "tasks": [
+                {"id": "t", "prompt": "x", "agent": "a", "workspace": "w/new"}]}]}
+    assert client.get("/api/overview")["campaigns"] == []
+    assert not lab.store.path.exists()  # Looking creates nothing.
+    assert "full path" in client.act("create", 409, plan=plan, folder="w")["error"]
+    broken = plan | {"agents": {}}
+    assert "agents" in client.act("create", 400, plan=broken, folder=str(lab.root))["error"]
+    outside = json.loads(json.dumps(plan))
+    outside["investigations"][0]["tasks"][0]["workspace"] = "../elsewhere"
+    error = client.act("create", 409, plan=outside, folder=str(lab.root / "w"))["error"]
+    assert "outside" in error and not (lab.root / "elsewhere").exists()
+    assert client.act("create", plan=plan, folder=str(lab.root)) == {"campaign": "c"}
+    assert (lab.root / "w/new").is_dir()
+    assert client.get("/api/overview")["campaigns"][0]["statuses"] == ["ready"]
+
+
+@pytest.mark.parametrize("headers", [
+    {"Authorization": None}, {"Authorization": "Bearer wrong"}, {"Host": "example.com"},
+], ids=["no_token", "wrong_token", "rebound_name"])
+def test_requests_without_the_token_or_from_another_name_are_refused(lab, client, headers):
+    lab.create(draft("say hi"))
+    for method, path, body in (("GET", "/api/campaigns/c", None),
+                               ("POST", "/api/act", {"action": "run", "campaign": "c"})):
+        response, data = client.send(method, path, body, **headers)
+        assert response.status == 403 and b"draft" not in data
+    assert states(client.get("/api/campaigns/c")) == {"draft": "ready"}
+
+
+def test_only_recorded_things_can_be_read(lab, client):
+    lab.create(draft("write a.txt x", outputs=["a.txt"]))
+    lab.run()
+    assert client.server.server_address[0] == "127.0.0.1"
+    for path in ("/api/artifacts/..%2F..%2Fplan.yaml", "/api/artifacts/" + "0" * 64,
+                 "/api/log?attempt=../../plan.yaml", "/api/files?task=/etc",
+                 "/../server.py", "/engine.js", "/api/nothing"):
+        client.get(path, 404)
+    response, _ = client.send("POST", "/api/code", {"task": "", "method": "project", "args": [""]})
+    assert response.status == 404
+    page, body = client.send("GET", "/", Authorization=None)
+    assert page.status == 200 and client.server.token.encode() not in body
+    assert "script-src 'self'" in page.getheader("Content-Security-Policy")
+    digest = lab.task()["attempts"][0]["handoff"]["outputs"][0]["sha256"]
+    lab.store.artifact(digest).write_text("changed")
+    assert client.get(f"/api/artifacts/{digest[7:]}")["intact"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
+def test_code_map_reads_a_workspace_and_follows_edits(lab, client):
+    lab.create(draft("say hi"))
+    source = lab.root / "draft/fit.py"
+    source.write_text("def fit(rows):\n    return sum(rows)\n")
+
+    def ask(method, *args):
+        response, data = client.send(
+            "POST", "/api/code", {"task": "c/main/draft", "method": method, "args": args})
+        return response.status, json.loads(data)
+
+    status, project = ask("project", "")
+    assert status == 200 and [f["id"] for f in project["files"]] == ["fit.py"]
+    assert ask("close")[0] == 409
+    before = ask("version")[1]
+    for _ in range(100):  # The watcher may start after the first answer.
+        source.write_text(source.read_text() + "\n")
+        (lab.root / "draft/more.py").write_text("x = 1\n")
+        time.sleep(0.25)
+        if ask("version")[1] != before:
+            break
+    assert {f["id"] for f in ask("project", "")[1]["files"]} == {"fit.py", "more.py"}
+
+
+def test_command_prints_a_working_link_and_refuses_agents(lab, monkeypatch):
+    lab.create(draft("say hi"))
+    command = [sys.executable, "-m", "kestrel", "workspace", "--store", str(lab.store.root),
+               "--no-open"]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                               env=os.environ | {"PYTHONUNBUFFERED": "1"},
+                               # A shell's background jobs ignore Ctrl-C, and children inherit that.
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    try:
+        port, token = re.search(r"127\.0\.0\.1:(\d+)/#token=(\S+)",
+                                process.stdout.readline()).groups()
+        connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=10)
+        connection.request("GET", "/api/overview", headers={"Authorization": f"Bearer {token}"})
+        assert json.loads(connection.getresponse().read())["campaigns"][0]["id"] == "c"
+        connection.close()
+    finally:
+        process.send_signal(signal.SIGINT)
+        assert process.wait(10) == 0
+        process.stdout.close()
+    monkeypatch.setenv("KESTREL_AGENT_SESSION", "1")
+    refused = CliRunner().invoke(app, ["workspace", "--no-open"])
+    assert refused.exit_code == 2 and "agent session" in refused.output
+
+
+def test_built_assets_ship_with_the_package():
+    assets = Path(sys.modules["kestrel.workspace.server"].ASSETS)
+    for name in ("index.html", "app.js", "app.css", "engine.js", "web-tree-sitter.wasm",
+                 "tree-sitter-python.wasm", "THIRD-PARTY-LICENSES.txt"):
+        assert (assets / name).stat().st_size

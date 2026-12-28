@@ -731,7 +731,7 @@ kestrel campaign run binding-review
 kestrel campaign status binding-review
 ```
 
-`create` starts nothing. `run` starts each ready task once, one at a time, and the agents can spend money. A task succeeds when the agent ends its turn normally and every declared output exists. Kestrel archives those outputs by SHA-256 and places the same bytes in the workspace of each dependent task. Success does not mean that the science is correct. Add a [check](#hold-dependent-tasks-until-a-check-passes) to test the outputs.
+`create` starts nothing. `run` starts each ready task once, and the agents can spend money. Tasks run one at a time unless you set `max_parallel` in `limits`. With `max_parallel: 3`, one `run` keeps up to three attempts in progress, each in its own workspace. Two `run` commands on the same campaign each apply the limit separately. A task succeeds when the agent ends its turn normally and every declared output exists. Kestrel archives those outputs by SHA-256 and places the same bytes in the workspace of each dependent task. Success does not mean that the science is correct. Add a [check](#hold-dependent-tasks-until-a-check-passes) to test the outputs.
 
 Task IDs have the form `campaign/investigation/task`, and attempts add a number, such as `binding-review/affinity/extract#1`. An attempt ends in one of four states:
 
@@ -742,7 +742,7 @@ Task IDs have the form `campaign/investigation/task`, and attempts add a number,
 | `cancelled` | The agent confirmed that it stopped after `kestrel campaign cancel TASK`. | `retry` to run it again |
 | `unknown` | The controller or agent stopped during the turn, so work may have happened. | Check what the attempt did, then `kestrel campaign resolve ATTEMPT --outcome failed --by NAME --reason TEXT` |
 
-Kestrel records the intent to send a prompt before sending it and never repeats an `unknown` attempt by itself. An attempt that ends before its prompt is sent does not count, and the next `run` starts the task again. `retry --resume` continues the agent's earlier session if the agent supports that, and otherwise fails before sending. `retry --agent NAME` uses another agent from the plan. A retry without `--resume` refuses to start while old outputs are in the workspace.
+Kestrel records the intent to send a prompt before sending it and never repeats an `unknown` attempt by itself. An attempt that ends before its prompt is sent does not count, and the next `run` starts the task again. `retry --resume` continues the agent's earlier session if the agent supports that, and otherwise fails before sending. `retry --agent NAME` uses another agent from the plan. A retry without `--resume` refuses to start while old outputs are in the workspace; `--set-aside` moves them into the campaign store. `--message TEXT` tells the agent what to correct. A resumed session receives only the message, and a new session receives the task's prompt followed by the message.
 
 `max_usd` is enforced by reservation: an attempt starts only if its `reserve_usd` fits within the limit, and Kestrel asks the agent to stop once its reported cost passes the reservation. The agent may spend more before it stops. An agent that reports no cost is charged its whole reservation, and Kestrel cannot detect that it spent more, so also set a limit with the provider.
 
@@ -778,6 +778,25 @@ kestrel campaign abandon binding-review/affinity --by NAME \
 Kestrel then starts no attempts in that investigation, and `run` no longer waits for its tasks. Its results, costs, reason, and reopening condition stay in the record. Kestrel does not evaluate the condition; a person runs `kestrel campaign reopen INVESTIGATION --by NAME --reason TEXT` when it is met. Cancel any active attempt before abandoning. Both commands refuse to run in an agent session marked with `KESTREL_AGENT_SESSION=1`.
 
 Opening a store from an earlier version upgrades it in place, after which the earlier version refuses to use it. Finish running campaigns before you upgrade Kestrel.
+
+## Open the workspace
+
+The workspace shows campaigns in your browser and lets you run them. Install the `workspace` extra (`fhkestrel[workspace]`), then start it with the store you want to see:
+
+```sh
+kestrel workspace --store .kestrel/campaigns --code path/to/project
+```
+
+The command prints a link and opens it. The middle of the page switches between two views:
+
+- **Research** draws each investigation with its tasks. A dotted line is a dependency that the plan declares. A green line means that the later task received the exact files that the earlier one produced. Kestrel draws no line between an agent and any helper agents it starts, because the agents do not report them.
+- **Code** maps the Python code in the selected task's workspace, or in the `--code` folder when no task is selected. It shows the files as they are now. Links are read from the source, so they do not show what ran. This view needs Node.js 20 or later.
+
+Select a task to follow its agent, read what each check found and which file versions it read, open archived files, and stop, correct, or retry it. Select an investigation to abandon or reopen it with your reasons. The page shows the state of the work, the result of the checks, and unknown costs separately. Kestrel has no field for a scientific conclusion, so the page never shows one.
+
+Each run is a separate process. Closing the page or stopping the workspace does not stop it, and the page shows its progress when you return. You cannot send a message while an agent is working, because Kestrel starts one turn for each attempt. Stop the attempt, then continue its session with a message.
+
+The workspace listens only on `127.0.0.1`. The link holds a secret token that changes each time you start the workspace, and your browser remembers it so that you can reopen the page. Anyone who has the link can start agents with your user account, so do not share it. The command refuses to start in an agent session marked with `KESTREL_AGENT_SESSION=1`. An agent runs with your user account and could still find the token, so the workspace is not a barrier against an agent you do not trust.
 
 ## Read existing run records
 

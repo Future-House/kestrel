@@ -1,43 +1,39 @@
-# Volery
+# Kestrel's interface
 
-**See a Python codebase as a live map in your editor.** Volery is an extension for editors based on VS Code. It draws
-repositories, packages, files and functions as blocks, links them by what they use and the data they pass, and opens
-down to the source.
+This folder holds the browser interface of [`kestrel workspace`](../docs/usage.md#open-the-workspace) and a code map for editors based on VS Code. The code map began as Volery, and the extension keeps that name.
 
-[![Checks](https://github.com/Future-House/volery/actions/workflows/checks.yml/badge.svg)](https://github.com/Future-House/volery/actions/workflows/checks.yml)
-[![Node 26+](https://img.shields.io/badge/Node-26%2B-3776AB)](package.json)
-[![Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-2563EB)](LICENSE)
+| Folder | Holds |
+|---|---|
+| `packages/workspace` | The workspace page: campaigns, tasks, checks, files, and controls. |
+| `packages/canvas` | Draws graphs. `drawing.tsx` draws blocks and links of any kind, and `app.tsx` is the code map. |
+| `packages/engine` | Reads Python and finds links. No editor or interface code. |
+| `packages/ui` | The theme and components. They come from [Feathers](https://github.com/Future-House/feathers), FutureHouse's design system, which is archived. The graph and code components were added here. |
+| `packages/shell-vscode` | The editor extension: starts the engine and shows the code map. |
+| `protocol-review` | The offline run review, which is built separately from Feathers. |
 
-[Quickstart](#quickstart) &nbsp; [Read the map](#read-the-map) &nbsp; [Ask an agent](#ask-an-agent) &nbsp; [Develop](#develop)
+## Develop
 
-Volery is at an early stage. It has been used only in Antigravity IDE 2.10.0 on macOS arm64.
-
-## Quickstart
-
-Install from source. You need Node 26, [uv](https://docs.astral.sh/uv/), and an editor based on VS Code 1.107 or later.
+You need Node 26 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/Future-House/volery.git
-cd volery
 npm ci
-npm run ty        # downloads ty, the Python language server that Volery runs
-npm run package   # writes packages/shell-vscode/dist/volery.vsix
+npm run ty         # downloads ty, the Python language server, for the tests and the extension
+npm run check      # types
+npm test           # engine, canvas and workspace
+npm run workspace  # writes the page and the engine into ../src/kestrel/workspace/assets
+node packages/workspace/test/browser.mjs   # works through a campaign in Chrome with scripted agents
 ```
 
-1. In your editor, run **Extensions: Install from VSIX** from the command palette and choose that file. It holds the ty
-   program for the computer that built it, so it works only on that platform.
+The browser test uses the Python in `../.venv`, which needs Kestrel with its `workspace` extra. Set `KESTREL_PYTHON` or `KESTREL_CHROME` to use other programs, and pass a folder to keep screenshots.
+
+## Use the map in an editor
+
+The extension has been used only in Antigravity IDE 2.10.0 on macOS arm64. `npm run package` writes `packages/shell-vscode/dist/volery.vsix`, which holds the ty program for the computer that built it and works only on that platform.
+
+1. In your editor, run **Extensions: Install from VSIX** from the command palette and choose that file.
 2. Open a folder with Python code, then click the Volery icon in the side bar.
-3. The map opens in a tab. A folder with several repositories shows one block for each. A single project shows its
-   packages.
 
-After you install a newer build, run **Developer: Reload Window** in each open window.
-
-To try the map in a browser with no editor, run it on the small project that the tests use, then open the address it
-prints. You see three blocks: `scripts`, `shop` and `stock`.
-
-```bash
-npm run dev -- packages/engine/test/fixture
-```
+After you install a newer build, run **Developer: Reload Window** in each open window. `npm run test:ide` clicks through the map in a real editor. It starts Antigravity from its usual place on macOS and does not run in CI. Set `VOLERY_IDE` to use another editor's program, or `VOLERY_VSIX` to test a built package.
 
 ## Read the map
 
@@ -72,30 +68,3 @@ send it, and you remove an attachment in the chat.
 This works only in Antigravity, through a command that Google does not document, so an update can break it. The file is
 in the editor's storage outside your project, and the agent may ask for permission to read it. If the chat cannot take
 the file, the map says so.
-
-## Develop
-
-| Folder | Holds |
-|---|---|
-| `packages/engine` | Reads Python and finds links. No editor or interface code. |
-| `packages/canvas` | Draws the map. No editor code. |
-| `packages/ui` | The theme and components that the map uses. They come from [Feathers](https://github.com/Future-House/feathers), FutureHouse's design system, which is archived. The graph and code components were added here. |
-| `packages/shell-vscode` | The extension: starts the engine and shows the canvas. |
-
-```bash
-npm run check      # types
-npm test           # engine and canvas
-npm run test:ide   # clicks through the map in a real editor
-```
-
-`test:ide` starts Antigravity from its usual place on macOS and does not run in CI. Set `VOLERY_IDE` to use another
-editor's program, or `VOLERY_VSIX` to test a built package.
-
-## Documentation
-
-- [Issues](https://github.com/Future-House/volery/issues) is the place to report a bug or propose a change.
-- The built package includes the licenses of the libraries inside it.
-
-**Citation.** If you use Volery in research, cite [this repository](https://github.com/Future-House/volery) and record the commit SHA you ran.
-
-**License.** [Apache 2.0](LICENSE).

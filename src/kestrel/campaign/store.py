@@ -92,6 +92,10 @@ class Refused(ValueError):
     """The campaign's state or limits do not allow this action."""
 
 
+class NotFound(Refused):
+    """The store holds nothing under this name."""
+
+
 def _left_running(group: int | None) -> bool:
     """Whether commands outlived the agent that led this process group.
 
@@ -204,7 +208,7 @@ class Store:
     def _one(db: sqlite3.Connection, table: str, identity: str) -> sqlite3.Row:
         row = db.execute(f"SELECT * FROM {table} WHERE id = ?", (identity,)).fetchone()
         if row is None:
-            raise Refused(f"No {table[:-1]} named {identity}.")
+            raise NotFound(f"No {table[:-1]} named {identity}.")
         return row
 
     def create(self, plan: Plan) -> None:
