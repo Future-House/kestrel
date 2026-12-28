@@ -1,0 +1,23 @@
+@import "tailwindcss" source(none);
+@import "tw-animate-css";
+@import "@volery/ui/theme.css";
+@source "./";
+@source "../../ui/src";
+
+:root { --font-family-mono: var(--vscode-editor-font-family, "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace); }
+html, body, #volery { height: 100%; margin: 0; padding: 0; }
+
+/* The hover card describes a block and must not cover the blocks under it. */
+[data-radix-popper-content-wrapper] { pointer-events: none; }
+/* The delay keeps a quick read from flashing. */
+.late { animation: late 0.1s 0.25s both; }
+@keyframes late { from { opacity: 0; } }
+/* The level being left stays on screen, faded, until the next one is read. */
+.canvas:has(> [data-slot="circular-progress"]) .react-flow { opacity: 0.25; transition: opacity 0.15s 0.25s; }
+
+/* React Flow turns the mouse off on nodes that cannot be dragged or selected. */
+.react-flow__node [data-slot="graph-node"], .react-flow__node [data-slot="code-view"] { pointer-events: all; }
+.react-flow__handle { opacity: 0; pointer-events: none; min-width: 0; min-height: 0; width: 1px; height: 1px; border: 0; }
+.react-flow { background: none; }
+.react-flow__attribution { background: none; color: var(--muted-foreground); }
+.react-flow__attribution a { color: inherit; }

@@ -1,0 +1,29 @@
+{
+  "name": "volery",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/Future-House/volery.git" },
+  "engines": { "node": ">=26" },
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "check": "tsc -p .",
+    "test": "node --test \"packages/*/test/*.test.ts\"",
+    "build": "node packages/shell-vscode/build.mjs",
+    "ty": "uv pip install --quiet --no-deps --require-hashes --target packages/shell-vscode/ty -r packages/shell-vscode/ty-requirements.txt",
+    "dev": "npm run build && node packages/canvas/dev-server.ts",
+    "package": "npm run build && cd packages/shell-vscode && vsce package --no-dependencies --skip-license --out dist/volery.vsix",
+    "test:ide": "npm run build && node packages/shell-vscode/test/run.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@types/vscode": "1.107.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  }
+}

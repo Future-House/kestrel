@@ -1,0 +1,5 @@
+{
+  "name": "@volery/canvas", "version": "0.0.1", "private": true, "license": "Apache-2.0", "type": "module",
+  "exports": { ".": "./src/main.tsx" },
+  "dependencies": { "@dagrejs/dagre": "3.1.5", "@volery/engine": "0.0.1", "@volery/ui": "0.0.1", "@xyflow/react": "13.1.0", "react": "19.3.1", "react-dom": "19.3.1" }
+}
