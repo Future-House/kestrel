@@ -99,7 +99,7 @@ export function App() {
       {failed && <div role="alert" className="bg-card flex items-start justify-between gap-3 border-b px-3 py-2 text-sm"><span className="text-signal-red whitespace-pre-wrap wrap-anywhere">{failed.subject} did not start. {failed.output.trim()}</span><Link className="shrink-0" onClick={() => setRead(new Set([...read_, failed.id]))}>Dismiss</Link></div>}
       {place.v === "code" ? <Code key={task?.id ?? ""} task={task?.id ?? ""} root={task ? task.workspace : overview?.code ?? null} target={target} jump={jump}
         give={async (name, text) => { if (!task?.retryable) throw new Error("Select a task that failed, was cancelled or is held. Kestrel can send context only with a new message to its agent."); setContext({ name, text }); }} />
-        : missing && !c ? <div className="p-6"><Problem>{missing}</Problem></div>
+        : missing && !c ? <div className="flex-1 p-6">{missing !== lost && <Problem>{missing}</Problem>}</div>
         : c && view ? <><Drawing view={view} at={c.id} go={(s) => go({ s })} onBackground={() => go({ s: undefined })}><p role="status" className="sr-only">{view.hint}</p></Drawing><Legend /></>
         : overview && !overview.campaigns.length && !wanted ? <div className="m-auto flex max-w-md flex-col items-center gap-3 p-6 text-center"><h2 className="text-base font-semibold">No campaigns yet</h2><p className="text-sm">A campaign holds a research question, the investigations that compete to answer it, and the tasks that agents do for each.</p><Button type="button" variant="brand" size="sm" onClick={() => setDialog("create")}>New campaign</Button></div> : <div className="flex-1" />}
     </main>

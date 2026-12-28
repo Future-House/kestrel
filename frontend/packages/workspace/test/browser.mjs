@@ -177,6 +177,13 @@ try {
   await until("the end of the long task", async () => (await drawn("long")).includes("Finished"));
   say("a task kept running while the browser was closed, and a new tab found it");
 
+  // A restarted workspace has a new token. Pasting its link into an open tab changes only the part after "#".
+  await page.run(`location.hash = "#token=old"`);
+  await page.shows("Open the link that kestrel workspace printed.");
+  await page.run(`location.hash = ${JSON.stringify(new URL(link).hash)}`);
+  await page.shows("Decide whether the reported affinity holds.");
+  say("a new link worked in a tab that was already open");
+
   await mkdir(join(root, "mine"));
   await page.click("New campaign");
   await page.type("Research question", "Does the form work?");
