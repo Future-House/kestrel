@@ -53,7 +53,7 @@ globalThis.document = {getElementById: () => ({
   }),
 })};
 
-const {bashCommand, bashOutputPreview, checkStatus, workerHealth} = await import("./record.ts");
+const {bashCommand, bashOutputPreview, checkStatus, obsLabel, workerHealth} = await import("./record.ts");
 
 test("Bash inspector resolves the recorded call and previews only saved text", () => {
   const [metrics, empty, missing, long] = results;
@@ -275,4 +275,10 @@ test("Subagents nest under their launch and leave the session total to the paren
   const unknown = await page("unrecognized-total", {tokens: {total: null}, cost: null});
   assert.deepEqual(unknown.sessionTotals("p").map(row => row[1]),
     Array(2).fill("Unavailable (unrecognized record format)"));
+});
+
+test("names the Codex handoff audit without relabelling other harnesses", () => {
+  const audit = id => ({id, ref: id, kind: "verification", monitor_outcome: "checked"});
+  assert.equal(obsLabel(audit("codex-handoff:turn")), "Codex handoff audit");
+  assert.notEqual(obsLabel(audit("handoff:antigravity")), "Codex handoff audit");
 });

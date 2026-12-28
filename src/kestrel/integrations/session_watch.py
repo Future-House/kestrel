@@ -81,8 +81,10 @@ def _fingerprint(path: Path) -> tuple:
         canonical = path.with_name("transcript.kestrel")
         if canonical not in sidecars:
             sidecars.append(canonical)
+    if path.name.startswith("rollout-"):
+        sidecars.append(path.with_suffix(".kestrel") / "handoffs")
     for sidecar in sidecars:
-        if sidecar.is_symlink():
+        if sidecar.is_symlink() or sidecar.parent.is_symlink():
             continue
         files = (
             [*sidecar.glob("*.json"), *sidecar.glob("*.warned")]
@@ -96,7 +98,9 @@ def _fingerprint(path: Path) -> tuple:
                 attrs = file.stat()
             except FileNotFoundError:
                 continue
-            info.append((file.name, attrs.st_ino, attrs.st_size, attrs.st_mtime_ns))
+            info.append((
+                str(file.relative_to(path.parent)), attrs.st_ino, attrs.st_size, attrs.st_mtime_ns,
+            ))
     return tuple(info)
 
 
