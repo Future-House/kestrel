@@ -471,27 +471,36 @@ def test_wall_timeout_is_incomplete_not_kosmos_complete(tmp_path):
 
 @pytest.mark.parametrize("phase", ["poll", "harvest"])
 def test_local_deadline_bounds_blocking_provider_calls(tmp_path, phase):
+    import signal
     import time
+
+    returned = []
+
+    def block():
+        # Expire the armed budget here, so a slow machine cannot spend it in an earlier phase.
+        assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 10
+        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        time.sleep(5)
+        returned.append(phase)
 
     class Slow(RecordingFake):
         def get_conversation(self, *args, **kwargs):
             if phase == "poll":
-                time.sleep(0.6)
+                block()
             return super().get_conversation(*args, **kwargs)
 
         def get_project(self, *args, **kwargs):
             if phase == "harvest":
-                time.sleep(0.6)
+                block()
             return super().get_project(*args, **kwargs)
 
     fake = Slow()
     mon = KosmosMonitor(
         fake, session_id=SESSION, project_id=PROJECT, dest=tmp_path,
-        observation_timeout_s=0.1,
+        observation_timeout_s=10,
     )
-    started = time.monotonic()
     state = mon.run()
-    assert time.monotonic() - started < 0.45
+    assert returned == []
     assert state["final"] and state["monitor_status"] == "incomplete"
     assert state["deadline_phase"] == phase
     assert state["harvest_partial"] is (phase == "harvest")
