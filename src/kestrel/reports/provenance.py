@@ -119,6 +119,8 @@ def build_research_record(
                 "source_path": session.source_path,
                 "retention": "external_source_not_copied",
                 "availability": "not_checked",
+                **({"parent_session_id": session.parent_session_id}
+                   if session.parent_session_id else {}),
                 **publication.model_dump(mode="json", exclude={"summary"}),
             }
         )
@@ -140,7 +142,7 @@ def build_research_record(
                         exclude={
                             key for key in (
                                 "tool_calls", "advisory", "workspace_path", "tool_command",
-                                "tool_path", "tool_exit_code", "model_telemetry",
+                                "tool_path", "tool_exit_code", "model_telemetry", "tool_denial",
                             )
                             if getattr(obs, key) is None
                         },
@@ -192,7 +194,8 @@ def build_research_record(
         )
     if "claude_jsonl/v1" in formats:
         limitations.append(
-            "Claude summaries cover saved main-thread records; forks can repeat parent history."
+            "Claude summaries cover one saved thread each; subagents are separate and forks can "
+            "repeat parent history."
         )
     if "gemini_jsonl/v1" in formats:
         limitations.append(

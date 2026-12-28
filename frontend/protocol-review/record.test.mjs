@@ -223,3 +223,56 @@ test("Paired-window tool results keep recorded model stops and reroutes visible"
     "saved-confirmation", "reroute", "saved-confirmation",
   ]);
 });
+
+test("Denied writes and session totals stay apart from execution errors", async () => {
+  const observations = [
+    tool("saved", "Write", "confirmation.json"),
+    {...tool("denied", "Write", "unapproved.json"), failed: true, tool_denial: "permission-rule"},
+    {id: "session-usage", ref: "s/session-usage", kind: "session_usage", parent_id: null,
+      usage: {tokens: {total: 33}, cost: {amount: 0.02, currency: "USD", kind: "estimate"}}},
+  ];
+  const record = await load("denied-write", {
+    index: {stages: [], workers: [], handoffs: [], submissions: []}, capture: {stores: []},
+    versions: {handoffs: [], submissions: [], deliveries: []}, raw: {},
+    record: {observations, findings: [], sources: [{session_id: "s", source_format: "claude_jsonl/v1"}],
+      summaries: [{session_id: "s", observation_refs: observations.map(obs => obs.ref)}]},
+  });
+  assert.deepEqual(record.runNodes("s").map(step => [step.key, step.detail, step.style]),
+    [["saved", "", ""], ["denied", "Permission denied", ""]]);
+  const {executionErrors, denials} = record.checkCounts(observations);
+  assert.deepEqual([executionErrors, denials], [0, 1]);
+  assert.equal(record.workerHealth("s").text, "1 denied action");
+});
+
+test("Subagents nest under their launch and leave the session total to the parent", async () => {
+  const launch = tool("launched", "Agent");
+  const total = usage => ({id: "session-usage", ref: "p/total", kind: "session_usage", parent_id: null, usage});
+  const page = (name, usage) => load(name, {
+    index: {stages: [], workers: [{parent: {session_id: "p", observation_id: "launched"},
+      child_session_id: "p/agent-a", label: "Explore subagent"}], handoffs: [], submissions: [],
+    session_labels: {}},
+    capture: {stores: []}, versions: {handoffs: [], submissions: [], deliveries: []}, raw: {},
+    record: {
+      observations: [launch, total(usage), tool("copied", "Bash"),
+        {...tool("refused", "Bash"), failed: true, tool_denial: "user-rejected"}],
+      findings: [],
+      sources: [{session_id: "p", source_format: "claude_jsonl/v1"},
+        {session_id: "p/agent-a", source_format: "claude_jsonl/v1", parent_session_id: "p"}],
+      summaries: [
+        {session_id: "p", observation_refs: [launch.ref, "p/total"], summary: {assistant_messages: 1}},
+        {session_id: "p/agent-a", observation_refs: ["copied", "refused"].map(id => tool(id).ref),
+          summary: {assistant_messages: 1}},
+      ],
+    },
+  });
+  const known = await page("subagents", {tokens: {total: 55},
+    cost: {amount: 0.02, currency: "USD", kind: "estimate"}});
+  const nodes = known.workerNodes({name: "Claude Code", sessions: ["p", "p/agent-a"]}, new Set(["p"]));
+  assert.equal(nodes.find(node => node.key === "worker/p/agent-a").parent, JSON.stringify(["p", "launched"]));
+  assert.deepEqual(known.sessionTotals("p").map(row => row[1]), ["55", "USD 0.0200"]);
+  assert.deepEqual(known.sessionTotals("p/agent-a").map(row => row[1]), ["Included in the parent session total"]);
+  assert.deepEqual([known.uncheckedCommands("p"), known.uncheckedCommands("p/agent-a")], [0, 1]);
+  const unknown = await page("unrecognized-total", {tokens: {total: null}, cost: null});
+  assert.deepEqual(unknown.sessionTotals("p").map(row => row[1]),
+    Array(2).fill("Unavailable (unrecognized record format)"));
+});
