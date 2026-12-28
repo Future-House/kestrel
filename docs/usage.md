@@ -693,6 +693,63 @@ The watch opens each database read-only, in one short transaction per poll, and 
 - Models are compared by provider and name, not by settings such as effort.
 - Only database layout 3 is read. A database with another layout, one that is busy, one left in the middle of a write, and a deleted folder each get their own finding.
 
+## Run a campaign of agent tasks
+
+`kestrel campaign` runs declared tasks through agents that speak the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) and keeps a durable record in one SQLite file. Checking work with `kestrel audit` does not use it. Install the `acp` extra (`fhkestrel[acp]`) and an ACP agent, then write a plan:
+
+```yaml
+schema_version: kestrel.campaign/v1
+id: binding-review
+objective: Decide whether the reported affinity holds.
+limits: {max_usd: 10, max_attempts: 6, attempt_seconds: 1800}
+agents:
+  reader: {command: [my-acp-agent], env: [MY_AGENT_API_KEY]}
+investigations:
+  - id: affinity
+    objective: Extract and check the measurements.
+    tasks:
+      - id: extract
+        agent: reader
+        workspace: extract
+        prompt: Read paper.txt and write the measurements to values.csv.
+        outputs: [values.csv]
+        reserve_usd: 3
+      - id: check
+        agent: reader
+        workspace: check
+        prompt: Check the units in values.csv and write your findings to report.md.
+        depends_on: [extract]
+        outputs: [report.md]
+        reserve_usd: 3
+```
+
+Create each workspace directory first. `env` lists the names of variables to pass to the agent, because the store must not hold secret values.
+
+```sh
+kestrel campaign create plan.yaml
+kestrel campaign run binding-review
+kestrel campaign status binding-review
+```
+
+`create` starts nothing. `run` starts each ready task once, one at a time, and the agents can spend money. A task succeeds when the agent ends its turn normally and every declared output exists. Kestrel archives those outputs by SHA-256 and places the same bytes in the workspace of each dependent task. Success does not mean that the science is correct, so audit the outputs separately.
+
+Task IDs have the form `campaign/investigation/task`, and attempts add a number, such as `binding-review/affinity/extract#1`. An attempt ends in one of four states:
+
+| State | Meaning | Next step |
+|---|---|---|
+| `succeeded` | The turn ended and the outputs were archived. | None |
+| `failed` | The agent reported an error, an output is missing, or a limit stopped the turn. | `kestrel campaign retry TASK` |
+| `cancelled` | The agent confirmed that it stopped after `kestrel campaign cancel TASK`. | `retry` to run it again |
+| `unknown` | The controller or agent stopped during the turn, so work may have happened. | Check what the attempt did, then `kestrel campaign resolve ATTEMPT --outcome failed --by NAME --reason TEXT` |
+
+Kestrel records the intent to send a prompt before sending it and never repeats an `unknown` attempt by itself. An attempt that ends before its prompt is sent does not count, and the next `run` starts the task again. `retry --resume` continues the agent's earlier session if the agent supports that, and otherwise fails before sending. `retry --agent NAME` uses another agent from the plan. A retry without `--resume` refuses to start while old outputs are in the workspace.
+
+`max_usd` is enforced by reservation: an attempt starts only if its `reserve_usd` fits within the limit, and Kestrel asks the agent to stop once its reported cost passes the reservation. The agent may spend more before it stops. An agent that reports no cost is charged its whole reservation, and Kestrel cannot detect that it spent more, so also set a limit with the provider.
+
+Kestrel denies every permission request and records it, so an agent acts only within the permissions its own configuration grants. The agent runs with your user account, and a workspace directory does not confine it. Keep the store outside every workspace. It contains prompts, replies, tool titles, agent logs, and outputs, so keep it private. When an attempt ends, Kestrel stops every process left in the agent's process group. If the controller is killed while the agent or one of its commands keeps running, the attempt stays `running`, and `status` shows the process group to stop. Campaigns require macOS or Linux. The automated tests use a scripted agent. We also ran short campaigns with Claude Code 2.1.353 through `claude-agent-acp` 0.120.1 and have not tried other agents.
+
+To use Claude Code, install [`@agentclientprotocol/claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) and set the agent's command to `[claude-agent-acp]`. The agent loads your Claude Code settings, so commands that those settings allow run without asking Kestrel. To make it ask, and so be denied, add an `ask` rule to `.claude/settings.json` in the workspace.
+
 ## Read existing run records
 
 `kestrel.models.run.load_bench_run()` validates decoded `run.json`, and `kestrel.api.store.RunStore` opens saved runs. `kestrel.api.usage.UsageStore` projects saved measurements, and `kestrel.api.run_review.run_review()` links execution and evidence records that may contain excerpts. Keep these projections private unless cleared for disclosure. See [pipeline packages](pipelines.md) for stage execution and recovery. To reproduce software retired from a frozen study, use the pinned historical revision and environment rather than substituting a new method.

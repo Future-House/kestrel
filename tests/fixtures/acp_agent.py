@@ -1,0 +1,133 @@
+"""A scripted ACP agent. Prompts hold one directive per line; no model is called."""
+
+import asyncio
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from acp import PROTOCOL_VERSION, RequestError, run_agent
+from acp.schema import (
+    AgentCapabilities,
+    AgentMessageChunk,
+    Cost,
+    CumulativeUsage,
+    Implementation,
+    InitializeResponse,
+    LoadSessionResponse,
+    NewSessionResponse,
+    PermissionOption,
+    PromptResponse,
+    ResumeSessionResponse,
+    SessionCapabilities,
+    SessionResumeCapabilities,
+    TextContentBlock,
+    ToolCallStart,
+    ToolCallUpdate,
+    UsageUpdate,
+)
+
+LOG, FEATURES = Path(sys.argv[1]), set(sys.argv[2:])
+
+
+def log(line):
+    with LOG.open("a") as stream:
+        stream.write(line + "\n")
+
+
+class Agent:
+    def on_connect(self, conn):
+        self.conn = conn
+        self.cancelled = asyncio.Event()
+
+    async def initialize(self, protocol_version, **_):
+        log("start " + os.environ.get("KESTREL_AGENT_SESSION", "unset"))
+        resume = SessionResumeCapabilities() if "resume" in FEATURES else None
+        return InitializeResponse(
+            protocol_version=99 if "future" in FEATURES else PROTOCOL_VERSION,
+            agent_capabilities=AgentCapabilities(
+                load_session="load" in FEATURES,
+                session_capabilities=SessionCapabilities(resume=resume),
+            ),
+            agent_info=Implementation(name="scripted", version="1.0"),
+        )
+
+    async def new_session(self, cwd, **_):
+        log(f"new {cwd}")
+        if "login" in FEATURES:
+            raise RequestError.auth_required()
+        return NewSessionResponse(session_id=f"session-{os.getpid()}")
+
+    async def load_session(self, cwd, session_id, **_):
+        log(f"load {session_id}")
+        await self.say(session_id, "old reply")
+        await self.conn.session_update(
+            session_id, ToolCallStart(session_update="tool_call", tool_call_id="old", title="old")
+        )
+        return LoadSessionResponse()
+
+    async def resume_session(self, cwd, session_id, **_):
+        log(f"resume {session_id}")
+        return ResumeSessionResponse()
+
+    async def cancel(self, session_id, **_):
+        log("cancel")
+        self.cancelled.set()
+
+    async def say(self, session_id, text):
+        await self.conn.session_update(session_id, AgentMessageChunk(
+            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=text)
+        ))
+
+    async def prompt(self, session_id, prompt, **_):
+        log("prompt")
+        for line in prompt[0].text.splitlines():
+            verb, _, rest = line.partition(" ")
+            if verb == "write":
+                name, _, text = rest.partition(" ")
+                Path(name).write_text(text)
+            elif verb == "warn":
+                print(rest, file=sys.stderr, flush=True)
+            elif verb == "say":
+                await self.say(session_id, rest)
+            elif verb == "cost":
+                await self.conn.session_update(session_id, UsageUpdate(
+                    session_update="usage_update", used=1, size=10,
+                    cost=Cost(amount=float(rest), currency="USD"),
+                    cumulative_usage=CumulativeUsage(total_tokens=100),
+                ))
+            elif verb == "tool":
+                await self.conn.session_update(session_id, ToolCallStart(
+                    session_update="tool_call", tool_call_id="t1", title=rest, kind="execute"
+                ))
+            elif verb == "ask":
+                answer = await self.conn.request_permission(
+                    session_id=session_id,
+                    tool_call=ToolCallUpdate(tool_call_id="t1", title=rest, kind="execute"),
+                    options=[
+                        PermissionOption(option_id="yes", name="Allow", kind="allow_once"),
+                        PermissionOption(option_id="no", name="Reject", kind="reject_once"),
+                    ],
+                )
+                log(f"answer {answer.outcome.option_id}")
+            elif verb == "child":
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                log(f"child {child.pid}")
+            elif verb == "wait":
+                await self.cancelled.wait()
+                return PromptResponse(stop_reason="cancelled")
+            elif verb == "block":
+                time.sleep(60)  # Stops the event loop, so closed input goes unnoticed.
+            elif verb == "ignore":
+                await asyncio.sleep(60)
+            elif verb == "crash":
+                os._exit(3)
+            elif verb == "error":
+                raise RequestError(-32000, rest)
+            elif verb == "stop":
+                return PromptResponse(stop_reason=rest)
+        return PromptResponse(stop_reason="end_turn")
+
+
+asyncio.run(run_agent(Agent()))

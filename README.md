@@ -12,6 +12,7 @@
 | --- | --- |
 | **Monitor an agent as it works** | Checks triggered by supported writes to declared evidence, with the finding retained alongside the tool event. |
 | **Review a run** | A local HTML review that connects failures and rechecks to criteria, artifacts, and recorded tool actions. |
+| **Run a campaign of agent tasks** | Optional [durable task runs](docs/usage.md#run-a-campaign-of-agent-tasks) with hashed handoffs, spending limits, and recovery after a crash. |
 | **Check an artifact on its own** | A deterministic audit of local evidence such as quoted text, evaluation splits, or approved file digests. |
 
 ## Quickstart

@@ -38,11 +38,14 @@ edison = ["edison-client>=0.18"]
 sql = ["psycopg[binary]>=3.2,<4"]
 # Optional development-only prompt search; offline reflection needs no provider SDK.
 gepa = ["gepa==0.1.4"]
+# Campaign agents that speak the Agent Client Protocol over stdio.
+acp = ["agent-client-protocol>=1.2,<2"]
 # Excel evidence export and import.
 review = ["openpyxl>=3.1,<4"]
 # Offline publication figures for saved-batch reports.
 reports = ["matplotlib>=3.8,<4"]
 dev = [
+    "agent-client-protocol>=1.2,<2",
     "pytest>=8",
     "pytest-asyncio>=0.23",
     "httpx>=0.28,<1",
