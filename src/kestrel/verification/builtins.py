@@ -12,10 +12,20 @@ from pydantic import Field
 
 from kestrel.models.common import StrictModel
 from kestrel.models.scoped_evidence import ScopedProposal
-from kestrel.verification import Result, Span, Status, Text, Verifier
+from kestrel.verification import (
+    Result,
+    Span,
+    Status,
+    StreamingVerifier,
+    Text,
+    Verifier,
+    VerifierSpec,
+)
 from kestrel.verification.balance import PAIRED_DIRECTION_BALANCE
 from kestrel.verification.design import BATCH_CONFOUNDING
 from kestrel.verification.scientific import SCIENTIFIC
+from kestrel.verification.sequence_handoff import FLUORESCENCE_SFT_HANDOFF
+from kestrel.verification.sequence_handoff import VERIFIER_ID as FLUORESCENCE_SFT_ID
 from kestrel.verification.subset import SUBSET_FRACTION
 from kestrel.verification.tabular import (
     CSV_ROW_COUNT,
@@ -140,9 +150,10 @@ def _inventory_split(inputs: Mapping[str, bytes]) -> Result:
     )
 
 
-BUILTINS: Mapping[str, Verifier] = MappingProxyType(
+BUILTINS: Mapping[str, VerifierSpec] = MappingProxyType(
     {
         **SCIENTIFIC,
+        FLUORESCENCE_SFT_ID: FLUORESCENCE_SFT_HANDOFF,
         "batch_confounding/v1": BATCH_CONFOUNDING,
         "paired_direction_balance/v1": PAIRED_DIRECTION_BALANCE,
         "subset_fraction/v1": SUBSET_FRACTION,
@@ -181,7 +192,7 @@ BUILTINS: Mapping[str, Verifier] = MappingProxyType(
 )
 
 
-def project_registry(spec: str) -> dict[str, Verifier]:
+def project_registry(spec: str) -> dict[str, VerifierSpec]:
     """Extend built-ins from an explicitly authorized, trusted Python module."""
     module, separator, attribute = spec.partition(":")
     if not module or not separator or not attribute.isidentifier():
@@ -191,8 +202,12 @@ def project_registry(spec: str) -> dict[str, Verifier]:
         raise ValueError("registry attribute must be a mapping")
     registry = dict(BUILTINS)
     for name, verifier in supplied.items():
-        if not isinstance(name, str) or not name.strip() or not isinstance(verifier, Verifier):
-            raise ValueError("registry entries must map nonempty IDs to Verifier instances")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(verifier, (Verifier, StreamingVerifier))
+        ):
+            raise ValueError("registry entries must map nonempty IDs to verifier instances")
         if name in registry:
             raise ValueError(f"registry cannot replace built-in verifier: {name}")
         registry[name] = verifier
