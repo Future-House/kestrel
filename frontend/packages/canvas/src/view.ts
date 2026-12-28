@@ -22,26 +22,34 @@ export function toggle(p: Place, id: string): Place {
 }
 
 /** What the card shows when the mouse rests on a block. `text` is the author's own description, or "". */
-export interface About { kind: string; text: string; facts: string[] }
+export interface About { kind: string; text: string; facts: string[]; }
 
-export interface Block {
+export type Tone = "plain" | "blue" | "green" | "red" | "violet";
+
+/** `P` names a place that a click can lead to. */
+export interface Block<P = Place> {
   id: string; x: number; y: number; width: number; height: number;
-  label: string; detail: string; code: boolean;
+  label: string; detail: string; detailTone?: Tone; code: boolean;
+  /** A second line that says something different in kind from `detail`. */
+  mark?: { text: string; tone: Tone };
   tone: "main" | "outside" | "unknown";
   selected: boolean; dim: boolean;
   about: About;
   /** The code does not show data moving to or from this block, so its place is a guess. */
   guess?: boolean;
   /** Where a double-click leads. */
-  open?: Place;
+  open?: P;
   /** Where a click leads. A block without a place cannot be clicked. */
-  go?: Place;
+  go?: P;
 }
-/** Arrows run from what is used to what uses it, as the blocks do. In a function's source they run from a line to what it calls. */
-export interface Wire { from: string; to: string; kind: "uses" | "usedBy" | "unknown" | "flow"; line?: number }
+/** A titled area behind some blocks, which can be selected by its title. */
+export interface Group<P> { id: string; label: string; detail?: string; x: number; y: number; width: number; height: number; selected: boolean; go: P }
+/** `needs` is a declared dependency, and `delivered` is one whose files were handed over. The other kinds are read from source code.
+ *  Arrows run from what is used to what uses it, as the blocks do. In a function's source they run from a line to what it calls. */
+export interface Wire { from: string; to: string; kind: "uses" | "usedBy" | "unknown" | "flow" | "needs" | "delivered"; line?: number }
 export interface CodeLine { number: number; text: string; mark: "uses" | "unknown" | "unclear" | null; note?: string; fold?: { start: number; label: string; count: number } }
 export interface Code { id: string; x: number; y: number; width: number; lines: CodeLine[] }
-export interface View { blocks: Block[]; wires: Wire[]; code?: Code; frame?: { label: string; x: number; y: number; width: number; height: number };
+export interface View<P = Place> { blocks: Block<P>[]; wires: Wire[]; groups?: Group<P>[]; code?: Code; frame?: { label: string; x: number; y: number; width: number; height: number };
   /** What a screen reader says about the view. */
   hint: string }
 
@@ -238,7 +246,7 @@ export function symbolView(p: Project, d: SymbolDetail, unfolded: ReadonlySet<nu
 export type Spots = Record<string, { x: number; y: number }>;
 
 /** Puts blocks where the user dragged them. The frame grows to hold its own blocks. */
-export function moved(v: View, spots: Spots | undefined): View {
+export function moved<P>(v: View<P>, spots: Spots | undefined): View<P> {
   if (!spots) return v;
   const blocks = v.blocks.map((b) => ({ ...b, ...spots[b.id] })), main = blocks.filter((b) => b.tone === "main");
   if (!v.frame || !main.length) return { ...v, blocks };
