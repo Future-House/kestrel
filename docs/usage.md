@@ -731,7 +731,7 @@ kestrel campaign run binding-review
 kestrel campaign status binding-review
 ```
 
-`create` starts nothing. `run` starts each ready task once, one at a time, and the agents can spend money. A task succeeds when the agent ends its turn normally and every declared output exists. Kestrel archives those outputs by SHA-256 and places the same bytes in the workspace of each dependent task. Success does not mean that the science is correct, so audit the outputs separately.
+`create` starts nothing. `run` starts each ready task once, one at a time, and the agents can spend money. A task succeeds when the agent ends its turn normally and every declared output exists. Kestrel archives those outputs by SHA-256 and places the same bytes in the workspace of each dependent task. Success does not mean that the science is correct. Add a [check](#hold-dependent-tasks-until-a-check-passes) to test the outputs.
 
 Task IDs have the form `campaign/investigation/task`, and attempts add a number, such as `binding-review/affinity/extract#1`. An attempt ends in one of four states:
 
@@ -749,6 +749,35 @@ Kestrel records the intent to send a prompt before sending it and never repeats 
 Kestrel denies every permission request and records it, so an agent acts only within the permissions its own configuration grants. The agent runs with your user account, and a workspace directory does not confine it. Keep the store outside every workspace. It contains prompts, replies, tool titles, agent logs, and outputs, so keep it private. When an attempt ends, Kestrel stops every process left in the agent's process group. If the controller is killed while the agent or one of its commands keeps running, the attempt stays `running`, and `status` shows the process group to stop. Campaigns require macOS or Linux. The automated tests use a scripted agent. We also ran short campaigns with Claude Code 2.1.353 through `claude-agent-acp` 0.120.1 and have not tried other agents.
 
 To use Claude Code, install [`@agentclientprotocol/claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp) and set the agent's command to `[claude-agent-acp]`. The agent loads your Claude Code settings, so commands that those settings allow run without asking Kestrel. To make it ask, and so be denied, add an `ask` rule to `.claude/settings.json` in the workspace.
+
+### Hold dependent tasks until a check passes
+
+A task can name a [verification project](#verify-scientific-work) that checks its outputs:
+
+```yaml
+      - id: extract
+        agent: reader
+        workspace: extract
+        prompt: Copy the sentence that reports the sample size into quote.json.
+        outputs: [quote.json]
+        check: checks/kestrel.verify.json
+```
+
+When the agent's turn succeeds, Kestrel audits the archived outputs. If a required check does not pass, the task is `held` and its dependent tasks stay `blocked`. A check that is unverified or cannot run also holds the task. `kestrel campaign status` lists the checks that did not pass and the path of the full audit report. To continue, use `kestrel campaign retry TASK`. Kestrel does not tell the agent why the check failed, and no command overrides a held task. Set `on_failed_check: record` to keep the result without holding anything.
+
+`create` stores the project and every reference file beside it, so an agent cannot change them during the campaign. Later edits to those files have no effect. Each evidence path must name one of the task's outputs, an output of a task it directly depends on, or a file beside the project. Only the built-in verifiers are available, and most of them read files up to 1 MiB; a larger output is held. A passed check establishes only what its verifier states.
+
+### Abandon an investigation
+
+```sh
+kestrel campaign abandon binding-review/affinity --by NAME \
+  --reason "The assay cannot resolve the difference." \
+  --reopen-when "A calibrated assay is available."
+```
+
+Kestrel then starts no attempts in that investigation, and `run` no longer waits for its tasks. Its results, costs, reason, and reopening condition stay in the record. Kestrel does not evaluate the condition; a person runs `kestrel campaign reopen INVESTIGATION --by NAME --reason TEXT` when it is met. Cancel any active attempt before abandoning. Both commands refuse to run in an agent session marked with `KESTREL_AGENT_SESSION=1`.
+
+Opening a store from an earlier version upgrades it in place, after which the earlier version refuses to use it. Finish running campaigns before you upgrade Kestrel.
 
 ## Read existing run records
 

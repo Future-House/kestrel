@@ -32,6 +32,11 @@ def _errors() -> Iterator[None]:
         raise typer.Exit(2) from error
 
 
+def _require(*values: str) -> None:
+    if not all(value.strip() for value in values):
+        raise ValueError("Every option needs a value.")
+
+
 def _report(subject: str, state: str, reason: str | None) -> None:
     typer.echo(f"{subject}: {state}" + (f". {reason}" if reason else ""))
 
@@ -70,7 +75,7 @@ def retry(
     agent: Annotated[str | None, typer.Option(help="Use another agent from the plan.")] = None,
     store: StoreOption = DEFAULT,
 ) -> None:
-    """Start a new attempt at a failed or cancelled task."""
+    """Start a new attempt at a failed, cancelled or held task."""
     from kestrel.campaign.acp import acp_agent
     from kestrel.campaign.controller import run_task
 
@@ -105,9 +110,17 @@ def status(
         f"Charged ${view['charged_usd']:.2f}" + (f" of ${limit:.2f}" if limit else "")
         + f". Attempts without a reported cost: {view['attempts_without_cost']}."
     )
+    for item in view["investigations"]:
+        if gone := item["abandoned"]:
+            typer.echo(
+                f"{item['id']} was abandoned by {gone['by']}. {gone['reason']} "
+                f"Reopen when: {gone['reopen_when']}"
+            )
     for task in view["tasks"]:
         last = task["attempts"][-1] if task["attempts"] else None
-        _report(task["id"], task["status"], last["reason"] if last else None)
+        _report(task["id"], task["status"], opened.explanation(last["id"]) if last else None)
+        if last and last["checked"] and (report := last["checked"]["report_sha256"]):
+            typer.echo(f"  Check report: {opened.artifact(report)}")
         if last and last["state"] in ("failed", "unknown"):
             typer.echo(f"  Agent log: {last['log']}")
         if last and last["state"] in ("starting", "running"):
@@ -149,5 +162,38 @@ def resolve(
         refuse_in_agent_session("campaign resolve")
         if outcome not in ("succeeded", "failed") or not by.strip() or not reason.strip():
             raise ValueError("Give an outcome of succeeded or failed, a person and a reason.")
-        state = Store(store).open().finish(attempt, State(outcome), by=by, reason=reason)
-    _report(attempt, state, reason)
+        opened = Store(store).open()
+        state = opened.finish(attempt, State(outcome), by=by, reason=reason)
+        explanation = opened.explanation(attempt)
+    _report(attempt, state, explanation)
+
+
+@app.command()
+def abandon(
+    investigation: Annotated[str, typer.Argument(help="CAMPAIGN/INVESTIGATION")],
+    by: Annotated[str, typer.Option(help="Person making the decision.")],
+    reason: Annotated[str, typer.Option(help="Why the investigation stops.")],
+    reopen_when: Annotated[str, typer.Option(help="What would justify reopening it.")],
+    store: StoreOption = DEFAULT,
+) -> None:
+    """Stop new attempts in an investigation. Its record, results and costs stay."""
+    with _errors():
+        refuse_in_agent_session("campaign abandon")
+        _require(by, reason, reopen_when)
+        Store(store).open().abandon(investigation, by=by, reason=reason, reopen_when=reopen_when)
+    typer.echo(f"Abandoned {investigation}.")
+
+
+@app.command()
+def reopen(
+    investigation: Annotated[str, typer.Argument(help="CAMPAIGN/INVESTIGATION")],
+    by: Annotated[str, typer.Option(help="Person making the decision.")],
+    reason: Annotated[str, typer.Option(help="What changed.")],
+    store: StoreOption = DEFAULT,
+) -> None:
+    """Allow attempts in an abandoned investigation again."""
+    with _errors():
+        refuse_in_agent_session("campaign reopen")
+        _require(by, reason)
+        Store(store).open().reopen(investigation, by=by, reason=reason)
+    typer.echo(f"Reopened {investigation}.")

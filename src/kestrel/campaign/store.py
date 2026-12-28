@@ -22,10 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from kestrel.api.files import atomic_write_bytes, sha256_bytes
+from kestrel.campaign.gate import Checked, Gate, load_gate, run_gate, summarize
 from kestrel.campaign.plan import AgentSpec, Limits, Plan
 from kestrel.models.handoff import HandoffManifest, HandoffOutput
 
-SCHEMA_VERSION = 1
 _SCHEMA = """
 CREATE TABLE campaigns (
     id TEXT PRIMARY KEY, objective TEXT NOT NULL, limits TEXT NOT NULL, agents TEXT NOT NULL,
@@ -62,6 +62,16 @@ CREATE TABLE events (
 """
 
 
+_UPGRADES = {
+    2: """
+ALTER TABLE tasks ADD COLUMN gate TEXT;
+ALTER TABLE attempts ADD COLUMN checked TEXT;
+ALTER TABLE investigations ADD COLUMN abandoned TEXT;
+""",
+}
+SCHEMA_VERSION = max(_UPGRADES)
+
+
 class State(StrEnum):
     STARTING = "starting"  # Recorded; the prompt has not been sent.
     RUNNING = "running"  # The prompt was sent, or was about to be.
@@ -72,6 +82,9 @@ class State(StrEnum):
 
 
 ACTIVE = (State.STARTING, State.RUNNING)
+# A task also has these states, which no attempt has.
+HELD = "held"  # The attempt succeeded, but a required check did not pass.
+ABANDONED = "abandoned"  # Not started, in an abandoned investigation.
 
 
 class Refused(ValueError):
@@ -131,6 +144,7 @@ class Store:
 
     def open(self, *, create: bool = False) -> Store:
         if self.path.is_file():
+            self._upgrade()
             return self
         if not create:
             raise Refused(f"No campaign store at {self.root}.")
@@ -140,7 +154,10 @@ class Store:
         os.close(fd)
         db = sqlite3.connect(name)
         try:
-            db.executescript(f"BEGIN; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+            changes = "".join(_UPGRADES.values())
+            db.executescript(
+                f"BEGIN; {_SCHEMA} {changes} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            )
         finally:
             db.close()
         try:
@@ -150,6 +167,27 @@ class Store:
         finally:
             os.unlink(name)
         return self
+
+    def _upgrade(self) -> None:
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            if db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                # Read again: another process may have upgraded the store meanwhile.
+                found = db.execute("PRAGMA user_version").fetchone()[0]
+                for version, changes in _UPGRADES.items():
+                    if version > found:
+                        for statement in filter(str.strip, changes.split(";")):
+                            db.execute(statement)
+                db.execute(f"PRAGMA user_version = {max(found, SCHEMA_VERSION)}")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("COMMIT")
+        finally:
+            db.close()
 
     def _event(
         self, db: sqlite3.Connection, campaign: str, subject: str, kind: str, /, **data: Any
@@ -175,6 +213,13 @@ class Store:
                     f"The campaign store is inside the workspace of task {task.id}, where an "
                     "agent could edit it. Choose a store outside every workspace."
                 )
+        gates = {}
+        for item in plan.investigations:
+            outputs = {task.id: set(task.outputs) for task in item.tasks}
+            for task in item.tasks:
+                if task.check is not None:
+                    produced = outputs[task.id].union(*(outputs[n] for n in task.depends_on))
+                    gates[item.id, task.id] = load_gate(task, produced, self._archive)
         with self.transaction() as db:
             if db.execute("SELECT 1 FROM campaigns WHERE id = ?", (plan.id,)).fetchone():
                 raise Refused(f"Campaign {plan.id} already exists.")
@@ -186,16 +231,19 @@ class Store:
             for item in plan.investigations:
                 investigation = f"{plan.id}/{item.id}"
                 db.execute(
-                    "INSERT INTO investigations VALUES (?, ?, ?)",
+                    "INSERT INTO investigations (id, campaign_id, objective) VALUES (?, ?, ?)",
                     (investigation, plan.id, item.objective),
                 )
                 for task in item.tasks:
                     identity = f"{investigation}/{task.id}"
+                    gate = gates.get((item.id, task.id))
                     db.execute(
                         "INSERT INTO tasks (id, campaign_id, investigation_id, prompt, agent,"
-                        " workspace, outputs, reserve_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        " workspace, outputs, reserve_usd, gate)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (identity, plan.id, investigation, task.prompt, task.agent,
-                         task.workspace, json.dumps(task.outputs), task.reserve_usd),
+                         task.workspace, json.dumps(task.outputs), task.reserve_usd,
+                         gate.model_dump_json() if gate else None),
                     )
                     db.executemany(
                         "INSERT INTO dependencies VALUES (?, ?)",
@@ -226,10 +274,17 @@ class Store:
     def _status(self, db: sqlite3.Connection, task: sqlite3.Row) -> str:
         """Derived from the attempts, so a task and its attempts cannot disagree."""
         if attempts := self._attempts(db, task["id"]):
-            return attempts[-1]["state"]
+            return HELD if self._holds(attempts[-1]) else attempts[-1]["state"]
         if task["withdrawn"]:
             return State.CANCELLED
+        if self._one(db, "investigations", task["investigation_id"])["abandoned"]:
+            return ABANDONED
         return "blocked" if self._unmet(db, task["id"]) else "ready"
+
+    @staticmethod
+    def _holds(attempt: sqlite3.Row) -> bool:
+        checked = json.loads(attempt["checked"] or "{}")
+        return checked.get("status") == "incomplete" and checked["blocks"]
 
     def _unmet(self, db: sqlite3.Connection, task: str) -> list[str]:
         needs = db.execute(
@@ -272,9 +327,11 @@ class Store:
                     "SELECT * FROM attempts WHERE task_id = ? ORDER BY seq", (task["id"],)
                 ).fetchall()
                 tasks.append({
-                    "id": task["id"], "status": self._status(db, task),
+                    "id": task["id"], "investigation": task["investigation_id"],
+                    "status": self._status(db, task),
                     "attempts": [
                         {**dict(a), "handoff": json.loads(a["handoff"]) if a["handoff"] else None,
+                         "checked": json.loads(a["checked"]) if a["checked"] else None,
                          "log": str(self.log_path(a["id"]))}
                         for a in attempts
                     ],
@@ -287,6 +344,14 @@ class Store:
                 "id": campaign, "objective": row["objective"], "paused": bool(row["paused"]),
                 "limits": json.loads(row["limits"]), "charged_usd": self._charged(db, campaign),
                 "attempts_without_cost": unknown, "tasks": tasks,
+                "investigations": [
+                    {"id": item["id"], "objective": item["objective"],
+                     "abandoned": json.loads(item["abandoned"]) if item["abandoned"] else None}
+                    for item in db.execute(
+                        "SELECT * FROM investigations WHERE campaign_id = ? ORDER BY rowid",
+                        (campaign,),
+                    )
+                ],
             }
 
     def events(self, campaign: str) -> list[dict[str, Any]]:
@@ -330,11 +395,16 @@ class Store:
             attempts = self._attempts(db, task_id)
             last = attempts[-1] if attempts else None
             status = self._status(db, task)
+            investigation = self._one(db, "investigations", task["investigation_id"])
+            if investigation["abandoned"]:
+                raise Refused(
+                    f"Investigation {investigation['id']} is abandoned. Reopen it first."
+                )
             if retry:
-                if status not in (State.FAILED, State.CANCELLED):
+                if status not in (State.FAILED, State.CANCELLED, HELD):
                     raise Refused(
                         f"Task {task_id} is {status}. "
-                        "Only a failed or cancelled task can be retried."
+                        "Only a failed, cancelled or held task can be retried."
                     )
                 if unmet := self._unmet(db, task_id):
                     raise Refused(f"Task {task_id} still needs {', '.join(unmet)}.")
@@ -475,6 +545,36 @@ class Store:
             )
         return cost
 
+    def abandon(self, investigation: str, *, by: str, reason: str, reopen_when: str) -> None:
+        """Stop new attempts in an investigation and keep why, and what would reopen it."""
+        with self.transaction() as db:
+            row = self._one(db, "investigations", investigation)
+            if row["abandoned"]:
+                raise Refused(f"Investigation {investigation} is already abandoned.")
+            active = db.execute(
+                "SELECT a.id FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE"
+                " t.investigation_id = ? AND a.state IN ('starting','running')", (investigation,),
+            ).fetchone()
+            if active:
+                raise Refused(f"Attempt {active['id']} is still active. Cancel it first.")
+            decision = {"by": by, "reason": reason, "reopen_when": reopen_when}
+            decision["at"] = self._event(
+                db, row["campaign_id"], investigation, "abandoned", **decision
+            )
+            db.execute(
+                "UPDATE investigations SET abandoned = ? WHERE id = ?",
+                (json.dumps(decision), investigation),
+            )
+
+    def reopen(self, investigation: str, *, by: str, reason: str) -> None:
+        """Allow attempts again. The abandonment stays in the event log."""
+        with self.transaction() as db:
+            row = self._one(db, "investigations", investigation)
+            if not row["abandoned"]:
+                raise Refused(f"Investigation {investigation} is not abandoned.")
+            db.execute("UPDATE investigations SET abandoned = NULL WHERE id = ?", (investigation,))
+            self._event(db, row["campaign_id"], investigation, "reopened", by=by, reason=reason)
+
     def cancel(self, task_id: str) -> str:
         """Ask the controller to stop an active attempt, or withdraw a task that has none."""
         with self.transaction() as db:
@@ -496,9 +596,15 @@ class Store:
         with self.transaction() as db:
             return bool(self._one(db, "attempts", attempt)["cancel_requested"])
 
-    def reason(self, attempt: str) -> str | None:
+    def explanation(self, attempt: str) -> str | None:
+        """Why the attempt ended as it did, and which required checks remain unsettled."""
         with self.transaction() as db:
-            return self._one(db, "attempts", attempt)["reason"]
+            row = self._one(db, "attempts", attempt)
+        checked = json.loads(row["checked"] or "{}")
+        parts = [row["reason"]] if row["reason"] else []
+        if checked.get("status") == "incomplete":
+            parts.append(f"Required checks not passed: {'; '.join(checked['unsettled'])}.")
+        return " ".join(parts) or None
 
     def finish(
         self, attempt_id: str, state: State, *, reason: str | None = None,
@@ -515,7 +621,7 @@ class Store:
             started = db.execute(
                 "SELECT data FROM events WHERE subject = ? AND kind = 'starting'", (attempt_id,)
             ).fetchone()
-        handoff = reply_sha256 = None
+        handoff = checked = reply_sha256 = None
         if state == State.SUCCEEDED:
             try:
                 handoff = self._handoff(attempt_id, row, json.loads(started["data"])["inputs"])
@@ -523,6 +629,8 @@ class Store:
                 if by:
                     raise Refused(str(error)) from error
                 state, reason = State.FAILED, str(error)
+        if handoff is not None and row["gate"]:
+            checked = self._check(Gate.model_validate_json(row["gate"]), handoff)
         if reply:
             data = reply.encode("utf-8", "replace")
             reply_sha256 = sha256_bytes(data)
@@ -531,11 +639,14 @@ class Store:
             self._ending(db, attempt_id, expected)
             at = self._event(db, row["campaign_id"], attempt_id, "resolved" if by else "ended",
                              state=state, reason=reason, **({"by": by} if by else {}))
+            if checked is not None:
+                self._event(db, row["campaign_id"], attempt_id, "checked", **checked.model_dump())
             db.execute(
                 "UPDATE attempts SET state = ?, reason = ?, ended_at = coalesce(ended_at, ?),"
-                " handoff = ?, reply_sha256 = coalesce(?, reply_sha256),"
+                " handoff = ?, checked = ?, reply_sha256 = coalesce(?, reply_sha256),"
                 " cost_final = ? WHERE id = ?",
-                (state, reason, at, handoff, reply_sha256,
+                (state, reason, at, handoff.model_dump_json() if handoff else None,
+                 checked.model_dump_json() if checked else None, reply_sha256,
                  not by and state != State.UNKNOWN, attempt_id),
             )
         return state
@@ -619,7 +730,7 @@ class Store:
             copy.unlink(missing_ok=True)
         return digest
 
-    def _handoff(self, attempt: str, row: sqlite3.Row, inputs: dict[str, str]) -> str:
+    def _handoff(self, attempt: str, row: sqlite3.Row, inputs: dict[str, str]) -> HandoffManifest:
         workspace = Path(row["workspace"])
         outputs = []
         for name in json.loads(row["outputs"]):
@@ -628,4 +739,22 @@ class Store:
         return HandoffManifest(
             producer=row["producer"], stage_id=row["id"], run_id=attempt,
             input_checksums=inputs, outputs=outputs, n_completed=1, n_pending=0,
-        ).model_dump_json()
+        )
+
+    def _check(self, gate: Gate, handoff: HandoffManifest) -> Checked:
+        """Record a check that cannot run as incomplete, so it holds like one that fails."""
+        files = handoff.input_checksums | {item.name: item.sha256 for item in handoff.outputs}
+        try:
+            report = run_gate(gate, files, self._place)
+        except (OSError, ValueError) as error:
+            detail = f"the check could not run ({error})"
+            return Checked(status="incomplete", blocks=gate.blocks, unsettled=[detail])
+        data = report.model_dump_json(indent=2).encode()
+        digest = sha256_bytes(data)
+        atomic_write_bytes(self.artifact(digest), data)
+        return summarize(gate, report).model_copy(update={"report_sha256": digest})
+
+    def _place(self, digest: str, target: Path) -> None:
+        self._copy(self.artifact(digest), target)
+        if self._file_hash(target.parent, target.name) != digest:
+            raise ValueError(f"Archived file {digest} was changed")
