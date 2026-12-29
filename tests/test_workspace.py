@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 from kestrel.cli import app
 from kestrel.workspace.server import Server, Workspace
-from tests.test_campaign import BAD, GOOD, NEXT, Lab, draft, gated
+from tests.test_campaign import AGENT, BAD, GOOD, NEXT, Lab, draft, gated
 
 
 class Client:
@@ -48,10 +48,10 @@ class Client:
         assert response.status == status, data
         return json.loads(data)
 
-    def until(self, check, seconds=20):
+    def until(self, check, seconds=20, name="c"):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
-            view = self.get("/api/campaigns/c")
+            view = self.get(f"/api/campaigns/{name}")
             if check(view):
                 return view
             time.sleep(0.05)
@@ -183,6 +183,89 @@ def test_create_validates_like_a_plan_file(lab, client):
     assert client.act("create", plan=plan, folder=str(lab.root)) == {"campaign": "c"}
     assert (lab.root / "w/new").is_dir()
     assert client.get("/api/overview")["campaigns"][0]["statuses"] == ["ready"]
+
+
+def propose(lab, client, question, *features):
+    command = [sys.executable, str(AGENT), str(lab.log), *features]
+    return client.act("propose", question=question, folder=str(lab.root), command=command,
+                      max_usd=1)["campaign"]
+
+
+def settled(client, name, attempts=1):
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        view = client.get(f"/api/campaigns/{name}")
+        tries = view["tasks"][0]["attempts"]
+        if len(tries) == attempts and tries[-1]["ended_at"] and not view["running"]:
+            return view
+        time.sleep(0.05)
+    raise AssertionError(view)
+
+
+@pytest.mark.parametrize("features", [("resume",), ()], ids=["resumes", "new_session"])
+def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, features):
+    (lab.root / "work").mkdir()
+    lab.root, home = lab.root / "work", lab.root
+    name = propose(lab, client, "propose first", *features)
+    view = settled(client, name)
+    old = view["proposal"]["versions"][-1]
+    assert old["plan"]["id"] == "first" and old["problem"] is None
+    assert client.get("/api/overview")["campaigns"][0]["proposal"]["question"] == "propose first"
+    client.act("revise", campaign=name, message="propose second")
+    view = settled(client, name, 2)
+    new = view["proposal"]["versions"][-1]
+    assert new["plan"]["id"] == "second"
+    sent = [e["data"]["prompt"] for e in view["events"] if e["kind"] == "starting"][-1]
+    assert (sent == "propose second") == bool(features)
+    assert '"first"' in sent or features  # A new session is told what it is changing.
+    error = client.act("approve", 409, campaign=name, by="R", reply_sha256=old["reply_sha256"])
+    assert "Read it again" in error["error"] and len(lab.store.campaigns()) == 1
+    approval = {"campaign": name, "by": "R", "reply_sha256": new["reply_sha256"]}
+    assert client.act("approve", **approval) == {"campaign": "second"}
+    made = client.get("/api/campaigns/second")
+    assert [t["status"] for t in made["tasks"]] == ["ready", "blocked", "ready"]
+    assert not any(t["attempts"] for t in made["tasks"])  # Approval starts nothing.
+    assert made["events"][0]["data"]["approves"] == approval
+    assert made["limits"]["max_usd"] == 2 and made["agents"] == ["agent"]
+    assert "already approved" in client.act("approve", 409, **approval)["error"]
+    client.act("run", campaign="second")
+    assert client.get("/api/campaigns/second")["running"]  # Even before the process is ready.
+    client.until(lambda v: all(t["status"] == "succeeded" for t in v["tasks"]), name="second")
+    lab.root = home
+
+
+@pytest.mark.parametrize("answer, problem", [
+    ("propose p {\"max_usd\": 0}", "max_usd"),
+    ("propose p {\"command\": [\"rm\"]}", "command"),
+    ("propose p {\"max_usd\": 0.1}", "reserves more"),
+    ('propose p {"investigations": [{"id": "a", "objective": "x", "tasks": [{"id": "t", '
+     '"prompt": "x", "reserve_usd": 0.1, "check": "../plan.json"}]}]}', "is not in"),
+], ids=["no_limit", "own_command", "budget", "outside_check"])
+def test_a_plan_that_cannot_be_created_says_why(lab, client, answer, problem):
+    (lab.root / "work").mkdir()
+    (lab.root / "plan.json").write_text("{}")
+    lab.root = lab.root / "work"
+    name = propose(lab, client, answer)
+    version = settled(client, name)["proposal"]["versions"][-1]
+    assert problem in version["problem"]
+    client.act("approve", 400 if problem == "max_usd" else 409, campaign=name, by="R",
+               reply_sha256=version["reply_sha256"]) if version["plan"] else None
+    assert client.get("/api/overview")["campaigns"][0]["id"] == name
+    assert len(lab.store.campaigns()) == 1
+
+
+def test_a_question_is_not_a_plan_and_a_rejection_is_kept(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, "say Which assay?")
+    assert settled(client, name)["proposal"]["versions"] == []
+    client.act("reject", 400, campaign=name, by="R", reason=" ")
+    client.act("reject", campaign=name, by="R", reason="Wrong question.")
+    decision = client.get(f"/api/campaigns/{name}")["proposal"]["decision"]
+    assert (decision["outcome"], decision["reason"]) == ("rejected", "Wrong question.")
+    client.act("revise", campaign=name, message="say more")
+    client.until(lambda v: v["launches"][-1]["refused"], name=name)
+    assert len(lab.lines("prompt")) == 1
 
 
 @pytest.mark.parametrize("headers", [

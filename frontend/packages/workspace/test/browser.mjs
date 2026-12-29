@@ -186,6 +186,44 @@ try {
 
   await mkdir(join(root, "mine"));
   await page.click("New campaign");
+  await page.type("What do you want to find out?", "propose first");
+  await page.type("Folder", join(root, "mine"));
+  await page.click("Change");
+  await page.type("Agent command", agent.join(" "));
+  await page.click("Propose a plan");
+  await page.shows("Ready for your review");
+  await page.shows("Proposed by an agent. Nothing here has run.");
+  await until("the proposed tasks", async () => (await drawn("report")).includes("Proposed"));
+  await page.shot("6-proposal");
+  await page.click("report");
+  await page.shows("write report.txt x");
+  await page.type("Or ask for changes", 'propose second {"max_usd": 0.1}');
+  await page.click("Revise");
+  await page.shows("reserves more than the campaign's limit");
+  assert.ok(!(await page.run(`return !!button("Approve plan")`)), "a plan that cannot be created cannot be approved");
+  await page.type("Or ask for changes", "propose third");
+  await page.click("Revise");
+  await until("the third plan", async () => (await page.run(`return document.querySelector("aside h2").textContent`)) === "third");
+  await page.shot("7-revised");
+  await page.click("Approve plan"); // the name is remembered from the earlier decisions
+  await page.click("Open third");
+  await page.shows("See how it was planned");
+  assert.match(await drawn("report"), /Waiting for fit$/);
+  await page.click("Run");
+  await page.click("Start agents");
+  await until("the approved campaign", async () => (await drawn("report")).includes("Finished"));
+  await page.click("New campaign");
+  await page.type("What do you want to find out?", "say Which assay do you mean?");
+  await page.click("Propose a plan");
+  await page.shows("The agent needs an answer");
+  await page.click("Reject");
+  await page.type("Why reject it?", "Asked the wrong thing.");
+  await page.click("Reject proposal");
+  await page.shows("Rejected by Reviewer");
+  say("an agent's plan was revised twice, approved and run, and another was rejected");
+
+  await page.click("New campaign");
+  await page.click("Write the plan yourself");
   await page.type("Research question", "Does the form work?");
   await page.type("Short name", "mine");
   await page.type("Folder", join(root, "nowhere"));
@@ -197,7 +235,7 @@ try {
   await page.click("Create campaign");
   await page.shows("is not the full path of an existing folder");
   await page.type("Folder", join(root, "mine"));
-  await page.shot("6-create");
+  await page.shot("8-by-hand");
   await page.click("Create campaign");
   await page.shows("Does the form work?");
   await page.click("Run");

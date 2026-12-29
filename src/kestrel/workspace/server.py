@@ -26,7 +26,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import Field, StringConstraints, TypeAdapter, ValidationError
 
-from kestrel.campaign.plan import Plan, resolve_plan
+from kestrel.campaign import proposal
+from kestrel.campaign.plan import AgentSpec, Plan, resolve_plan
 from kestrel.campaign.store import RETRYABLE, NotFound, Refused, State, Store
 from kestrel.models.common import StrictModel
 from kestrel.workspace.code import ASSETS, CodeMaps
@@ -63,6 +64,35 @@ class Create(StrictModel):
     action: Literal["create"]
     plan: dict[str, Any]
     folder: Words = Field(description="Relative workspaces and checks start here.")
+
+
+class Propose(StrictModel):
+    action: Literal["propose"]
+    question: Words
+    folder: Words
+    command: list[Words] = Field(min_length=1)
+    env: list[Words] = Field(default_factory=list)
+    max_usd: float = Field(default=1, gt=0, allow_inf_nan=False)
+
+
+class Revise(StrictModel):
+    action: Literal["revise"]
+    campaign: Words
+    message: Words
+
+
+class Approve(StrictModel):
+    action: Literal["approve"]
+    campaign: Words
+    reply_sha256: Words = Field(description="The version that the person read.")
+    by: Words
+
+
+class Reject(StrictModel):
+    action: Literal["reject"]
+    campaign: Words
+    by: Words
+    reason: Words
 
 
 class Run(StrictModel):
@@ -113,7 +143,10 @@ class Reopen(StrictModel):
     reason: Words
 
 
-Action = Create | Run | Pause | Retry | Cancel | Resolve | Abandon | Reopen
+Action = (
+    Create | Propose | Revise | Approve | Reject
+    | Run | Pause | Retry | Cancel | Resolve | Abandon | Reopen
+)
 ACTIONS: TypeAdapter[Action] = TypeAdapter(Annotated[Action, Field(discriminator="action")])
 
 
@@ -140,7 +173,7 @@ class Workspace:
                 campaigns.append({
                     "id": name, "objective": view["objective"],
                     "statuses": [task["status"] for task in view["tasks"]],
-                    "running": store.is_running(name),
+                    "running": self._running(store, view), "proposal": view["proposal"],
                 })
         return {
             "store": str(self.root), "code": str(self.code) if self.code else None,
@@ -161,10 +194,42 @@ class Workspace:
             task["retryable"] = task["status"] in RETRYABLE
             for attempt in task["attempts"]:
                 attempt["explanation"] = store.explanation(attempt["id"])
+        if view["proposal"]:
+            view["proposal"]["versions"] = self._versions(store, view)
         return {
-            **view, "running": store.is_running(name), "launches": self._reports(name),
+            **view, "running": self._running(store, view), "launches": self._reports(name),
             "events": store.events(name, after),
         }
+
+    def _running(self, store: Store, view: dict[str, Any]) -> bool:
+        """Whether a run is in progress, or one that this server started is about to begin.
+
+        A proposal has one task, so a revision counts too. Elsewhere a retry may join a run.
+        """
+        return store.is_running(view["id"]) or any(
+            item["campaign"] == view["id"] and (item["command"] == "run" or view["proposal"])
+            and item["process"].poll() is None for item in self._launches
+        )
+
+    def _versions(self, store: Store, view: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every plan the agent proposed, with what would stop it from being created."""
+        agent, folder = store.agents(view["id"])["agent"], Path(view["proposal"]["folder"])
+        versions = []
+        for attempt in view["tasks"][0]["attempts"]:
+            if attempt["reply_sha256"] is None:
+                continue
+            version = {"attempt": attempt["id"], "reply_sha256": attempt["reply_sha256"],
+                       "plan": None, "problem": None}
+            try:
+                found = proposal.read_reply(store.artifact(attempt["reply_sha256"]).read_text())
+                if found is None:
+                    continue  # The agent asked something instead.
+                version["plan"] = found.model_dump()
+                proposal.to_plan(found, agent, folder)
+            except (OSError, ValueError) as error:
+                version["problem"] = proposal.explain(error)
+            versions.append(version)
+        return versions
 
     def artifact(self, digest: str) -> dict[str, Any]:
         """The archived bytes as text, and whether they still match their hash."""
@@ -220,21 +285,33 @@ class Workspace:
     def act(self, action: Action) -> dict[str, Any]:
         match action:
             case Create():
-                folder = Path(action.folder).expanduser()
-                if not folder.is_absolute() or not folder.is_dir():
-                    raise Refused(f"{action.folder} is not the full path of an existing folder.")
+                folder = self._folder(action.folder)
                 self._make_workspaces(Plan.model_validate(action.plan), folder.resolve())
                 plan = resolve_plan(action.plan, folder)
                 Store(self.root).open(create=True).create(plan)
                 return {"campaign": plan.id}
+            case Propose():
+                folder = self._folder(action.folder)
+                name = f"plan-{secrets.token_hex(4)}"
+                agent = AgentSpec(command=action.command, env=action.env)
+                Store(self.root).open(create=True).create(
+                    proposal.planning(name, action.question, agent, folder, action.max_usd),
+                    proposal={"question": action.question, "folder": str(folder)},
+                )
+                with self._launch_lock:
+                    self._launch("run", name, [name])
+                return {"campaign": name}
+            case Revise():
+                self._revise(action)
+            case Approve():
+                return {"campaign": self._approve(action)}
+            case Reject():
+                self.store().reject(action.campaign, by=action.by, reason=action.reason)
             case Run():
                 with self._launch_lock:
-                    if self.store().is_running(action.campaign) or any(
-                        item["process"].poll() is None and item["command"] == "run"
-                        for item in self._launches if item["campaign"] == action.campaign
-                    ):
+                    store = self.store()
+                    if self._running(store, store.snapshot(action.campaign)):
                         raise Refused(f"Campaign {action.campaign} is already running.")
-                    self.store().snapshot(action.campaign)
                     self._launch("run", action.campaign, [action.campaign])
             case Retry():
                 task = self._task(action.task)
@@ -261,6 +338,53 @@ class Workspace:
             case Reopen():
                 self.store().reopen(action.investigation, by=action.by, reason=action.reason)
         return {}
+
+    @staticmethod
+    def _folder(name: str) -> Path:
+        folder = Path(name).expanduser()
+        if not folder.is_absolute() or not folder.is_dir():
+            raise Refused(f"{name} is not the full path of an existing folder.")
+        return folder.resolve()
+
+    def _revise(self, action: Revise) -> None:
+        store = self.store()
+        view = store.snapshot(action.campaign)
+        if view["proposal"] is None:
+            raise Refused(f"Campaign {action.campaign} is not a proposal.")
+        last = view["tasks"][0]["attempts"][-1:]
+        session = [e["data"] for e in store.events(action.campaign)
+                   if last and e["kind"] == "session" and e["subject"] == last[0]["id"]]
+        message, options = action.message, []
+        if session and session[0].get("can_resume"):
+            options.append("--resume")
+        elif plans := [v for v in self._versions(store, view) if v["plan"]]:
+            # A new session knows nothing of the earlier one, so it receives the plan to change.
+            message = f"Your last plan was:\n{json.dumps(plans[-1]['plan'])}\n\n{message}"
+        task = f"{action.campaign}/{proposal.TASK}"
+        with self._launch_lock:
+            if self._running(store, view):
+                raise Refused("The agent is still working on this proposal.")
+            self._launch("retry", action.campaign, [*options, f"--message={message}", task])
+
+    def _approve(self, action: Approve) -> str:
+        store = self.store()
+        view = store.snapshot(action.campaign)
+        if view["proposal"] is None:
+            raise Refused(f"Campaign {action.campaign} is not a proposal.")
+        for version in self._versions(store, view):
+            if version["reply_sha256"] == action.reply_sha256 and version["plan"]:
+                break
+        else:
+            raise Refused("This proposal has no such plan.")
+        folder = Path(view["proposal"]["folder"])
+        plan = proposal.to_plan(
+            proposal.Proposal.model_validate(version["plan"]),
+            store.agents(action.campaign)["agent"], folder,
+        )
+        self._make_workspaces(plan, folder)
+        store.create(plan, approves={"campaign": action.campaign, "by": action.by,
+                                     "reply_sha256": action.reply_sha256})
+        return plan.id
 
     @staticmethod
     def _make_workspaces(plan: Plan, folder: Path) -> None:
@@ -312,12 +436,6 @@ def _text(data: bytes) -> dict[str, Any]:
     return {"text": None if "\0" in text else text, "truncated": truncated}
 
 
-def _explain(error: ValidationError) -> str:
-    return " ".join(
-        f"{'.'.join(map(str, item['loc'])) or 'Request'}: {item['msg']}." for item in error.errors()
-    )
-
-
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -367,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
         except NotFound as error:
             status, kind, body = self._error(HTTPStatus.NOT_FOUND, str(error))
         except ValidationError as error:
-            status, kind, body = self._error(HTTPStatus.BAD_REQUEST, _explain(error))
+            status, kind, body = self._error(HTTPStatus.BAD_REQUEST, proposal.explain(error))
         except ValueError as error:  # Includes Refused and CodeError.
             status, kind, body = self._error(HTTPStatus.CONFLICT, str(error))
         except Exception as error:

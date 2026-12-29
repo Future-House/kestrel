@@ -68,6 +68,7 @@ ALTER TABLE tasks ADD COLUMN gate TEXT;
 ALTER TABLE attempts ADD COLUMN checked TEXT;
 ALTER TABLE investigations ADD COLUMN abandoned TEXT;
 """,
+    3: "ALTER TABLE campaigns ADD COLUMN proposal TEXT;",
 }
 SCHEMA_VERSION = max(_UPGRADES)
 
@@ -211,7 +212,15 @@ class Store:
             raise NotFound(f"No {table[:-1]} named {identity}.")
         return row
 
-    def create(self, plan: Plan) -> None:
+    def create(
+        self, plan: Plan, *, proposal: Mapping[str, Any] | None = None,
+        approves: Mapping[str, str] | None = None,
+    ) -> None:
+        """Record a plan.
+
+        ``proposal`` marks a campaign in which an agent plans another one. ``approves`` names such
+        a campaign, the ``reply_sha256`` that a person read there, and who that was.
+        """
         for task in (task for item in plan.investigations for task in item.tasks):
             if self.root.resolve().is_relative_to(Path(task.workspace).resolve()):
                 raise Refused(
@@ -226,12 +235,17 @@ class Store:
                     produced = outputs[task.id].union(*(outputs[n] for n in task.depends_on))
                     gates[item.id, task.id] = load_gate(task, produced, self._archive)
         with self.transaction() as db:
+            if approves:
+                self._decide(db, approves["campaign"], "approved", by=approves["by"],
+                             reply_sha256=approves["reply_sha256"], created=plan.id)
             if db.execute("SELECT 1 FROM campaigns WHERE id = ?", (plan.id,)).fetchone():
                 raise Refused(f"Campaign {plan.id} already exists.")
             agents = {name: spec.model_dump() for name, spec in plan.agents.items()}
             db.execute(
-                "INSERT INTO campaigns (id, objective, limits, agents) VALUES (?, ?, ?, ?)",
-                (plan.id, plan.objective, plan.limits.model_dump_json(), json.dumps(agents)),
+                "INSERT INTO campaigns (id, objective, limits, agents, proposal)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (plan.id, plan.objective, plan.limits.model_dump_json(), json.dumps(agents),
+                 json.dumps({**proposal, "decision": None}) if proposal else None),
             )
             for item in plan.investigations:
                 investigation = f"{plan.id}/{item.id}"
@@ -254,7 +268,38 @@ class Store:
                         "INSERT INTO dependencies VALUES (?, ?)",
                         [(identity, f"{investigation}/{name}") for name in set(task.depends_on)],
                     )
-            self._event(db, plan.id, plan.id, "created")
+            self._event(db, plan.id, plan.id, "created",
+                        **({"approves": dict(approves)} if approves else {}))
+
+    def reject(self, campaign: str, *, by: str, reason: str) -> None:
+        """Close a proposal without creating its campaign. The conversation stays."""
+        with self.transaction() as db:
+            self._decide(db, campaign, "rejected", by=by, reason=reason)
+
+    def _decide(self, db: sqlite3.Connection, campaign: str, outcome: str, /, **data: str) -> None:
+        row = self._one(db, "campaigns", campaign)
+        proposal = json.loads(row["proposal"] or "null")
+        if proposal is None:
+            raise Refused(f"Campaign {campaign} is not a proposal.")
+        if proposal["decision"]:
+            raise Refused(f"Proposal {campaign} was already {proposal['decision']['outcome']}.")
+        last = db.execute(
+            "SELECT a.* FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.campaign_id = ?"
+            " ORDER BY a.seq DESC", (campaign,),
+        ).fetchone()
+        if last and last["state"] in ACTIVE:
+            raise Refused("The agent is still working on this proposal. Wait or stop it first.")
+        if outcome == "approved":
+            replied = db.execute(
+                "SELECT reply_sha256 FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE"
+                " t.campaign_id = ? AND reply_sha256 IS NOT NULL ORDER BY a.seq DESC", (campaign,),
+            ).fetchone()
+            if replied is None or replied["reply_sha256"] != data["reply_sha256"]:
+                raise Refused("The agent has answered since you read this plan. Read it again.")
+        at = self._event(db, campaign, campaign, outcome, **data)
+        proposal["decision"] = {"outcome": outcome, "at": at, **data}
+        db.execute("UPDATE campaigns SET proposal = ? WHERE id = ?",
+                   (json.dumps(proposal), campaign))
 
     def pause(self, campaign: str, paused: bool) -> None:
         """Stop or allow new attempts. Attempts already running continue."""
@@ -362,6 +407,7 @@ class Store:
                 "agents": list(json.loads(row["agents"])),
                 "charged_usd": self._charged(db, campaign),
                 "attempts_without_cost": unknown, "tasks": tasks,
+                "proposal": json.loads(row["proposal"]) if row["proposal"] else None,
                 "investigations": [
                     {"id": item["id"], "objective": item["objective"],
                      "abandoned": json.loads(item["abandoned"]) if item["abandoned"] else None}
@@ -453,8 +499,12 @@ class Store:
                 raise Refused(
                     f"Investigation {investigation['id']} is abandoned. Reopen it first."
                 )
+            proposal = json.loads(campaign["proposal"] or "null")
+            if proposal and proposal["decision"]:
+                raise Refused(f"Proposal {campaign['id']} is already decided.")
             if retry:
-                if status not in RETRYABLE:
+                # A finished proposal can be revised until a person decides on it.
+                if status not in RETRYABLE and not (proposal and status == State.SUCCEEDED):
                     raise Refused(
                         f"Task {task_id} is {status}. "
                         "Only a failed, cancelled or held task can be retried."

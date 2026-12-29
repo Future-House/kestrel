@@ -532,16 +532,19 @@ def test_active_attempt_prevents_abandoning(lab):
             lab.store.abandon("c/main", by="Reviewer", reason="x", reopen_when="y")
 
 
-def test_version_1_store_is_upgraded_with_its_history(lab):
+@pytest.mark.parametrize("version", [1, 2])
+def test_older_store_is_upgraded_with_its_history(lab, version):
     lab.create(draft("say hi"))
     lab.run()
     db = sqlite3.connect(lab.store.path)
-    db.executescript("""
-        ALTER TABLE tasks DROP COLUMN gate;
-        ALTER TABLE attempts DROP COLUMN checked;
-        ALTER TABLE investigations DROP COLUMN abandoned;
-        PRAGMA user_version = 1;
-    """)
+    db.execute("ALTER TABLE campaigns DROP COLUMN proposal")
+    if version == 1:
+        db.executescript("""
+            ALTER TABLE tasks DROP COLUMN gate;
+            ALTER TABLE attempts DROP COLUMN checked;
+            ALTER TABLE investigations DROP COLUMN abandoned;
+        """)
+    db.execute(f"PRAGMA user_version = {version}")
     db.close()
     lab.store.open()
     assert lab.task()["status"] == "succeeded"

@@ -71,7 +71,7 @@ function Retry({ task, shell: { campaign: c, events, act, context, setContext } 
   </div>;
 }
 
-function Resolve({ attempt, shell: { act } }: { attempt: Attempt; shell: Shell }) {
+export function Resolve({ attempt, shell: { act } }: { attempt: Attempt; shell: Shell }) {
   const [by, setBy] = useName(), [reason, setReason] = useState("");
   const settle = (outcome: string) => act("resolve", { attempt: attempt.id, outcome, by, reason });
   return <div className="bg-card flex flex-col gap-2 rounded-lg border p-3">
@@ -201,11 +201,12 @@ export function InvestigationPanel({ item, shell }: { item: Investigation; shell
   </Body>;
 }
 
-export function CampaignPanel({ shell: { campaign: c, events, select } }: { shell: Shell }) {
+export function CampaignPanel({ shell: { campaign: c, events, select }, open }: { shell: Shell; open(campaign: string): void }) {
+  const from = events.find((e) => e.kind === "created")?.data.approves as { campaign: string } | undefined;
   const history = events.flatMap((e) => { const text = sentence(e); return text ? [{ ...e, text }] : []; }).slice(-60).reverse();
   const attempts = c.tasks.flatMap((t) => t.attempts).filter((a) => a.sent_at || active(a.state)).length;
   return <Body>
-    <div><h2 className="text-base font-semibold">{c.id}</h2><p className="text-sm">{c.objective}</p></div>
+    <div><h2 className="text-base font-semibold">{c.id}</h2><p className="text-sm">{c.objective}</p>{from && <Link onClick={() => open(from.campaign)}>See how it was planned</Link>}</div>
     <Facts rows={[["Charged", `${usd(c.charged_usd)}${c.limits.max_usd === null ? ", with no spending limit" : ` of ${usd(c.limits.max_usd)}`}`],
       ["Unknown cost", c.attempts_without_cost ? `${count(c.attempts_without_cost, "attempt")} reported no cost, so the charge counts what was reserved` : "None"],
       ["Attempts", `${attempts}${c.limits.max_attempts === null ? "" : ` of ${c.limits.max_attempts}`}`], ["At once", `Up to ${count(c.limits.max_parallel, "attempt")}`], ["Time limit", `${c.limits.attempt_seconds} seconds for each attempt`]]} />

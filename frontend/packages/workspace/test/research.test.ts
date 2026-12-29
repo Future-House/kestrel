@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Attempt, Campaign, Event, Task } from "../src/api.ts";
-import { checkOf, conversation, deliveries, researchView, statusOf } from "../src/research.ts";
+import { checkOf, conversation, deliveries, proposed, researchView, statusOf, usd, withoutPlan } from "../src/research.ts";
 
 const attempt = (id: string, more: Partial<Attempt> = {}): Attempt => ({ id, agent: "a", state: "succeeded", resumes: null, session_id: null, started_at: "", sent_at: "", ended_at: "", cancel_requested: 0, session_tokens: null, cost_usd: null, cost_final: 0, reply_sha256: null, handoff: null, checked: null, explanation: null, ...more });
 const task = (id: string, more: Partial<Task> = {}): Task => ({ id, investigation: "c/one", status: "ready", prompt: "Do it", agent: "a", workspace: "/w", outputs: [], needs: [], reserve_usd: null, gate: null, retryable: false, attempts: [], ...more });
 const event = (seq: number, subject: string, kind: string, data: object = {}): Event => ({ seq, subject, kind, at: "2026-01-01T00:00:00Z", data });
 const gate = { blocks: true, project: { objective: "", protocol: { id: "p", version: 1, requirements: [] }, subjects: [] } };
-const campaign = (tasks: Task[], more: Partial<Campaign> = {}): Campaign => ({ id: "c", objective: "", paused: false, running: false, agents: ["a"], limits: { max_usd: null, max_attempts: null, attempt_seconds: 1, max_parallel: 1 }, charged_usd: 0, attempts_without_cost: 0, tasks, investigations: [{ id: "c/one", objective: "Q", abandoned: null }], launches: [], events: [], ...more });
+const campaign = (tasks: Task[], more: Partial<Campaign> = {}): Campaign => ({ id: "c", objective: "", paused: false, running: false, agents: ["a"], limits: { max_usd: null, max_attempts: null, attempt_seconds: 1, max_parallel: 1 }, charged_usd: 0, attempts_without_cost: 0, proposal: null, tasks, investigations: [{ id: "c/one", objective: "Q", abandoned: null }], launches: [], events: [], ...more });
 
 const made = attempt("c/one/a#1", { handoff: { outputs: [{ name: "x", sha256: "sha256:1" }], input_checksums: {} } });
 const a = task("c/one/a", { status: "succeeded", attempts: [made] }), b = task("c/one/b", { status: "blocked", needs: ["c/one/a", "c/one/h"] });
@@ -50,6 +50,20 @@ test("tasks stay inside their investigation, and investigations do not overlap",
   assert.ok(one!.y + one!.height < two!.y);
   assert.match(two!.detail!, /^Abandoned by R/);
   assert.equal(two!.selected, true);
+});
+
+test("a proposed plan is drawn like a campaign, and as proposed", () => {
+  const step = (id: string, depends_on: string[] = []) => ({ id, prompt: "Do", depends_on, outputs: [], check: null, reserve_usd: 1 });
+  const plan = { id: "p", objective: "Q", rationale: "R", questions: [], max_usd: 2, max_parallel: 1, investigations: [{ id: "i", objective: "O", tasks: [step("a"), step("b", ["a"])] }] };
+  const view = researchView(proposed(campaign([]), plan), [], "p/i/b");
+  assert.deepEqual(view.blocks.map((b) => [b.id, b.detail, b.selected]), [["p/i/a", "Proposed", false], ["p/i/b", "Proposed", true]]);
+  assert.deepEqual(view.wires.map((w) => [w.from, w.to, w.kind]), [["p/i/a", "p/i/b", "needs"]]);
+});
+
+test("a plan is left out of what the agent said, and a tiny cost is not shown as nothing", () => {
+  assert.equal(withoutPlan('Two ideas.\n```json\n{"a": {"b": 1}}\n```'), "Two ideas.");
+  assert.equal(withoutPlan('```json\n{"a": 1}\n```'), "Proposed a plan.");
+  assert.deepEqual([usd(0), usd(0.0037), usd(0.4)], ["$0.00", "under $0.01", "$0.40"]);
 });
 
 test("a large campaign is laid out quickly", () => {

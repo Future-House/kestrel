@@ -1,12 +1,13 @@
 // Turns a campaign into blocks and links to draw, and into words. No React here.
 import { layout } from "@volery/canvas/layout";
 import type { Block, Group, Tone, View, Wire } from "@volery/canvas/view";
-import type { Attempt, Campaign, Event, Status, Task } from "./api.ts";
+import type { Attempt, Campaign, Event, Plan, Status, Task } from "./api.ts";
 
 export const short = (id: string) => id.slice(id.lastIndexOf("/") + 1);
 export const last = (task: Task): Attempt | undefined => task.attempts.at(-1);
 export const active = (status: Status) => status === "starting" || status === "running";
-export const usd = (n: number) => `$${n.toFixed(2)}`;
+/** A cost too small for two decimals is not shown as nothing. */
+export const usd = (n: number) => (n > 0 && n < 0.01 ? "under $0.01" : `$${n.toFixed(2)}`);
 export const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** What happened to the work. It says nothing about the science. `all` holds the campaign's tasks. */
@@ -22,6 +23,7 @@ export function statusOf(task: Task, all: Task[]): { text: string; tone: Tone } 
     case "cancelled": return { text: "Cancelled", tone: "plain" };
     case "unknown": return { text: "Outcome unknown", tone: "violet" };
     case "abandoned": return { text: "Not started", tone: "plain" };
+    case "proposed": return { text: "Proposed", tone: "plain" };
   }
 }
 
@@ -74,6 +76,17 @@ export function researchView(c: Campaign, events: Event[], selected: string | un
   return { blocks, wires, groups, hint: `${count(c.investigations.length, "investigation")}, ${count(c.tasks.length, "task")}` };
 }
 
+/** A proposed plan in the form of a campaign, so that both are drawn the same way. Nothing in it has run. */
+export function proposed(c: Campaign, plan: Plan): Campaign {
+  const at = (item: string, task?: string) => [plan.id, item, ...(task ? [task] : [])].join("/");
+  return { ...c, id: plan.id, objective: plan.objective, events: [], launches: [],
+    investigations: plan.investigations.map((i) => ({ id: at(i.id), objective: i.objective, abandoned: null })),
+    tasks: plan.investigations.flatMap((i) => i.tasks.map((t): Task => ({ id: at(i.id, t.id), investigation: at(i.id), status: "proposed", prompt: t.prompt, agent: "agent", workspace: "", outputs: t.outputs, needs: t.depends_on.map((n) => at(i.id, n)), reserve_usd: t.reserve_usd, gate: null, retryable: false, attempts: [] }))) };
+}
+
+/** What the agent said besides the plan, which the page draws. */
+export const withoutPlan = (text: string) => text.replace(/```json\s*\{[\s\S]*?\}\s*```/g, "").trim() || "Proposed a plan.";
+
 export type Line =
   | { seq: number; at: string; who: "person" | "agent"; text: string }
   | { seq: number; at: string; who: "tool"; text: string; status: string | null }
@@ -104,7 +117,7 @@ export function conversation(events: Event[], attempt: string, prompt: string): 
 export function sentence(e: Event): string | null {
   const name = e.subject.includes("/") ? e.subject.slice(e.subject.indexOf("/") + 1) : e.subject, d = e.data;
   switch (e.kind) {
-    case "created": return "Campaign created";
+    case "created": return d.approves ? `Campaign created from a plan that ${d.approves.by} approved` : "Campaign created";
     case "paused": return "Campaign paused";
     case "unpaused": return "Campaign continued";
     case "starting": return `${name} started`;
@@ -114,6 +127,8 @@ export function sentence(e: Event): string | null {
     case "cancel_requested": return `${name} was asked to stop`;
     case "withdrawn": return `${name} was withdrawn`;
     case "abandoned": return `${d.by} abandoned ${name}. ${d.reason}`;
+    case "approved": return `${d.by} approved the plan. It became ${d.created}`;
+    case "rejected": return `${d.by} rejected the proposal. ${d.reason}`;
     case "reopened": return `${d.by} reopened ${name}. ${d.reason}`;
     default: return null;
   }

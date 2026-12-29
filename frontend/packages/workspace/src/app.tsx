@@ -6,9 +6,10 @@ import type { Spots } from "@volery/canvas/view";
 import { Button } from "@volery/ui/button";
 import { api, Unreachable, type Campaign, type Event, type Overview } from "./api.ts";
 import { Create } from "./create.tsx";
+import { Ask, ProposalPanel } from "./proposal.tsx";
 import { CampaignPanel, InvestigationPanel, TaskPanel, type Context, type Shell, type Tab } from "./inspector.tsx";
 import { Dialog, Do, Link, Problem, Tabs, TONE } from "./parts.tsx";
-import { count, researchView, short, usd } from "./research.ts";
+import { count, proposed, researchView, short, usd } from "./research.ts";
 
 /** What is on screen. It lives in the address, so Back works and a reload changes nothing. */
 interface Place { c?: string; s?: string; v: "research" | "code"; t: Tab }
@@ -44,7 +45,7 @@ const say = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function App() {
   const [place, go] = usePlace(), [overview, setOverview] = useState<Overview | null>(null), [lost, setLost] = useState<string | null>(null);
   const [shown, setShown] = useState<{ campaign: Campaign; events: Event[] } | null>(null), [missing, setMissing] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<"create" | "run" | null>(null), [context, setContext] = useState<Context | null>(null), [read_, setRead] = useState<ReadonlySet<string>>(new Set());
+  const [dialog, setDialog] = useState<"ask" | "create" | "run" | null>(null), [context, setContext] = useState<Context | null>(null), [read_, setRead] = useState<ReadonlySet<string>>(new Set());
   const events = useRef<{ id: string; list: Event[] }>({ id: "", list: [] });
 
   const list = usePoll(async () => { try { setOverview(await api.overview()); setLost(null); } catch (e) { setLost(say(e)); } }, 3000, "");
@@ -69,7 +70,11 @@ export function App() {
   const target = useRef<{ file: string; n: number } | null>(null), [jump, setJump] = useState(0);
   const shell: Shell | null = c && { campaign: c, events: log, act, context, setContext, select: (s) => go({ s }),
     showCode: (s, file) => { target.current = { file, n: jump + 1 }; setJump(jump + 1); go({ s, v: "code" }); } };
-  const view = useMemo(() => c && researchView(c, log, place.s), [c, log, place.s]);
+  const open = (id: string) => go({ c: id, s: undefined, v: "research" }), [chosen, choose] = useState<string | null>(null);
+  const versions = (c?.proposal?.versions ?? []).filter((x) => x.plan || x.problem), version = versions.find((x) => x.attempt === chosen) ?? versions.at(-1);
+  const drawn = c?.proposal ? (version?.plan ? proposed(c, version.plan) : null) : c;
+  const view = useMemo(() => drawn && researchView(drawn, c?.proposal ? [] : log, place.s), [c, log, place.s, version?.attempt]);
+  const [campaigns, proposals] = [overview?.campaigns.filter((x) => !x.proposal) ?? [], overview?.campaigns.filter((x) => x.proposal && x.proposal.decision?.outcome !== "approved") ?? []];
   const failed = c?.launches.findLast((l) => l.refused && !read_.has(l.id));
   const ready = c?.tasks.filter((t) => t.status === "ready") ?? [], stopped = c?.investigations.filter((i) => i.abandoned) ?? [];
   const nav = "hover:bg-accent focus-visible:ring-ring/50 aria-[current]:bg-accent flex w-full flex-col rounded-md px-2 py-1 text-left text-sm outline-none focus-visible:ring-[3px] aria-[current]:font-semibold";
@@ -77,11 +82,13 @@ export function App() {
   return <div className="grid min-h-full grid-rows-[auto_70vh_auto] lg:h-full lg:grid-cols-[210px_minmax(0,1fr)_390px] lg:grid-rows-1">
     <nav aria-label="Campaigns" className="bg-secondary flex flex-col gap-4 overflow-auto border-r p-3">
       <h1 className="px-2 text-base font-semibold">Kestrel</h1>
-      <div>{overview?.campaigns.map((x) => <button key={x.id} type="button" className={nav} aria-current={x.id === wanted ? "true" : undefined} onClick={() => go({ c: x.id, s: undefined, v: "research" })}>
+      <div>{campaigns.map((x) => <button key={x.id} type="button" className={nav} aria-current={x.id === wanted ? "true" : undefined} onClick={() => open(x.id)}>
         <span className="truncate">{x.id}</span><span className={`text-xs font-normal ${x.running ? TONE.blue : "text-muted-foreground"}`}>{x.running ? "Running" : `${x.statuses.filter((s) => s === "succeeded").length} of ${count(x.statuses.length, "task")} finished`}</span></button>)}
-        {overview && <Button type="button" size="sm" variant="outline" className="mt-2 w-full" onClick={() => setDialog("create")}>New campaign</Button>}
+        {overview && <Button type="button" size="sm" variant="outline" className="mt-2 w-full" onClick={() => setDialog("ask")}>New campaign</Button>}
       </div>
-      {c && <div><h2 className="text-muted-foreground px-2 pb-1 text-xs">Investigations</h2>{c.investigations.filter((i) => !i.abandoned).map((i) => <button key={i.id} type="button" className={nav} aria-current={i.id === place.s ? "true" : undefined} onClick={() => go({ s: i.id })}>{short(i.id)}</button>)}</div>}
+      {proposals.length > 0 && <div><h2 className="text-muted-foreground px-2 pb-1 text-xs">Proposals</h2>{proposals.map((x) => <button key={x.id} type="button" className={nav} aria-current={x.id === wanted ? "true" : undefined} onClick={() => open(x.id)}>
+        <span className="truncate">{x.proposal!.question}</span><span className={`text-xs font-normal ${x.running ? TONE.blue : "text-muted-foreground"}`}>{x.running ? "Planning" : x.proposal!.decision ? "Rejected" : "Waiting for you"}</span></button>)}</div>}
+      {c && !c.proposal && <div><h2 className="text-muted-foreground px-2 pb-1 text-xs">Investigations</h2>{c.investigations.filter((i) => !i.abandoned).map((i) => <button key={i.id} type="button" className={nav} aria-current={i.id === place.s ? "true" : undefined} onClick={() => go({ s: i.id })}>{short(i.id)}</button>)}</div>}
       {stopped.length > 0 && <div><h2 className="text-muted-foreground px-2 pb-1 text-xs">Abandoned</h2>{stopped.map((i) => <button key={i.id} type="button" className={nav} aria-current={i.id === place.s ? "true" : undefined} onClick={() => go({ s: i.id })}>{short(i.id)}</button>)}</div>}
       {c && <p className="text-muted-foreground mt-auto px-2 text-xs">{usd(c.charged_usd)} charged{c.limits.max_usd !== null && ` of ${usd(c.limits.max_usd)}`}{c.attempts_without_cost > 0 && <span className="block">Cost unknown for {count(c.attempts_without_cost, "attempt")}</span>}</p>}
     </nav>
@@ -89,7 +96,7 @@ export function App() {
       <header className="flex flex-wrap items-center gap-3 border-b px-3 py-1.5">
         <Tabs label="View" now={place.v} go={(v) => go({ v })} all={[["research", "Research"], ["code", "Code"]]} />
         <p className="text-muted-foreground min-w-0 flex-1 truncate text-sm">{c?.objective}</p>
-        {c && <>
+        {c && !c.proposal && <>
           <Do act={() => act("pause", { campaign: c.id, paused: !c.paused })}>{c.paused ? "Allow new attempts" : "Pause"}</Do>
           <Button type="button" size="sm" variant="brand" disabled={c.running || c.paused || !ready.length} onClick={() => setDialog("run")}>{c.running ? "Running" : "Run"}</Button>
         </>}
@@ -100,13 +107,15 @@ export function App() {
       {place.v === "code" ? <Code key={task?.id ?? ""} task={task?.id ?? ""} root={task ? task.workspace : overview?.code ?? null} target={target} jump={jump}
         give={async (name, text) => { if (!task?.retryable) throw new Error("Select a task that failed, was cancelled or is held. Kestrel can send context only with a new message to its agent."); setContext({ name, text }); }} />
         : missing && !c ? <div className="flex-1 p-6">{missing !== lost && <Problem>{missing}</Problem>}</div>
-        : c && view ? <><Drawing view={view} at={c.id} go={(s) => go({ s })} onBackground={() => go({ s: undefined })}><p role="status" className="sr-only">{view.hint}</p></Drawing><Legend /></>
-        : overview && !overview.campaigns.length && !wanted ? <div className="m-auto flex max-w-md flex-col items-center gap-3 p-6 text-center"><h2 className="text-base font-semibold">No campaigns yet</h2><p className="text-sm">A campaign holds a research question, the investigations that compete to answer it, and the tasks that agents do for each.</p><Button type="button" variant="brand" size="sm" onClick={() => setDialog("create")}>New campaign</Button></div> : <div className="flex-1" />}
+        : c && view ? <><Drawing view={view} at={c.proposal ? `${c.id} ${version?.attempt}` : c.id} go={(s) => go({ s })} onBackground={() => go({ s: undefined })}><p role="status" className="sr-only">{view.hint}</p></Drawing>{c.proposal ? <p className="text-muted-foreground border-t px-3 py-1.5 text-xs">Proposed by an agent. Nothing here has run.</p> : <Legend />}</>
+        : c?.proposal ? <p className="m-auto max-w-md p-6 text-center text-sm">{c.running ? "The agent is planning. Its plan will be drawn here." : "There is no plan to draw yet."}</p>
+        : overview && !overview.campaigns.length && !wanted ? <div className="m-auto flex max-w-md flex-col items-center gap-3 p-6 text-center"><h2 className="text-base font-semibold">No campaigns yet</h2><p className="text-sm">A campaign holds a research question, the investigations that compete to answer it, and the tasks that agents do for each.</p><Button type="button" variant="brand" size="sm" onClick={() => setDialog("ask")}>New campaign</Button></div> : <div className="flex-1" />}
     </main>
     <aside aria-label="Selected" className="bg-background min-h-0 overflow-auto border-l">
-      {shell && (task ? <TaskPanel key={task.id} task={task} tab={place.t} setTab={(t) => go({ t })} shell={shell} /> : item ? <InvestigationPanel key={item.id} item={item} shell={shell} /> : <CampaignPanel shell={shell} />)}
+      {shell && (c?.proposal ? <ProposalPanel key={c.id} shell={shell} version={version} versions={versions} pick={choose} selected={place.s} open={open} /> : task ? <TaskPanel key={task.id} task={task} tab={place.t} setTab={(t) => go({ t })} shell={shell} /> : item ? <InvestigationPanel key={item.id} item={item} shell={shell} /> : <CampaignPanel shell={shell} open={open} />)}
     </aside>
-    {dialog === "create" && overview && <Create agents={overview.agents} act={act} close={() => setDialog(null)} done={(id) => { setDialog(null); go({ c: id, s: undefined, v: "research" }); }} />}
+    {dialog === "ask" && overview && <Ask agents={overview.agents} act={act} close={() => setDialog(null)} byHand={() => setDialog("create")} done={(id) => { setDialog(null); open(id); }} />}
+    {dialog === "create" && overview && <Create agents={overview.agents} act={act} close={() => setDialog(null)} done={(id) => { setDialog(null); open(id); }} />}
     {dialog === "run" && c && <Dialog title={`Run ${c.id}`} close={() => setDialog(null)}><div className="flex flex-col gap-3 text-sm">
       <p>This starts {count(ready.length, "ready task")}, up to {c.limits.max_parallel} at once, and then the tasks that depend on them. Agents act as you on this computer and can spend money.</p>
       <ul>{ready.map((t) => <li key={t.id}>{short(t.investigation)}/{short(t.id)} with {t.agent}</li>)}</ul>
