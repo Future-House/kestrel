@@ -6,7 +6,7 @@
   "version": "0.0.5",
   "private": true,
   "license": "Apache-2.0",
-  "repository": { "type": "git", "url": "git+https://github.com/Future-House/volery.git", "directory": "packages/shell-vscode" },
+  "repository": { "type": "git", "url": "git+https://github.com/Future-House/kestrel.git", "directory": "frontend/packages/shell-vscode" },
   "engines": {
     "vscode": "^1.107.0"
   },

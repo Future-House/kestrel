@@ -148,7 +148,7 @@ function Canvas<P>({ view, at, go, toggle, openLine, unfold, onBackground, hint,
   }, [at]);
 
   return <div className="canvas relative min-h-0 flex-1" ref={frame}>
-    <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} minZoom={0.1} maxZoom={2} nodeDragThreshold={4} nodesDraggable={!!onSpots} onNodesChange={drag} onNodeDragStart={() => hover(null)} nodesConnectable={false} nodesFocusable={false} elementsSelectable={false} panOnScroll zoomOnDoubleClick={false} onMoveStart={() => hover(null)} onPaneClick={onBackground} />
+    <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} minZoom={0.1} maxZoom={2} nodeDragThreshold={4} nodesDraggable={!!onSpots} onNodesChange={drag} onNodeDragStart={() => hover(null)} nodesConnectable={false} nodesFocusable={false} elementsSelectable={false} panOnScroll proOptions={{ hideAttribution: true }} zoomOnDoubleClick={false} onMoveStart={() => hover(null)} onPaneClick={onBackground} />
     {card && <Card key={card.block.id} {...card} hint={hint?.(card.block)} within={frame.current!.getBoundingClientRect()} />}
     {children}
     {spots && onSpots && <Button type="button" variant="outline" size="sm" className="bg-card absolute top-3 right-3 z-5 h-7 text-xs" onClick={() => onSpots(undefined)}>Reset layout</Button>}

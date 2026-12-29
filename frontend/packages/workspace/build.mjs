@@ -13,7 +13,7 @@ const styles = { name: "tailwind", setup: (b) => b.onLoad({ filter: /workspace\/
   ({ loader: "css", contents: (await postcss([tailwind()]).process(await readFile(path, "utf8"), { from: path })).css })) };
 await mkdir(out, { recursive: true });
 const [page, engine] = await Promise.all([
-  build({ ...common, entryPoints: { app: at("src/main.tsx") }, outdir: out, plugins: [styles], format: "iife", target: "es2022", define: { "process.env.NODE_ENV": '"production"' } }),
+  build({ ...common, entryPoints: { app: at("src/main.tsx") }, outdir: out, plugins: [styles], loader: { ".svg": "dataurl" }, format: "iife", target: "es2022", define: { "process.env.NODE_ENV": '"production"' } }),
   build({ ...common, entryPoints: { engine: at("../engine/src/stdio.ts") }, outdir: out, platform: "node", format: "cjs", target: "node20", define: { "import.meta.dirname": "__dirname" },
     alias: { "web-tree-sitter": require.resolve("web-tree-sitter") } }),
   copyFile(require.resolve("web-tree-sitter/web-tree-sitter.wasm"), join(out, "web-tree-sitter.wasm")),

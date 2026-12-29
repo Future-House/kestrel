@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Alert, AlertTitle } from "@volery/ui/alert";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbSeparator } from "@volery/ui/breadcrumb";
 import { Button } from "@volery/ui/button";
@@ -25,6 +25,9 @@ export interface Host {
   spots: { read(): Record<string, Spots>; write(all: Record<string, Spots>): void };
 }
 
+/** What the map was opened from. It comes first in the path, and `title` then names the folder that is mapped. */
+export interface Above { kind: string; name: string; title: string; leave(): void }
+
 function useAnswer<T>(ask: (() => Promise<T>) | null, key: string): { value: T | null; error: string | null; ready: boolean } {
   const [state, set] = useState<{ key: string; value: T | null; error: string | null }>({ key: "", value: null, error: null });
   useEffect(() => {
@@ -41,7 +44,10 @@ const Problem = ({ children }: { children: string }) => <Alert variant="destruct
 
 const fileOf = (symbol: string) => symbol.slice(0, symbol.indexOf("::"));
 
-function Map_({ host }: { host: Host }) {
+const ownBar = (path: ReactNode) => <header className="bg-secondary flex items-center gap-2 border-b px-3 py-1.5">{path}</header>;
+
+/** `bar` places the path and its button, for a page that has a bar of its own. */
+function Map_({ host, above, bar = ownBar }: { host: Host; above?: Above; bar?(path: ReactNode): ReactNode }) {
   const [shows, setShows] = useState<{ repo: string; place: Place }>({ repo: "", place: { level: "repos" } }), [version, setVersion] = useState(0);
   const [unfolded, setUnfolded] = useState<ReadonlySet<number>>(new Set());
   const [chat, setChat] = useState<{ key: string; error?: string } | null>(null); // the last selection given to the chat
@@ -93,22 +99,26 @@ function Map_({ host }: { host: Host }) {
   };
   const error = gone ?? folder.error ?? project.error ?? files.error ?? detail.error;
   const group = place.level === "package" ? place.id : p?.files.find((f) => f.id === (file ?? (symbol && fileOf(symbol))))?.package;
-  const crumbs: { kind: string; name: string; place: Place }[] = [];
+  const crumbs: { kind: string; name: string; place: Place | null }[] = [];
   if (workspace) crumbs.push({ kind: "Folder", name: workspace.name, place: { level: "repos", selected: repo || undefined } });
   if (p) crumbs.push({ kind: workspace ? "Repo" : "Project", name: p.name, place: { level: "project", selected: group } });
   if (p && group) crumbs.push({ kind: "Package", name: p.packages.find((g) => g.id === group)?.label ?? group, place: { level: "package", id: group, selected: file ?? (symbol ? fileOf(symbol) : undefined) } });
   const inFile = file ?? (symbol && fileOf(symbol));
   if (p && inFile) crumbs.push({ kind: "File", name: p.files.find((f) => f.id === inFile)?.label ?? inFile, place: { level: "file", id: inFile, selected: symbol ?? undefined } });
+  if (above) {
+    if (crumbs[0]) crumbs[0].name = above.title;
+    crumbs.unshift({ kind: above.kind, name: above.name, place: null });
+  }
   if (place.level === "symbol") crumbs.push({ kind: detail.value?.symbol.kind === "class" ? "Class" : "Function", name: place.id.split("::")[1]!, place });
 
   return <>
-    <header className="bg-secondary flex items-center gap-2 border-b px-3 py-1.5">
+    {bar(<>
       <Breadcrumb aria-label="Path" className="min-w-0 flex-1"><BreadcrumbList className="flex-nowrap gap-0.5 sm:gap-0.5">{crumbs.map((c, i) => <Fragment key={c.kind}>
         {i > 0 && <BreadcrumbSeparator />}
-        <BreadcrumbItem className="min-w-0"><BreadcrumbLink asChild className="focus-visible:ring-ring/50 aria-[current]:text-foreground truncate rounded-md px-1.5 py-1 outline-none focus-visible:ring-[3px] aria-[current]:font-semibold"><button type="button" title={c.kind} aria-current={i === crumbs.length - 1 ? "page" : undefined} onClick={() => go(c.place)}>{c.name}</button></BreadcrumbLink></BreadcrumbItem>
+        <BreadcrumbItem className="min-w-0"><BreadcrumbLink asChild className="focus-visible:ring-ring/50 aria-[current]:text-foreground truncate rounded-md px-1.5 py-1 outline-none focus-visible:ring-[3px] aria-[current]:font-semibold"><button type="button" title={c.kind} aria-current={i === crumbs.length - 1 ? "page" : undefined} onClick={() => (c.place ? go(c.place) : above!.leave())}>{c.name}</button></BreadcrumbLink></BreadcrumbItem>
       </Fragment>)}</BreadcrumbList></Breadcrumb>
       {chosen && <Button type="button" variant="brand" size="sm" className="h-7 text-xs" disabled={reading || (!!added && !added.error)} onClick={add}>{added && !added.error ? "Added" : host.chatLabel ?? "Add to chat"}</Button>}
-    </header>
+    </>)}
     <Drawing view={shown?.view ?? null} at={shown?.at ?? ""} go={go} toggle={(id) => select((p) => toggle(p, id))} openLine={host.open && symbol ? (line) => host.open!(inFolder(fileOf(symbol)), line) : undefined} unfold={(start) => setUnfolded((u) => new Set([...u, start]))}
       spots={shown ? spots[shown.at] : undefined} onSpots={(now) => shown && setSpots(({ [shown.at]: _, ...rest }) => (now ? { ...rest, [shown.at]: now } : rest))}
       onBackground={() => select((p) => (p.level === "symbol" ? p : { ...p, selected: undefined, also: undefined }))}

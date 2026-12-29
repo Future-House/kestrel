@@ -98,6 +98,9 @@ try {
 
   await page.shows("The ligand binds the active site.");
   assert.ok(!(await page.run("return location.href")).includes("token"), "the token leaves the address bar");
+  assert.equal(await page.run(`return document.querySelector("h1").textContent + document.querySelector("h1 img").alt`), "/KestrelFutureHouse");
+  assert.ok(await page.run(`const i = document.querySelector("h1 img"); await i.decode(); return i.naturalWidth > 0`), "the wordmark loads");
+  assert.ok(await page.run(`return document.querySelector("header").getBoundingClientRect().height <= 48 && !document.querySelector("a[href*=reactflow]")`), "one short bar, and no link to the drawing library");
   await page.shot("1-ready");
   await page.click("Run");
   await page.shows("This starts 3 ready tasks, up to 2 at once");
@@ -160,10 +163,18 @@ try {
   await page.shows("Reviewer reopened aggregates. The run is booked.");
   say("an unknown outcome was resolved, and an investigation was abandoned and reopened");
 
-  await page.run(`button("Activity") ?? 0; const tab = [...document.querySelectorAll("[role=tab]")].find((t) => t.textContent === "Research"); tab.focus();`);
-  await page.key("ArrowRight");
-  await until("the code view by keyboard", () => page.run(`return document.activeElement.textContent === "Code" && document.activeElement.getAttribute("aria-selected") === "true"`));
-  await page.click("Research");
+  await page.click("measure");
+  await until("the task to be selected", async () => (await page.run(`return document.querySelector("aside h2").textContent`)) === "measure");
+  await page.click("measure");
+  await until("the task's code after a second click", async () => (await page.run(`return document.querySelector("[aria-label=Path]")?.innerText ?? ""`)).split(/\n+/).join(" ") === "binding measure");
+  assert.equal(await page.run(`return document.querySelectorAll("header").length`), 1, "the path shares the bar with the title");
+  await page.click("binding");
+  await page.shows("Files were handed over");
+  await page.click("Open code");
+  await page.shows("were not observed while it ran");
+  await page.click("Back to tasks");
+  await page.shows("Files were handed over");
+  say("a task opened into its code and back, by clicks and by links");
 
   await page.click("long");
   await page.click("Start over");

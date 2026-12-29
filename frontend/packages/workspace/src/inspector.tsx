@@ -12,7 +12,9 @@ export interface Shell {
   /** Sends an action, then reads the campaign again. */
   act(action: string, fields: object): Promise<unknown>;
   select(id: string | undefined): void;
-  showCode(task: string, file: string): void;
+  /** Opens the code in a task's workspace, at one file if it is named. */
+  showCode(task: string, file?: string): void;
+  codeOpen: boolean;
   context: Context | null;
   setContext(context: Context | null): void;
 }
@@ -27,7 +29,8 @@ export function TaskPanel({ task, tab, setTab, shell }: { task: Task; tab: Tab; 
   const after = c.tasks.filter((t) => t.needs.includes(task.id)), stopping = !!latest?.cancel_requested && active(task.status);
   return <Body>
     <div>
-      <Link className="text-xs" onClick={() => select(task.investigation)}>{short(task.investigation)}</Link>
+      <div className="flex justify-between gap-3 text-xs"><Link onClick={() => select(task.investigation)}>{short(task.investigation)}</Link>
+        <Link className="shrink-0" onClick={() => (shell.codeOpen ? select(task.id) : shell.showCode(task.id))}>{shell.codeOpen ? "Back to tasks" : "Open code"}</Link></div>
       <h2 className="text-base font-semibold wrap-anywhere">{short(task.id)}</h2>
       <p className={TONE[status.tone]}>{status.text}</p>
       <p className={TONE[check.tone]}>{check.text}</p>
