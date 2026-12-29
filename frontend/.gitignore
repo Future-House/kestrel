@@ -1,0 +1,5 @@
+node_modules/
+dist/
+packages/shell-vscode/ty/
+*.vsix
+.DS_Store

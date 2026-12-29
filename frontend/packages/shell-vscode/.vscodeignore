@@ -1,0 +1,9 @@
+**
+!dist/*.js
+!dist/*.css
+!dist/*.wasm
+!dist/*.txt
+!media/**
+!ty/bin/ty*
+!ty/*.dist-info/licenses/**
+!package.json

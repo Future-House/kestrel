@@ -1,0 +1,5 @@
+{
+  "name": "@volery/engine", "version": "0.0.1", "private": true, "license": "Apache-2.0", "type": "module",
+  "exports": { ".": "./src/engine.ts", "./graph": "./src/graph.ts" },
+  "dependencies": { "tree-sitter-python": "0.25.0", "web-tree-sitter": "0.27.3" }
+}

@@ -1,6 +1,7 @@
 """A scripted ACP agent. Prompts hold one directive per line; no model is called."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -29,6 +30,22 @@ from acp.schema import (
 )
 
 LOG, FEATURES = Path(sys.argv[1]), set(sys.argv[2:])
+TASKS = {"id": "fit", "prompt": "ask Read /data/rows.csv\nwrite fit.txt x",
+         "outputs": ["fit.txt"], "reserve_usd": 0.5,
+         "permissions": {"read": ["/data/rows.csv"], "run": ["python"]}}
+
+
+def proposal(name, **changes):
+    """A campaign plan as an agent would write it."""
+    return "Two explanations compete.\n```json\n" + json.dumps({
+        "id": name, "objective": "Does it bind?", "rationale": "Each task can fail.",
+        "questions": ["Is the buffer right?"], "max_usd": 2, "max_parallel": 2,
+        "investigations": [
+            {"id": "direct", "objective": "It binds.", "tasks": [TASKS, {
+                "id": "report", "prompt": "write report.txt x", "depends_on": ["fit"],
+                "reserve_usd": 0.5}]},
+            {"id": "artifact", "objective": "The signal is an artifact.", "tasks": [TASKS]}],
+        **changes}, indent=1) + "\n```"
 
 
 def log(line):
@@ -91,6 +108,9 @@ class Agent:
                 print(rest, file=sys.stderr, flush=True)
             elif verb == "say":
                 await self.say(session_id, rest)
+            elif verb == "propose":
+                name, _, changes = rest.partition(" ")
+                await self.say(session_id, proposal(name, **json.loads(changes or "{}")))
             elif verb == "cost":
                 await self.conn.session_update(session_id, UsageUpdate(
                     session_update="usage_update", used=1, size=10,
@@ -114,6 +134,14 @@ class Agent:
             elif verb == "child":
                 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
                 log(f"child {child.pid}")
+            elif verb == "pause":
+                await asyncio.sleep(float(rest))
+            elif verb == "meet":  # Waits until this many agents have arrived.
+                folder, _, number = rest.partition(" ")
+                Path(folder).mkdir(exist_ok=True)
+                (Path(folder) / str(os.getpid())).touch()
+                while len(list(Path(folder).iterdir())) < int(number):
+                    await asyncio.sleep(0.02)
             elif verb == "wait":
                 await self.cancelled.wait()
                 return PromptResponse(stop_reason="cancelled")

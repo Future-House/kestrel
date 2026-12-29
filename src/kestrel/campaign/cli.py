@@ -57,7 +57,7 @@ def create(
 
 @app.command()
 def run(campaign: str, store: StoreOption = DEFAULT) -> None:
-    """Start each ready task once, in order. Agents may spend money within the plan's limits."""
+    """Start each ready task once. Agents may spend money within the plan's limits."""
     from kestrel.campaign.acp import acp_agent
     from kestrel.campaign.controller import run_campaign
 
@@ -73,6 +73,12 @@ def retry(
     task: str,
     resume: Annotated[bool, typer.Option(help="Continue the last attempt's session.")] = False,
     agent: Annotated[str | None, typer.Option(help="Use another agent from the plan.")] = None,
+    message: Annotated[
+        str | None, typer.Option(help="Tell the agent what to correct.")
+    ] = None,
+    set_aside: Annotated[
+        bool, typer.Option(help="Move old outputs from the workspace into the store.")
+    ] = False,
     store: StoreOption = DEFAULT,
 ) -> None:
     """Start a new attempt at a failed, cancelled or held task."""
@@ -83,7 +89,8 @@ def retry(
         opened = Store(store).open()
         opened.recover()
         result = asyncio.run(
-            run_task(opened, task, acp_agent, retry=True, resume=resume, agent=agent)
+            run_task(opened, task, acp_agent, retry=True, resume=resume, agent=agent,
+                     message=message, set_aside=set_aside)
         )
     _report(*result)
     if result[1] != State.SUCCEEDED:

@@ -68,6 +68,12 @@ ALTER TABLE tasks ADD COLUMN gate TEXT;
 ALTER TABLE attempts ADD COLUMN checked TEXT;
 ALTER TABLE investigations ADD COLUMN abandoned TEXT;
 """,
+    3: "ALTER TABLE campaigns ADD COLUMN proposal TEXT;",
+    # Earlier versions subtracted what the session had cost before it resumed.
+    4: """
+UPDATE attempts SET cost_usd = max(coalesce(cost_usd, 0), session_usd)
+WHERE resumes IS NOT NULL AND session_usd IS NOT NULL;
+""",
 }
 SCHEMA_VERSION = max(_UPGRADES)
 
@@ -85,10 +91,15 @@ ACTIVE = (State.STARTING, State.RUNNING)
 # A task also has these states, which no attempt has.
 HELD = "held"  # The attempt succeeded, but a required check did not pass.
 ABANDONED = "abandoned"  # Not started, in an abandoned investigation.
+RETRYABLE = (State.FAILED, State.CANCELLED, HELD)
 
 
 class Refused(ValueError):
     """The campaign's state or limits do not allow this action."""
+
+
+class NotFound(Refused):
+    """The store holds nothing under this name."""
 
 
 def _left_running(group: int | None) -> bool:
@@ -203,10 +214,18 @@ class Store:
     def _one(db: sqlite3.Connection, table: str, identity: str) -> sqlite3.Row:
         row = db.execute(f"SELECT * FROM {table} WHERE id = ?", (identity,)).fetchone()
         if row is None:
-            raise Refused(f"No {table[:-1]} named {identity}.")
+            raise NotFound(f"No {table[:-1]} named {identity}.")
         return row
 
-    def create(self, plan: Plan) -> None:
+    def create(
+        self, plan: Plan, *, proposal: Mapping[str, Any] | None = None,
+        approves: Mapping[str, str] | None = None,
+    ) -> None:
+        """Record a plan.
+
+        ``proposal`` marks a campaign in which an agent plans another one. ``approves`` names such
+        a campaign, the ``reply_sha256`` that a person read there, and who that was.
+        """
         for task in (task for item in plan.investigations for task in item.tasks):
             if self.root.resolve().is_relative_to(Path(task.workspace).resolve()):
                 raise Refused(
@@ -221,12 +240,17 @@ class Store:
                     produced = outputs[task.id].union(*(outputs[n] for n in task.depends_on))
                     gates[item.id, task.id] = load_gate(task, produced, self._archive)
         with self.transaction() as db:
+            if approves:
+                self._decide(db, approves["campaign"], "approved", by=approves["by"],
+                             reply_sha256=approves["reply_sha256"], created=plan.id)
             if db.execute("SELECT 1 FROM campaigns WHERE id = ?", (plan.id,)).fetchone():
                 raise Refused(f"Campaign {plan.id} already exists.")
             agents = {name: spec.model_dump() for name, spec in plan.agents.items()}
             db.execute(
-                "INSERT INTO campaigns (id, objective, limits, agents) VALUES (?, ?, ?, ?)",
-                (plan.id, plan.objective, plan.limits.model_dump_json(), json.dumps(agents)),
+                "INSERT INTO campaigns (id, objective, limits, agents, proposal)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (plan.id, plan.objective, plan.limits.model_dump_json(), json.dumps(agents),
+                 json.dumps({**proposal, "decision": None}) if proposal else None),
             )
             for item in plan.investigations:
                 investigation = f"{plan.id}/{item.id}"
@@ -249,7 +273,38 @@ class Store:
                         "INSERT INTO dependencies VALUES (?, ?)",
                         [(identity, f"{investigation}/{name}") for name in set(task.depends_on)],
                     )
-            self._event(db, plan.id, plan.id, "created")
+            self._event(db, plan.id, plan.id, "created",
+                        **({"approves": dict(approves)} if approves else {}))
+
+    def reject(self, campaign: str, *, by: str, reason: str) -> None:
+        """Close a proposal without creating its campaign. The conversation stays."""
+        with self.transaction() as db:
+            self._decide(db, campaign, "rejected", by=by, reason=reason)
+
+    def _decide(self, db: sqlite3.Connection, campaign: str, outcome: str, /, **data: str) -> None:
+        row = self._one(db, "campaigns", campaign)
+        proposal = json.loads(row["proposal"] or "null")
+        if proposal is None:
+            raise Refused(f"Campaign {campaign} is not a proposal.")
+        if proposal["decision"]:
+            raise Refused(f"Proposal {campaign} was already {proposal['decision']['outcome']}.")
+        last = db.execute(
+            "SELECT a.* FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.campaign_id = ?"
+            " ORDER BY a.seq DESC", (campaign,),
+        ).fetchone()
+        if last and last["state"] in ACTIVE:
+            raise Refused("The agent is still working on this proposal. Wait or stop it first.")
+        if outcome == "approved":
+            replied = db.execute(
+                "SELECT reply_sha256 FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE"
+                " t.campaign_id = ? AND reply_sha256 IS NOT NULL ORDER BY a.seq DESC", (campaign,),
+            ).fetchone()
+            if replied is None or replied["reply_sha256"] != data["reply_sha256"]:
+                raise Refused("The agent has answered since you read this plan. Read it again.")
+        at = self._event(db, campaign, campaign, outcome, **data)
+        proposal["decision"] = {"outcome": outcome, "at": at, **data}
+        db.execute("UPDATE campaigns SET proposal = ? WHERE id = ?",
+                   (json.dumps(proposal), campaign))
 
     def pause(self, campaign: str, paused: bool) -> None:
         """Stop or allow new attempts. Attempts already running continue."""
@@ -302,12 +357,28 @@ class Store:
             return attempt["cost_usd"]
         return max(reserve or 0.0, attempt["cost_usd"] or 0.0)
 
+    @staticmethod
+    def _may_repeat(attempt: sqlite3.Row, attempts: list[sqlite3.Row]) -> bool:
+        """Whether the cost may include spending that an earlier attempt already counted."""
+        if attempt["resumes"] is None or attempt["cost_usd"] is None:
+            return False
+        before = next(a for a in attempts if a["id"] == attempt["resumes"])
+        # A total below the earlier one shows that the agent counted from zero again.
+        return not any(
+            before[key] is not None and attempt[key] is not None and attempt[key] < before[key]
+            for key in ("session_usd", "session_tokens")
+        )
+
     def _charged(self, db: sqlite3.Connection, campaign: str) -> float:
         rows = db.execute(
             "SELECT a.*, t.reserve_usd FROM attempts a JOIN tasks t ON t.id = a.task_id"
             " WHERE t.campaign_id = ?", (campaign,),
         )
         return sum(self._charge(row, row["reserve_usd"]) for row in rows)
+
+    def campaigns(self) -> list[str]:
+        with self.transaction() as db:
+            return [row["id"] for row in db.execute("SELECT id FROM campaigns ORDER BY rowid")]
 
     def ready(self, campaign: str) -> list[str]:
         with self.transaction() as db:
@@ -328,9 +399,17 @@ class Store:
                 ).fetchall()
                 tasks.append({
                     "id": task["id"], "investigation": task["investigation_id"],
-                    "status": self._status(db, task),
+                    "status": self._status(db, task), "prompt": task["prompt"],
+                    "agent": task["agent"], "workspace": task["workspace"],
+                    "outputs": json.loads(task["outputs"]), "reserve_usd": task["reserve_usd"],
+                    "gate": json.loads(task["gate"]) if task["gate"] else None,
+                    "needs": [need["needs"] for need in db.execute(
+                        "SELECT needs FROM dependencies WHERE task_id = ? ORDER BY needs",
+                        (task["id"],),
+                    )],
                     "attempts": [
                         {**dict(a), "handoff": json.loads(a["handoff"]) if a["handoff"] else None,
+                         "cost_at_most": self._may_repeat(a, attempts),
                          "checked": json.loads(a["checked"]) if a["checked"] else None,
                          "log": str(self.log_path(a["id"]))}
                         for a in attempts
@@ -342,8 +421,11 @@ class Store:
             ).fetchone()[0]
             return {
                 "id": campaign, "objective": row["objective"], "paused": bool(row["paused"]),
-                "limits": json.loads(row["limits"]), "charged_usd": self._charged(db, campaign),
+                "limits": Limits.model_validate_json(row["limits"]).model_dump(),
+                "agents": list(json.loads(row["agents"])),
+                "charged_usd": self._charged(db, campaign),
                 "attempts_without_cost": unknown, "tasks": tasks,
+                "proposal": json.loads(row["proposal"]) if row["proposal"] else None,
                 "investigations": [
                     {"id": item["id"], "objective": item["objective"],
                      "abandoned": json.loads(item["abandoned"]) if item["abandoned"] else None}
@@ -354,22 +436,51 @@ class Store:
                 ],
             }
 
-    def events(self, campaign: str) -> list[dict[str, Any]]:
+    def events(self, campaign: str, after: int = 0) -> list[dict[str, Any]]:
+        """Events in order, without those up to the sequence number ``after``."""
         with self.transaction() as db:
             self._one(db, "campaigns", campaign)
             rows = db.execute(
-                "SELECT * FROM events WHERE campaign_id = ? ORDER BY seq", (campaign,)
+                "SELECT * FROM events WHERE campaign_id = ? AND seq > ? ORDER BY seq",
+                (campaign, after),
             )
             return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def _lock_file(self, name: str) -> int:
+        folder = self.root / "locks"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        return os.open(folder / _hash(name), os.O_RDWR | os.O_CREAT, 0o600)
+
+    @contextmanager
+    def running(self, campaign: str) -> Iterator[None]:
+        """Show other processes that a run of this campaign is in progress."""
+        import fcntl
+
+        fd = self._lock_file(campaign)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)
+
+    def is_running(self, campaign: str) -> bool:
+        import fcntl
+
+        fd = self._lock_file(campaign)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
 
     @contextmanager
     def lock(self, task: str) -> Iterator[int]:
         """Hold a task's lock. The agent process inherits the descriptor."""
         import fcntl  # POSIX only, so the rest of Kestrel still imports elsewhere.
 
-        folder = self.root / "locks"
-        folder.mkdir(mode=0o700, exist_ok=True)
-        fd = os.open(folder / _hash(task), os.O_RDWR | os.O_CREAT, 0o600)
+        fd = self._lock_file(task)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -380,9 +491,15 @@ class Store:
             os.close(fd)  # The kernel releases the lock when the last holder closes it.
 
     def start(
-        self, task_id: str, *, retry: bool = False, resume: bool = False, agent: str | None = None
+        self, task_id: str, *, retry: bool = False, resume: bool = False, agent: str | None = None,
+        message: str | None = None, set_aside: bool = False,
     ) -> dict[str, Any]:
-        """Record a new attempt, or refuse it. The caller holds the task's lock."""
+        """Record a new attempt, or refuse it. The caller holds the task's lock.
+
+        ``message`` tells a retry what to correct. A resumed session receives only the message,
+        because it already holds the task's prompt. ``set_aside`` moves the last attempt's files
+        out of the workspace and into the store, where no agent works.
+        """
         with self.transaction() as db:
             task = self._one(db, "tasks", task_id)
             campaign = self._one(db, "campaigns", task["campaign_id"])
@@ -400,8 +517,12 @@ class Store:
                 raise Refused(
                     f"Investigation {investigation['id']} is abandoned. Reopen it first."
                 )
+            proposal = json.loads(campaign["proposal"] or "null")
+            if proposal and proposal["decision"]:
+                raise Refused(f"Proposal {campaign['id']} is already decided.")
             if retry:
-                if status not in (State.FAILED, State.CANCELLED, HELD):
+                # A finished proposal can be revised until a person decides on it.
+                if status not in RETRYABLE and not (proposal and status == State.SUCCEEDED):
                     raise Refused(
                         f"Task {task_id} is {status}. "
                         "Only a failed, cancelled or held task can be retried."
@@ -438,7 +559,8 @@ class Store:
                         f"${limits.max_usd:.2f} limit, with ${charged:.2f} already charged."
                     )
             outputs = json.loads(task["outputs"])
-            if not resume and (old := [n for n in outputs if os.path.lexists(workspace / n)]):
+            old = [n for n in outputs if os.path.lexists(workspace / n)] if not resume else []
+            if old and not (retry and set_aside):
                 raise Refused(
                     f"Outputs already exist in {workspace}: {', '.join(old)}. "
                     "Move them so this attempt's files cannot be confused with them."
@@ -448,9 +570,18 @@ class Store:
                 "SELECT count(*) FROM attempts WHERE task_id = ?", (task_id,)
             ).fetchone()[0]
             identity = f"{task_id}#{number}"
+            if old:
+                folder = self.root / "set-aside" / _hash(identity)
+                for name in old:
+                    (folder / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    shutil.move(workspace / name, folder / name)
+            prompt = task["prompt"]
+            if message:
+                prompt = message if resume else f"{prompt}\n\n{message}"
             at = self._event(
                 db, campaign["id"], identity, "starting", agent=agent, inputs=inputs,
-                resumes=last["id"] if resume else None,
+                resumes=last["id"] if resume else None, prompt=prompt,
+                **({"set_aside": {"folder": str(folder), "files": old}} if old else {}),
             )
             db.execute(
                 "INSERT INTO attempts (id, task_id, agent, state, resumes, started_at)"
@@ -459,11 +590,10 @@ class Store:
             )
             return {
                 "id": identity, "campaign_id": campaign["id"], "task_id": task_id, "agent": agent,
-                "prompt": task["prompt"], "workspace": str(workspace), "outputs": outputs,
+                "prompt": prompt, "workspace": str(workspace), "outputs": outputs,
                 "inputs": inputs, "reserve_usd": task["reserve_usd"],
                 "seconds": limits.attempt_seconds,
                 "resume_session": last["session_id"] if resume else None,
-                "resume_session_usd": last["session_usd"] if resume else None,
             }
 
     def _inputs(self, db: sqlite3.Connection, task: str) -> dict[str, str]:
@@ -527,23 +657,21 @@ class Store:
 
     def usage(self, attempt: Mapping[str, Any], *, session_usd: float | None,
               session_tokens: int | None) -> float | None:
-        """Save the agent's cumulative session cost and return this attempt's share.
+        """Save the session's reported total and return what this attempt is charged.
 
-        A total that falls never lowers the recorded cost, so an agent cannot free up budget.
+        ACP defines the total over the whole session, but some agents count from zero again when
+        a session resumes. The two can look the same, so a resumed attempt is charged the full
+        total, which may count earlier spending twice but never misses any. A total that falls
+        never lowers the recorded cost, so an agent cannot free up budget.
         """
-        cost = session_usd
-        if session_usd is not None and attempt["resume_session"]:
-            before = attempt["resume_session_usd"]
-            # A total below the earlier one means the agent restarted its count.
-            cost = session_usd - before if before is not None and session_usd >= before else None
         with self.transaction() as db:
             db.execute(
                 "UPDATE attempts SET session_usd = coalesce(?, session_usd),"
                 " cost_usd = coalesce(max(coalesce(cost_usd, 0), ?), cost_usd),"
                 " session_tokens = coalesce(?, session_tokens)"
-                " WHERE id = ?", (session_usd, cost, session_tokens, attempt["id"]),
+                " WHERE id = ?", (session_usd, session_usd, session_tokens, attempt["id"]),
             )
-        return cost
+        return session_usd
 
     def abandon(self, investigation: str, *, by: str, reason: str, reopen_when: str) -> None:
         """Stop new attempts in an investigation and keep why, and what would reopen it."""
