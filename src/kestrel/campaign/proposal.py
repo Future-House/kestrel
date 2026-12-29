@@ -28,9 +28,8 @@ CLAUDE = "claude-agent-acp"  # Part of the name that Claude Code's adapter repor
 # Claude Code ignores what settings.json allows until a person trusts the folder. It applies the
 # local file, which is a person's own, as long as Git does not track it.
 SETTINGS = Path(".claude/settings.local.json")
-SHARED = Path(".claude/settings.json")
 # Characters that would chain commands, or that have a meaning in a permission rule.
-_UNSAFE = re.compile(r"[*?()\[\]{}$`;&|<>\\\n\r]")
+_UNSAFE = re.compile(r"[*?()\[\]{}$`;&|<>\\]")
 _HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
 _BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 
@@ -120,9 +119,8 @@ def models_note(models: list[dict[str, Any]]) -> str:
         f"- {m['value']}: {m['name']}" + (f". {m['description']}" if m["description"] else "")
         for m in models)
     return ("\n\nGive every task a \"model\", one of the values below. Choose the least costly "
-            "one that can do the task well, and say why in the rationale when you need a stronger "
-            "one. "
-            f"Set reserve_usd to suit the model.\n{listed}")
+            "one that can do the task well, and say why in the rationale when you need a "
+            f"stronger one. Set reserve_usd to suit the model.\n{listed}")
 
 
 def read_reply(reply: str) -> Proposal | None:
@@ -139,13 +137,18 @@ def explain(error: ValueError) -> str:
     )
 
 
+def _unclear(text: str) -> bool:
+    """Whether a permission could mean more than it shows, as invisible characters would."""
+    return not text.strip() or not text.isprintable() or bool(_UNSAFE.search(text))
+
+
 def _refuse_unclear(task: ProposedTask, private: tuple[Path, ...]) -> None:
     """Refuse permissions that a person could not judge from reading them."""
     if task.permissions is None:
         return
     for name in task.permissions.read:
         path = Path(name)
-        if not path.is_absolute() or _UNSAFE.search(name) or not path.exists():
+        if _unclear(name) or not path.is_absolute() or not path.exists():
             raise ValueError(f"Task {task.id} asks to read {name}, which is not the full path of "
                              "an existing file or folder.")
         real = path.resolve()
@@ -153,7 +156,7 @@ def _refuse_unclear(task: ProposedTask, private: tuple[Path, ...]) -> None:
             raise ValueError(f"Task {task.id} asks to read {name}, which holds the work of other "
                              "tasks. Name the files it needs, or make it depend on those tasks.")
     for command in task.permissions.run:
-        if not command.strip() or _UNSAFE.search(command):
+        if _unclear(command):
             raise ValueError(f"Task {task.id} asks to run {command!r}, which is not one exact "
                              "command without wildcards or shell operators.")
     for host in task.permissions.network:
@@ -196,7 +199,7 @@ def granted(proposal: Proposal, folder: Path) -> Iterator[dict[str, str]]:
         for item in proposal.investigations for task in item.tasks
     }
     for path, data in files.values():
-        shared = path.parent / SHARED.name
+        shared = path.with_name("settings.json")
         if os.path.lexists(shared):
             raise ValueError(f"{shared} already exists, and could allow more. Move it first.")
         if path.is_symlink() or path.parent.is_symlink() or (

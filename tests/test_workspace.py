@@ -337,7 +337,8 @@ def test_a_plan_chooses_among_the_models_that_the_agent_offers(lab, client):
     {"read": ["rows.csv"]}, {"read": ["/no/such/file"]}, {"read": ["/etc/*"]}, {"read": ["/"]},
     {"read": ["WORK"]}, {"read": ["STORE"]}, {"run": ["python *"]}, {"run": ["a && b"]},
     {"run": ["a) , Bash(*"]}, {"run": [" "]}, {"network": ["*.org"]},
-    {"network": ["https://example.org"]},
+    {"network": ["https://example.org"]}, {"run": ["python a.py\u202e yp.b"]},
+    {"run": ["python\ta.py"]}, {"read": ["/etc/hosts\u200b"]},
 ], ids=lambda asked: json.dumps(asked))
 def test_vague_or_private_permissions_cannot_be_approved(lab, client, asked):
     (lab.root / "work").mkdir()
