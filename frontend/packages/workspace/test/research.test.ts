@@ -60,6 +60,11 @@ test("a proposed plan is drawn like a campaign, and as proposed", () => {
   assert.deepEqual(view.wires.map((w) => [w.from, w.to, w.kind]), [["p/i/a", "p/i/b", "needs"]]);
 });
 
+test("each command to run is on its own line", () => {
+  const task = { id: "a", prompt: "Do", depends_on: [], outputs: [], check: null, reserve_usd: 1, permissions: { read: [], run: ["py a.py", "py b.py"], network: [] } };
+  assert.deepEqual(permissionsOf(task), [["Run exactly", "py a.py\npy b.py"]]);
+});
+
 test("unstated permissions are never shown as none", () => {
   const task = { id: "a", prompt: "Do", depends_on: [], outputs: ["x.csv"], check: null, reserve_usd: 1 };
   assert.deepEqual(permissionsOf({ ...task, permissions: null }).map(([k]) => k), ["Not stated", "Write"]);

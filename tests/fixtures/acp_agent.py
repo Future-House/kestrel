@@ -32,7 +32,7 @@ from acp.schema import (
 LOG, FEATURES = Path(sys.argv[1]), set(sys.argv[2:])
 TASKS = {"id": "fit", "prompt": "ask Read /data/rows.csv\nwrite fit.txt x",
          "outputs": ["fit.txt"], "reserve_usd": 0.5,
-         "permissions": {"read": ["/data/rows.csv"], "run": ["python"]}}
+         "permissions": {"read": [str(Path(__file__).resolve())], "run": ["python analysis.py"]}}
 
 
 def proposal(name, **changes):
@@ -67,7 +67,8 @@ class Agent:
                 load_session="load" in FEATURES,
                 session_capabilities=SessionCapabilities(resume=resume),
             ),
-            agent_info=Implementation(name="scripted", version="1.0"),
+            agent_info=Implementation(
+                name="claude-agent-acp" if "claude" in FEATURES else "scripted", version="1.0"),
         )
 
     async def new_session(self, cwd, **_):

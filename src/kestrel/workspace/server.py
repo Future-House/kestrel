@@ -196,6 +196,7 @@ class Workspace:
                 attempt["explanation"] = store.explanation(attempt["id"])
         if view["proposal"]:
             view["proposal"]["versions"] = self._versions(store, view)
+            view["proposal"]["grants"] = self._grants(store, view["id"])
         return {
             **view, "running": self._running(store, view), "launches": self._reports(name),
             "events": store.events(name, after),
@@ -211,6 +212,12 @@ class Workspace:
             and item["process"].poll() is None for item in self._launches
         )
 
+    @staticmethod
+    def _grants(store: Store, name: str) -> bool:
+        """Whether Kestrel knows how to write permissions for the agent that planned."""
+        names = [e["data"].get("agent_name") for e in store.events(name) if e["kind"] == "session"]
+        return bool(names) and proposal.CLAUDE in (names[-1] or "")
+
     def _versions(self, store: Store, view: dict[str, Any]) -> list[dict[str, Any]]:
         """Every plan the agent proposed, with what would stop it from being created."""
         agent, folder = store.agents(view["id"])["agent"], Path(view["proposal"]["folder"])
@@ -225,7 +232,7 @@ class Workspace:
                 if found is None:
                     continue  # The agent asked something instead.
                 version["plan"] = found.model_dump()
-                proposal.to_plan(found, agent, folder)
+                proposal.to_plan(found, agent, folder, self.root)
             except (OSError, ValueError) as error:
                 version["problem"] = proposal.explain(error)
             versions.append(version)
@@ -377,13 +384,17 @@ class Workspace:
         else:
             raise Refused("This proposal has no such plan.")
         folder = Path(view["proposal"]["folder"])
+        found = proposal.Proposal.model_validate(version["plan"])
         plan = proposal.to_plan(
-            proposal.Proposal.model_validate(version["plan"]),
-            store.agents(action.campaign)["agent"], folder,
-        )
+            found, store.agents(action.campaign)["agent"], folder, self.root)
         self._make_workspaces(plan, folder)
-        store.create(plan, approves={"campaign": action.campaign, "by": action.by,
-                                     "reply_sha256": action.reply_sha256})
+        approves = {"campaign": action.campaign, "by": action.by,
+                    "reply_sha256": action.reply_sha256}
+        if self._grants(store, action.campaign):
+            with proposal.granted(found, folder) as files:
+                store.create(plan, approves={**approves, "granted": files})
+        else:
+            store.create(plan, approves=approves)
         return plan.id
 
     @staticmethod

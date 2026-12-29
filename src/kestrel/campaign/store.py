@@ -219,12 +219,13 @@ class Store:
 
     def create(
         self, plan: Plan, *, proposal: Mapping[str, Any] | None = None,
-        approves: Mapping[str, str] | None = None,
+        approves: Mapping[str, Any] | None = None,
     ) -> None:
         """Record a plan.
 
         ``proposal`` marks a campaign in which an agent plans another one. ``approves`` names such
-        a campaign, the ``reply_sha256`` that a person read there, and who that was.
+        a campaign, the ``reply_sha256`` that a person read there, and who that was. ``granted``
+        in it holds the hash of the settings that this approval wrote for each task.
         """
         for task in (task for item in plan.investigations for task in item.tasks):
             if self.root.resolve().is_relative_to(Path(task.workspace).resolve()):
