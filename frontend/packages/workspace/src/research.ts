@@ -84,6 +84,12 @@ export function proposed(c: Campaign, plan: Plan): Campaign {
     tasks: plan.investigations.flatMap((i) => i.tasks.map((t): Task => ({ id: at(i.id, t.id), investigation: at(i.id), status: "proposed", prompt: t.prompt, agent: "agent", workspace: "", outputs: t.outputs, needs: t.depends_on.map((n) => at(i.id, n)), reserve_usd: t.reserve_usd, gate: null, retryable: false, attempts: [] }))) };
 }
 
+/** What a proposed task needs from the agent's own settings. Writing its outputs follows from the plan; the rest is the planning agent's word. */
+export function permissionsOf(task: Plan["investigations"][number]["tasks"][number]): [string, string][] {
+  const { outputs, permissions: p } = task, rows: [string, string[]][] = [["Read", p?.read ?? []], ["Run", p?.run ?? []], ["Contact", p?.network ?? []], ["Write", outputs]];
+  return [...(p ? [] : [["Not stated", "The agent did not say what this task reads, runs or contacts"] as [string, string]]), ...rows.filter(([, list]) => list.length).map(([k, list]): [string, string] => [k, list.join(", ")])];
+}
+
 /** What the agent said besides the plan, which the page draws. */
 export const withoutPlan = (text: string) => text.replace(/```json\s*\{[\s\S]*?\}\s*```/g, "").trim() || "Proposed a plan.";
 

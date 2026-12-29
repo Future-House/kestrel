@@ -4,7 +4,7 @@ import { Button } from "@volery/ui/button";
 import { api, type Campaign, type Event, type Overview, type Version } from "./api.ts";
 import { Resolve, type Shell } from "./inspector.tsx";
 import { Area, Dialog, Do, Facts, Field, Input, Link, Problem, Section, Text, Time, useName } from "./parts.tsx";
-import { active, conversation, last, usd, withoutPlan } from "./research.ts";
+import { active, conversation, last, permissionsOf, usd, withoutPlan } from "./research.ts";
 
 const kept = (key: string, other: string) => { try { return localStorage.getItem(key) ?? other; } catch { return other; } };
 const keep = (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* asked again next time */ } };
@@ -43,10 +43,15 @@ export function ProposalPanel({ shell, version, versions, pick, selected, open }
       {latest?.explanation && <p className="text-muted-foreground text-sm wrap-anywhere">{latest.explanation}</p>}
     </div>
     {chosen ? <section className="flex flex-col gap-2 border-b pb-4"><div className="flex justify-between gap-3"><h3 className="font-semibold">{chosen.in}/{chosen.id}</h3><Link onClick={() => select(undefined)}>Back to the plan</Link></div>
-      <Text>{chosen.prompt}</Text><Facts rows={[["Needs", chosen.depends_on.join(", ") || "Nothing"], ["Produces", chosen.outputs.join(", ") || "No declared files"], ["Check", chosen.check ?? "None"], ["Reserves", usd(chosen.reserve_usd)]]} /></section>
+      <Text>{chosen.prompt}</Text><Facts rows={[["Needs", chosen.depends_on.join(", ") || "Nothing"], ["Produces", chosen.outputs.join(", ") || "No declared files"], ["Check", chosen.check ?? "None"], ["Reserves", usd(chosen.reserve_usd)], ...permissionsOf(chosen)]} /></section>
       : plan && <section className="flex flex-col gap-3 border-b pb-4"><p className="font-semibold">{plan.objective}</p>{item && <p className="text-sm">{item.id}: {item.objective}</p>}<Section title="Why this plan"><p className="text-sm whitespace-pre-wrap wrap-anywhere">{plan.rationale}</p></Section>
         {plan.questions.length > 0 && <Section title="Please confirm"><ul className="ml-4 list-disc text-sm">{plan.questions.map((q) => <li key={q}>{q}</li>)}</ul></Section>}
         <Facts rows={[["Limit", usd(plan.max_usd)], ["At once", `Up to ${plan.max_parallel}`], ["Folder", `${folder}/${plan.id}`]]} /></section>}
+    {plan && !decision && <Section title="Permissions to allow first">
+      <p className="text-sm">Kestrel grants none of these and denies every request while a task runs. Allow them in the agent's own settings before you run the campaign.</p>
+      {plan.investigations.flatMap((i) => i.tasks.map((t) => <div key={`${i.id}/${t.id}`} className="border-b pb-2"><Link onClick={() => select(`${plan.id}/${i.id}/${t.id}`)}>{t.id}</Link><Facts rows={permissionsOf(t).length ? permissionsOf(t) : [["Nothing", "It only answers in text"]]} /></div>))}
+      <p className="text-muted-foreground text-xs">The files to write come from the plan. The rest is what the planning agent expects, and it can be incomplete.</p>
+    </Section>}
     {version?.problem && <Problem>{`Kestrel cannot create this plan. ${version.problem}`}</Problem>}
     {versions.length > 1 && <p className="flex flex-wrap gap-x-3 text-sm">Versions {versions.map((v, i) => <Link key={v.attempt} aria-pressed={v === version} className="aria-pressed:text-foreground aria-pressed:font-semibold" onClick={() => pick(v.attempt)}>{i + 1}</Link>)}</p>}
     {working && <div className="flex flex-wrap gap-2"><Do act={() => act("cancel", { task: task.id })} disabled={!active(task.status) || !!latest?.cancel_requested}>{latest?.cancel_requested ? "Asked to stop" : "Stop"}</Do></div>}

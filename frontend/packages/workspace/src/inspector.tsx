@@ -23,6 +23,7 @@ const Names = ({ ids, select }: { ids: string[]; select(id: string): void }) => 
 export function TaskPanel({ task, tab, setTab, shell }: { task: Task; tab: Tab; setTab(tab: Tab): void; shell: Shell }) {
   const { campaign: c, act, select } = shell, status = statusOf(task, c.tasks), check = checkOf(task), latest = last(task);
   const [picked, pick] = useState<string | null>(null), attempt = task.attempts.find((a) => a.id === picked) ?? latest;
+  const denied = shell.events.filter((e) => e.kind === "permission_denied" && e.subject === latest?.id);
   const after = c.tasks.filter((t) => t.needs.includes(task.id)), stopping = !!latest?.cancel_requested && active(task.status);
   return <Body>
     <div>
@@ -31,6 +32,7 @@ export function TaskPanel({ task, tab, setTab, shell }: { task: Task; tab: Tab; 
       <p className={TONE[status.tone]}>{status.text}</p>
       <p className={TONE[check.tone]}>{check.text}</p>
       {latest?.explanation && <p className="text-muted-foreground mt-1 text-sm wrap-anywhere">{latest.explanation}</p>}
+      {denied.length > 0 && <p className="text-signal-violet mt-1 text-sm wrap-anywhere">Kestrel denied {count(denied.length, "permission request")}: {[...new Set(denied.map((e) => e.data.title ?? "untitled"))].join(", ")}. If the task needs this, allow it in the agent's own settings, then retry.</p>}
       {task.status === "held" && after.length > 0 && <p className="mt-1 text-sm">Holding back <Names ids={after.map((t) => t.id)} select={select} /></p>}
     </div>
     {(active(task.status) || task.status === "ready" || task.status === "blocked") && <div className="flex flex-wrap gap-2">
@@ -171,7 +173,7 @@ function Details({ task, attempt, after, shell: { select, events } }: { task: Ta
       ...(attempt ? [["Attempt", attempt.id], ["Program", session?.agent_name ? `${session.agent_name} ${session.agent_version ?? ""}` : "Not reported"], ["Session", attempt.session_id ?? "None"], ["Continues", attempt.resumes ?? "No earlier attempt"],
         ["Can continue", session ? (session.can_resume === undefined ? "Not recorded" : session.can_resume ? "Yes" : "No") : "Not known"],
         ["Started", new Date(attempt.started_at).toLocaleString()], ["Ended", attempt.ended_at ? new Date(attempt.ended_at).toLocaleString() : "Not yet"],
-        ["Cost", attempt.cost_usd === null ? "Not reported by the agent" : `${usd(attempt.cost_usd)}${attempt.cost_final ? "" : " so far"}`], ["Tokens", attempt.session_tokens?.toLocaleString() ?? "Not reported by the agent"]] as [string, ReactNode][] : [])]} />
+        ["Cost", attempt.cost_usd === null ? "Not reported by the agent" : `${attempt.cost_at_most ? "At most " : ""}${usd(attempt.cost_usd)}${attempt.cost_final ? "" : " so far"}${attempt.cost_at_most ? ", because the agent's total may include the attempt it continues" : ""}`], ["Tokens", attempt.session_tokens?.toLocaleString() ?? "Not reported by the agent"]] as [string, ReactNode][] : [])]} />
     <Section title="Prompt"><Text>{task.prompt}</Text></Section>
   </>;
 }
@@ -186,7 +188,7 @@ export function InvestigationPanel({ item, shell }: { item: Investigation; shell
     {gone && <Section title="Why it stopped"><p className="text-sm wrap-anywhere">{gone.reason}</p><p className="text-muted-foreground text-xs">{gone.by}, {new Date(gone.at).toLocaleString()}. Stopping work is not evidence against the hypothesis.</p></Section>}
     {gone && <Section title="Reopen when"><p className="text-sm wrap-anywhere">{gone.reopen_when}</p></Section>}
     <Section title="Tasks"><Facts rows={tasks.map((t) => [short(t.id), <><Link onClick={() => select(t.id)}>{statusOf(t, c.tasks).text}</Link>{t.gate && <div className={TONE[checkOf(t).tone]}>{checkOf(t).text}</div>}</>])} /></Section>
-    <Facts rows={[["Attempts", String(attempts.length)], ["Reported cost", known.length ? usd(known.reduce((sum, a) => sum + a.cost_usd!, 0)) : "None reported"], ["Without cost", count(attempts.length - known.length, "attempt")], ["Conclusion", "None recorded. Finished tasks do not answer the question by themselves."]]} />
+    <Facts rows={[["Attempts", String(attempts.length)], ["Reported cost", known.length ? `${known.some((a) => a.cost_at_most) ? "At most " : ""}${usd(known.reduce((sum, a) => sum + a.cost_usd!, 0))}` : "None reported"], ["Without cost", count(attempts.length - known.length, "attempt")], ["Conclusion", "None recorded. Finished tasks do not answer the question by themselves."]]} />
     {decisions.length > 0 && <Section title="Decisions"><ol className="flex flex-col gap-2 text-sm">{decisions.map((e) => <li key={e.seq}><span className="text-muted-foreground text-xs">{new Date(e.at).toLocaleString()}</span><p className="wrap-anywhere">{sentence(e)}</p>{e.kind === "abandoned" && <p className="wrap-anywhere">Reopen when: {e.data.reopen_when}</p>}</li>)}</ol></Section>}
     {!open ? <div><Button type="button" size="sm" variant="outline" onClick={() => setOpen(true)} disabled={!gone && busy}>{gone ? "Reopen" : "Abandon"}</Button>{!gone && busy && <p className="text-muted-foreground mt-1 text-xs">Stop its running tasks first.</p>}</div>
       : <div className="bg-card flex flex-col gap-2 rounded-lg border p-3">

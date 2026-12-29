@@ -30,7 +30,9 @@ from acp.schema import (
 )
 
 LOG, FEATURES = Path(sys.argv[1]), set(sys.argv[2:])
-TASKS = {"id": "fit", "prompt": "write fit.txt x", "outputs": ["fit.txt"], "reserve_usd": 0.5}
+TASKS = {"id": "fit", "prompt": "ask Read /data/rows.csv\nwrite fit.txt x",
+         "outputs": ["fit.txt"], "reserve_usd": 0.5,
+         "permissions": {"read": ["/data/rows.csv"], "run": ["python"]}}
 
 
 def proposal(name, **changes):

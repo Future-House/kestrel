@@ -210,6 +210,9 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
     view = settled(client, name)
     old = view["proposal"]["versions"][-1]
     assert old["plan"]["id"] == "first" and old["problem"] is None
+    fit, report = old["plan"]["investigations"][0]["tasks"]
+    assert fit["permissions"] == {"read": ["/data/rows.csv"], "run": ["python"], "network": []}
+    assert report["permissions"] is None  # Unstated is not the same as none.
     assert client.get("/api/overview")["campaigns"][0]["proposal"]["question"] == "propose first"
     client.act("revise", campaign=name, message="propose second")
     view = settled(client, name, 2)
@@ -230,7 +233,10 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
     assert "already approved" in client.act("approve", 409, **approval)["error"]
     client.act("run", campaign="second")
     assert client.get("/api/campaigns/second")["running"]  # Even before the process is ready.
-    client.until(lambda v: all(t["status"] == "succeeded" for t in v["tasks"]), name="second")
+    view = client.until(lambda v: all(t["status"] == "succeeded" for t in v["tasks"]),
+                        name="second")
+    denied = [e["data"]["title"] for e in view["events"] if e["kind"] == "permission_denied"]
+    assert denied == ["Read /data/rows.csv"] * 2  # Listing a permission does not grant it.
     lab.root = home
 
 

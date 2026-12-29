@@ -194,6 +194,9 @@ try {
   await page.shows("Ready for your review");
   await page.shows("Proposed by an agent. Nothing here has run.");
   await until("the proposed tasks", async () => (await drawn("report")).includes("Proposed"));
+  await page.shows("Kestrel grants none of these and denies every request");
+  await page.shows("/data/rows.csv");
+  await page.shows("The agent did not say what this task reads, runs or contacts");
   await page.shot("6-proposal");
   await page.click("report");
   await page.shows("write report.txt x");
@@ -212,6 +215,8 @@ try {
   await page.click("Run");
   await page.click("Start agents");
   await until("the approved campaign", async () => (await drawn("report")).includes("Finished"));
+  await page.click("fit");
+  await page.shows("Kestrel denied 1 permission request: Read /data/rows.csv.");
   await page.click("New campaign");
   await page.type("What do you want to find out?", "say Which assay do you mean?");
   await page.click("Propose a plan");

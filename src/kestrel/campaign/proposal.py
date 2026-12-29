@@ -20,12 +20,21 @@ TASK = "plan/draft"
 _BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
 
 
+class Permissions(StrictModel):
+    """What the planning agent says a task needs. Kestrel shows it and grants none of it."""
+
+    read: list[str] = Field(default_factory=list)
+    run: list[str] = Field(default_factory=list)
+    network: list[str] = Field(default_factory=list)
+
+
 class ProposedTask(StrictModel):
     id: Name
     prompt: str = Field(min_length=1)
     depends_on: list[Name] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     check: str | None = None
+    permissions: Permissions | None = None  # None means that the agent did not say.
     reserve_usd: float = Field(gt=0, allow_inf_nan=False)
 
 
@@ -65,12 +74,17 @@ Explain the plan briefly in plain words, then end with one fenced json block:
  "questions": ["What the scientist should confirm"], "max_usd": 5, "max_parallel": 2,
  "investigations": [{{"id": "short-name", "objective": "What it tests", "tasks": [
   {{"id": "short-name", "prompt": "Full instructions", "depends_on": [], "outputs": ["file.csv"],
+   "permissions": {{"read": ["/full/path/data.csv"], "run": ["python with numpy"], "network": []}},
    "reserve_usd": 1}}]}}]}}
 ```
 
 Names use letters, digits, dots, dashes and underscores. depends_on names earlier tasks of the \
 same investigation. outputs are files the task must create; a task never reuses a name from a task \
-it depends on. max_usd limits the campaign, and reserve_usd is held for each attempt. A task may \
+it depends on. max_usd limits the campaign, and reserve_usd is held for each attempt. The \
+scientist must allow in advance whatever a task needs, because every permission request during a \
+task is denied. So give each task "permissions": files or folders outside its own folder that it \
+reads, programs it runs, and sites it contacts. Name packages that must already be installed. Ask \
+for as little as the task needs. A task may \
 have "check", the path of an existing Kestrel verification project in the current folder. Do not \
 invent one. If the scientist asks for changes, answer with the whole new plan."""
 
@@ -106,7 +120,7 @@ def to_plan(proposal: Proposal, agent: AgentSpec, folder: Path) -> Plan:
                 if not check.is_relative_to(folder) or not check.is_file():
                     raise ValueError(f"Check {task.check} of task {task.id} is not in {folder}.")
             tasks.append({
-                **task.model_dump(exclude={"check"}), "agent": "agent",
+                **task.model_dump(exclude={"check", "permissions"}), "agent": "agent",
                 "workspace": str(folder / proposal.id / item.id / task.id),
                 **({"check": str(check)} if check else {}),
             })

@@ -5,7 +5,7 @@ export interface Output { name: string; sha256: string }
 export interface Attempt {
   id: string; agent: string; state: Status; resumes: string | null; session_id: string | null;
   started_at: string; sent_at: string | null; ended_at: string | null; cancel_requested: number;
-  session_tokens: number | null; cost_usd: number | null; cost_final: number; reply_sha256: string | null;
+  session_tokens: number | null; cost_usd: number | null; /** The cost may count spending of the attempt that this one continues. */ cost_at_most: boolean; cost_final: number; reply_sha256: string | null;
   handoff: { outputs: Output[]; input_checksums: Record<string, string> } | null;
   checked: { status: "complete" | "incomplete"; blocks: boolean; unsettled: string[]; report_sha256: string | null } | null;
   explanation: string | null;
@@ -16,7 +16,7 @@ export interface Task {
   id: string; investigation: string; status: Status; prompt: string; agent: string; workspace: string;
   outputs: string[]; needs: string[]; reserve_usd: number | null; gate: Gate | null; retryable: boolean; attempts: Attempt[];
 }
-export interface ProposedTask { id: string; prompt: string; depends_on: string[]; outputs: string[]; check: string | null; reserve_usd: number }
+export interface ProposedTask { id: string; prompt: string; depends_on: string[]; outputs: string[]; check: string | null; permissions: { read: string[]; run: string[]; network: string[] } | null; reserve_usd: number }
 export interface Plan { id: string; objective: string; rationale: string; questions: string[]; max_usd: number; max_parallel: number; investigations: { id: string; objective: string; tasks: ProposedTask[] }[] }
 /** `reply_sha256` names the answer that holds this plan, and an approval covers only that answer. */
 export interface Version { attempt: string; reply_sha256: string; plan: Plan | null; problem: string | null }
