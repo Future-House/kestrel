@@ -22,7 +22,10 @@ from acp.schema import (
     PromptResponse,
     ResumeSessionResponse,
     SessionCapabilities,
+    SessionConfigOptionSelect,
+    SessionConfigSelectOption,
     SessionResumeCapabilities,
+    SetSessionConfigOptionResponse,
     TextContentBlock,
     ToolCallStart,
     ToolCallUpdate,
@@ -37,20 +40,36 @@ TASKS = {"id": "fit", "prompt": "ask Read /data/rows.csv\nwrite fit.txt x",
 
 def proposal(name, **changes):
     """A campaign plan as an agent would write it."""
+    fit = TASKS | ({"model": "small"} if "models" in FEATURES else {})
     return "Two explanations compete.\n```json\n" + json.dumps({
         "id": name, "objective": "Does it bind?", "rationale": "Each task can fail.",
         "questions": ["Is the buffer right?"], "max_usd": 2, "max_parallel": 2,
         "investigations": [
-            {"id": "direct", "objective": "It binds.", "tasks": [TASKS, {
+            {"id": "direct", "objective": "It binds.", "tasks": [fit, {
                 "id": "report", "prompt": "write report.txt x", "depends_on": ["fit"],
                 "reserve_usd": 0.5}]},
-            {"id": "artifact", "objective": "The signal is an artifact.", "tasks": [TASKS]}],
+            {"id": "artifact", "objective": "The signal is an artifact.", "tasks": [fit]}],
         **changes}, indent=1) + "\n```"
 
 
 def log(line):
     with LOG.open("a") as stream:
         stream.write(line + "\n")
+
+
+def options(model):
+    if "models" not in FEATURES:
+        return None
+    pick = [SessionConfigSelectOption(value=v, name=n, description=d) for v, n, d in (
+        ("default", "Default", "Large 2"), ("large", "Large 2", None),
+        ("small", "Small 1", "Cheap"),
+    )]
+    modes = [SessionConfigSelectOption(value="ask", name="Ask")]
+    return [
+        SessionConfigOptionSelect(id="m", name="Model", category="model", type="select",
+                                  current_value=model, options=pick),
+        SessionConfigOptionSelect(id="p", name="Mode", category="mode", type="select",
+                                  current_value="ask", options=modes)]
 
 
 class Agent:
@@ -75,7 +94,13 @@ class Agent:
         log(f"new {cwd}")
         if "login" in FEATURES:
             raise RequestError.auth_required()
-        return NewSessionResponse(session_id=f"session-{os.getpid()}")
+        return NewSessionResponse(
+            session_id=f"session-{os.getpid()}", config_options=options("default"))
+
+    async def set_config_option(self, config_id, session_id, value, **_):
+        log(f"set {config_id} {value}")
+        kept = "default" if "stubborn" in FEATURES else value
+        return SetSessionConfigOptionResponse(config_options=options(kept))
 
     async def load_session(self, cwd, session_id, **_):
         log(f"load {session_id}")
@@ -83,11 +108,11 @@ class Agent:
         await self.conn.session_update(
             session_id, ToolCallStart(session_update="tool_call", tool_call_id="old", title="old")
         )
-        return LoadSessionResponse()
+        return LoadSessionResponse(config_options=options("default"))
 
     async def resume_session(self, cwd, session_id, **_):
         log(f"resume {session_id}")
-        return ResumeSessionResponse()
+        return ResumeSessionResponse(config_options=options("default"))
 
     async def cancel(self, session_id, **_):
         log("cancel")
@@ -100,6 +125,8 @@ class Agent:
 
     async def prompt(self, session_id, prompt, **_):
         log("prompt")
+        if "- small: Small 1. Cheap" in prompt[0].text:
+            log("told of models")
         for line in prompt[0].text.splitlines():
             verb, _, rest = line.partition(" ")
             if verb == "write":

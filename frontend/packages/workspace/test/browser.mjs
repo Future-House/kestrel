@@ -243,9 +243,11 @@ try {
   await page.click("New campaign");
   await page.type("What do you want to find out?", "propose allowed");
   await page.click("Change");
-  await page.type("Agent command", [...agent, "claude"].join(" "));
+  await page.type("Agent command", [...agent, "claude", "models"].join(" "));
   await page.click("Propose a plan");
   await page.shows("Approving writes these permissions into each task's Claude Code settings");
+  assert.match(await drawn("fit"), /Small 1$/);
+  await page.shows("Not chosen. The agent would use: Default, Large 2");
   await page.shows("A command listed here can do anything that your account can");
   await page.shot("9-allows");
   const settings = join(root, "mine/allowed/direct/fit/.claude/settings.json");
@@ -254,6 +256,14 @@ try {
   await page.click("Open allowed");
   await page.shows("See how it was planned");
   assert.ok(JSON.parse(await readFile(settings, "utf8")).permissions.allow.includes("Bash(python analysis.py)"));
+  await page.click("Run");
+  await page.shows("direct/fit with agent, model small");
+  await page.click("Start agents");
+  await until("the task on the chosen model", async () => (await drawn("fit")).includes("Finished"));
+  await page.click("fit");
+  await page.click("Details");
+  await page.shows("Small 1");
+  await page.shows("Permission mode ask");
   say("approving a plan wrote its permissions, and not before");
   say("an agent's plan was revised twice, approved and run, and another was rejected");
 

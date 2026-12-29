@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from pydantic import Field, ValidationError
 
@@ -44,6 +45,7 @@ class ProposedTask(StrictModel):
     depends_on: list[Name] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     check: str | None = None
+    model: str | None = Field(default=None, min_length=1)  # None means the agent's default.
     permissions: Permissions | None = None  # None means that the agent did not say.
     reserve_usd: float = Field(gt=0, allow_inf_nan=False)
 
@@ -86,7 +88,7 @@ Explain the plan briefly in plain words, then end with one fenced json block:
   {{"id": "short-name", "prompt": "Full instructions", "depends_on": [], "outputs": ["file.csv"],
    "permissions": {{"read": ["/full/path/data.csv"], "run": ["/full/path/python analysis.py"],
     "network": []}},
-   "reserve_usd": 1}}]}}]}}
+   "model": "a model value", "reserve_usd": 1}}]}}]}}
 ```
 
 Names use letters, digits, dots, dashes and underscores. depends_on names earlier tasks of the \
@@ -104,6 +106,19 @@ invent one. If the scientist asks for changes, answer with the whole new plan.""
 
 def instructions(question: str) -> str:
     return INSTRUCTIONS.format(question=question)
+
+
+def models_note(models: list[dict[str, Any]]) -> str:
+    """Tell the planning agent which models its tasks can use, as the agent itself reports them."""
+    if not models:
+        return "\n\nThis agent offers no choice of model, so leave \"model\" out of every task."
+    listed = "\n".join(
+        f"- {m['value']}: {m['name']}" + (f". {m['description']}" if m["description"] else "")
+        for m in models)
+    return ("\n\nGive every task a \"model\", one of the values below. Choose the least costly "
+            "one that can do the task well, and say why in the rationale when you need a stronger "
+            "one. "
+            f"Set reserve_usd to suit the model.\n{listed}")
 
 
 def read_reply(reply: str) -> Proposal | None:
@@ -159,7 +174,10 @@ def claude_settings(task: ProposedTask) -> str:
     deny = ["Write(./.claude/**)", "Edit(./.claude/**)", "WebSearch", "Agent"]
     if not asked.network:
         deny.append("WebFetch")  # Denying the tool would also deny the hosts that are allowed.
-    return json.dumps({"permissions": {"allow": allow, "deny": deny}}, indent=2) + "\n"
+    # Other modes let Claude decide for itself instead of asking, so nothing would be denied.
+    return json.dumps(
+        {"permissions": {"defaultMode": "default", "allow": allow, "deny": deny}}, indent=2
+    ) + "\n"
 
 
 @contextmanager
@@ -192,16 +210,22 @@ def granted(proposal: Proposal, folder: Path) -> Iterator[dict[str, str]]:
         raise
 
 
-def to_plan(proposal: Proposal, agent: AgentSpec, folder: Path, store: Path) -> Plan:
+def to_plan(
+    proposal: Proposal, agent: AgentSpec, folder: Path, store: Path, models: set[str]
+) -> Plan:
     """The campaign that approval would create. Raises ValueError if it could not be created.
 
-    No task may read ``store`` or the campaign's own folder, which hold what other tasks did.
+    ``models`` holds what the agent offered. No task may read ``store`` or the campaign's own
+    folder, which hold what other tasks did.
     """
     folder = folder.resolve()
     investigations = []
     for item in proposal.investigations:
         tasks = []
         for task in item.tasks:
+            if task.model is not None and task.model not in models:
+                raise ValueError(f"Task {task.id} names the model {task.model}, which the agent "
+                                 "does not offer.")
             _refuse_unclear(task, (folder / proposal.id, store.resolve()))
             check = None
             if task.check is not None:

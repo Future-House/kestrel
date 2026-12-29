@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from kestrel.campaign.plan import AgentSpec
+from kestrel.campaign.proposal import models_note
 from kestrel.campaign.store import Refused, State, Store
 
 POLL_SECONDS = 0.25
@@ -80,6 +81,8 @@ async def run_task(
             spec = store.agents(attempt["campaign_id"])[attempt["agent"]]
             async with adapter(spec, attempt, lock, journal) as session:
                 store.session(attempt, session.id, **session.details)
+                if attempt["planning"]:
+                    attempt["prompt"] += models_note(session.details.get("models") or [])
                 store.sending(attempt)
                 sent = True
                 state, reason, reply = await _turn(store, attempt, session, journal)

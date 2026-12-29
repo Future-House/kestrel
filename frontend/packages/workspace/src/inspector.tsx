@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@volery/ui/button";
 import { api, type Attempt, type Campaign, type Event, type Finding, type Investigation, type Task } from "./api.ts";
 import { Area, Do, Facts, Field, Input, Link, Problem, Section, Select, Tabs, Text, Time, TONE, useAnswer, useName } from "./parts.tsx";
-import { active, checkOf, conversation, count, last, sentence, short, statusOf, usd } from "./research.ts";
+import { active, checkOf, conversation, count, last, modelName, sentence, short, statusOf, usd } from "./research.ts";
 
 export interface Context { name: string; text: string }
 export type Tab = "activity" | "checks" | "files" | "details";
@@ -172,8 +172,8 @@ function Files({ task, attempt, shell }: { task: Task; attempt?: Attempt; shell:
 function Details({ task, attempt, after, shell: { select, events } }: { task: Task; attempt?: Attempt; after: string[]; shell: Shell }) {
   const session = events.findLast((e) => e.kind === "session" && e.subject === attempt?.id)?.data;
   return <>
-    <Facts rows={[["Needs", <Names ids={task.needs} select={select} />], ["Needed by", <Names ids={after} select={select} />], ["Agent", attempt?.agent ?? task.agent], ["Workspace", task.workspace], ["Reserved", task.reserve_usd === null ? "Nothing" : usd(task.reserve_usd)],
-      ...(attempt ? [["Attempt", attempt.id], ["Program", session?.agent_name ? `${session.agent_name} ${session.agent_version ?? ""}` : "Not reported"], ["Session", attempt.session_id ?? "None"], ["Continues", attempt.resumes ?? "No earlier attempt"],
+    <Facts rows={[["Needs", <Names ids={task.needs} select={select} />], ["Needed by", <Names ids={after} select={select} />], ["Agent", attempt?.agent ?? task.agent], ["Planned model", task.model ?? "The agent's default"], ["Workspace", task.workspace], ["Reserved", task.reserve_usd === null ? "Nothing" : usd(task.reserve_usd)],
+      ...(attempt ? [["Attempt", attempt.id], ["Program", session?.agent_name ? `${session.agent_name} ${session.agent_version ?? ""}` : "Not reported"], ["Model", session?.models ? (session.model ? modelName(session.model, session.models, session.model) : "Not reported by the agent") : "Not recorded"], ["Asks to act", session?.permission_mode ? `Permission mode ${session.permission_mode}` : "Permission mode not reported"], ["Session", attempt.session_id ?? "None"], ["Continues", attempt.resumes ?? "No earlier attempt"],
         ["Can continue", session ? (session.can_resume === undefined ? "Not recorded" : session.can_resume ? "Yes" : "No") : "Not known"],
         ["Started", new Date(attempt.started_at).toLocaleString()], ["Ended", attempt.ended_at ? new Date(attempt.ended_at).toLocaleString() : "Not yet"],
         ["Cost", attempt.cost_usd === null ? "Not reported by the agent" : `${attempt.cost_at_most ? "At most " : ""}${usd(attempt.cost_usd)}${attempt.cost_final ? "" : " so far"}${attempt.cost_at_most ? ", because the agent's total may include the attempt it continues" : ""}`], ["Tokens", attempt.session_tokens?.toLocaleString() ?? "Not reported by the agent"]] as [string, ReactNode][] : [])]} />

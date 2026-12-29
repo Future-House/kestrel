@@ -307,6 +307,30 @@ def test_unstated_permissions_allow_only_the_task_folder(lab, client):
     rules = json.loads((lab.root / "p/direct/report/.claude/settings.json").read_text())
     assert rules["permissions"]["allow"] == ["Read(./**)", "Write(./**)", "Edit(./**)"]
     assert "WebFetch" in rules["permissions"]["deny"]
+    assert rules["permissions"]["defaultMode"] == "default"  # Ask, so that Kestrel can deny.
+
+
+def test_a_plan_chooses_among_the_models_that_the_agent_offers(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    task = {"id": "t", "prompt": "say hi", "reserve_usd": 0.5}
+
+    def answer(model):
+        items = [{"id": "a", "objective": "x", "tasks": [{**task, "model": model}]}]
+        return "propose p " + json.dumps({"investigations": items})
+
+    name = propose(lab, client, answer("huge"), "models", "resume")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    assert "names the model huge" in version["problem"]
+    assert lab.lines("told of models")
+    assert (version["model"], version["models"][2]["value"]) == ("default", "small")
+    client.act("revise", campaign=name, message=answer("small"))
+    version = settled(client, name, 2)["proposal"]["versions"][-1]
+    assert version["problem"] is None
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    client.act("run", campaign="p")
+    view = client.until(lambda v: v["tasks"][0]["status"] == "succeeded", name="p")
+    assert view["tasks"][0]["model"] == "small" and lab.lines("set") == ["set m small"]
 
 
 @pytest.mark.parametrize("asked", [

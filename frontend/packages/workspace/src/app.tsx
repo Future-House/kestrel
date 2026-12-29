@@ -77,7 +77,7 @@ export function App() {
   const pick = (s: string) => { const again = read().s === s && c?.tasks.some((t) => t.id === s); go({ s, v: again ? "code" : "research" }); };
   const open = (id: string) => go({ c: id, s: undefined, v: "research" }), [chosen, choose] = useState<string | null>(null);
   const versions = (c?.proposal?.versions ?? []).filter((x) => x.plan || x.problem), version = versions.find((x) => x.attempt === chosen) ?? versions.at(-1);
-  const drawn = c?.proposal ? (version?.plan ? proposed(c, version.plan) : null) : c;
+  const drawn = c?.proposal ? (version?.plan ? proposed(c, version.plan, version.models, version.model) : null) : c;
   const view = useMemo(() => drawn && researchView(drawn, c?.proposal ? [] : log, place.s), [c, log, place.s, version?.attempt]);
   const [campaigns, proposals] = [overview?.campaigns.filter((x) => !x.proposal) ?? [], overview?.campaigns.filter((x) => x.proposal && x.proposal.decision?.outcome !== "approved") ?? []];
   const failed = c?.launches.findLast((l) => l.refused && !read_.has(l.id));
@@ -124,7 +124,7 @@ export function App() {
     {dialog === "create" && overview && <Create agents={overview.agents} act={act} close={() => setDialog(null)} done={(id) => { setDialog(null); open(id); }} />}
     {dialog === "run" && c && <Dialog title={`Run ${c.id}`} close={() => setDialog(null)}><div className="flex flex-col gap-3 text-sm">
       <p>This starts {count(ready.length, "ready task")}, up to {c.limits.max_parallel} at once, and then the tasks that depend on them. Agents act as you on this computer and can spend money.</p>
-      <ul>{ready.map((t) => <li key={t.id}>{short(t.investigation)}/{short(t.id)} with {t.agent}</li>)}</ul>
+      <ul>{ready.map((t) => <li key={t.id}>{short(t.investigation)}/{short(t.id)} with {t.agent}, {t.model ? `model ${t.model}` : "on its default model"}</li>)}</ul>
       <p>{c.limits.max_usd === null ? "This campaign has no spending limit." : `${usd(Math.max(0, c.limits.max_usd - c.charged_usd))} of ${usd(c.limits.max_usd)} is left. An agent can pass its reservation before Kestrel stops it.`}</p>
       <div className="flex flex-wrap justify-end gap-2"><Button type="button" size="sm" variant="ghost" onClick={() => setDialog(null)}>Cancel</Button><Do variant="brand" act={async () => { await act("run", { campaign: c.id }); setDialog(null); }}>Start agents</Do></div>
     </div></Dialog>}

@@ -221,18 +221,23 @@ class Workspace:
     def _versions(self, store: Store, view: dict[str, Any]) -> list[dict[str, Any]]:
         """Every plan the agent proposed, with what would stop it from being created."""
         agent, folder = store.agents(view["id"])["agent"], Path(view["proposal"]["folder"])
+        sessions = {e["subject"]: e["data"] for e in store.events(view["id"])
+                    if e["kind"] == "session"}
         versions = []
         for attempt in view["tasks"][0]["attempts"]:
             if attempt["reply_sha256"] is None:
                 continue
+            offered = sessions.get(attempt["id"], {})
             version = {"attempt": attempt["id"], "reply_sha256": attempt["reply_sha256"],
-                       "plan": None, "problem": None}
+                       "plan": None, "problem": None, "model": offered.get("model"),
+                       "models": offered.get("models") or []}
             try:
                 found = proposal.read_reply(store.artifact(attempt["reply_sha256"]).read_text())
                 if found is None:
                     continue  # The agent asked something instead.
                 version["plan"] = found.model_dump()
-                proposal.to_plan(found, agent, folder, self.root)
+                proposal.to_plan(found, agent, folder, self.root,
+                                 {m["value"] for m in version["models"]})
             except (OSError, ValueError) as error:
                 version["problem"] = proposal.explain(error)
             versions.append(version)
@@ -386,7 +391,8 @@ class Workspace:
         folder = Path(view["proposal"]["folder"])
         found = proposal.Proposal.model_validate(version["plan"])
         plan = proposal.to_plan(
-            found, store.agents(action.campaign)["agent"], folder, self.root)
+            found, store.agents(action.campaign)["agent"], folder, self.root,
+            {m["value"] for m in version["models"]})
         self._make_workspaces(plan, folder)
         approves = {"campaign": action.campaign, "by": action.by,
                     "reply_sha256": action.reply_sha256}

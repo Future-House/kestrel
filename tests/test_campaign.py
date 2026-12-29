@@ -560,6 +560,7 @@ def test_upgrade_corrects_the_cost_of_resumed_sessions(lab):
     lab.run(retry=True, resume=True, message="cost 0.6")
     db = sqlite3.connect(lab.store.path)
     db.execute("UPDATE attempts SET cost_usd = 0.2 WHERE resumes IS NOT NULL")  # As version 3 did.
+    db.execute("ALTER TABLE tasks DROP COLUMN model")
     db.execute("PRAGMA user_version = 3")
     db.commit()
     db.close()
@@ -572,6 +573,7 @@ def test_older_store_is_upgraded_with_its_history(lab, version):
     lab.run()
     db = sqlite3.connect(lab.store.path)
     db.execute("ALTER TABLE campaigns DROP COLUMN proposal")
+    db.execute("ALTER TABLE tasks DROP COLUMN model")
     if version == 1:
         db.executescript("""
             ALTER TABLE tasks DROP COLUMN gate;
@@ -674,6 +676,31 @@ def test_a_message_corrects_a_held_task_in_the_same_session(lab):
     lab.run(retry=True, resume=True, message=GOOD)
     assert lab.task()["status"] == "succeeded"
     assert lab.events("starting")[1]["data"]["prompt"] == GOOD
+
+
+def test_a_task_uses_the_model_that_its_plan_names(lab):
+    lab.create(draft("error no", model="small"), {"id": "plain", "prompt": "say hi"},
+               features=["models", "resume"])
+    lab.run()
+    lab.run("c/main/plain")
+    lab.run(retry=True, resume=True)
+    assert lab.lines("set") == ["set m small"] * 2  # A resumed session is set again.
+    sessions = [e["data"] for e in lab.events("session")]
+    assert [s["model"] for s in sessions] == ["small", "default", "small"]
+    assert [m["value"] for m in sessions[0]["models"]] == ["default", "large", "small"]
+    assert sessions[0]["permission_mode"] == "ask"
+
+
+@pytest.mark.parametrize("features, model, reason", [
+    (["models"], "huge", "does not offer the model huge. It offers default, large, small"),
+    ([], "small", "does not let Kestrel choose"),
+    (["models", "stubborn"], "small", "did not switch"),
+], ids=["unknown", "no_choice", "ignored"])
+def test_a_model_that_cannot_be_used_costs_nothing(lab, features, model, reason):
+    lab.create(draft("say hi", model=model), features=features)
+    _, state, said = lab.run()
+    assert state == State.FAILED and reason in said
+    assert lab.lines("prompt") == [] and lab.task()["status"] == "ready"
 
 
 def test_old_outputs_are_set_aside_and_kept(lab):

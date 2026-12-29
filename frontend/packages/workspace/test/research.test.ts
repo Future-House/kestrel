@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Attempt, Campaign, Event, Task } from "../src/api.ts";
-import { checkOf, conversation, deliveries, permissionsOf, proposed, researchView, statusOf, usd, withoutPlan } from "../src/research.ts";
+import { checkOf, conversation, deliveries, modelName, permissionsOf, proposed, researchView, statusOf, usd, withoutPlan } from "../src/research.ts";
 
 const attempt = (id: string, more: Partial<Attempt> = {}): Attempt => ({ id, agent: "a", state: "succeeded", resumes: null, session_id: null, started_at: "", sent_at: "", ended_at: "", cancel_requested: 0, session_tokens: null, cost_usd: null, cost_at_most: false, cost_final: 0, reply_sha256: null, handoff: null, checked: null, explanation: null, ...more });
-const task = (id: string, more: Partial<Task> = {}): Task => ({ id, investigation: "c/one", status: "ready", prompt: "Do it", agent: "a", workspace: "/w", outputs: [], needs: [], reserve_usd: null, gate: null, retryable: false, attempts: [], ...more });
+const task = (id: string, more: Partial<Task> = {}): Task => ({ id, investigation: "c/one", status: "ready", prompt: "Do it", agent: "a", model: null, workspace: "/w", outputs: [], needs: [], reserve_usd: null, gate: null, retryable: false, attempts: [], ...more });
 const event = (seq: number, subject: string, kind: string, data: object = {}): Event => ({ seq, subject, kind, at: "2026-01-01T00:00:00Z", data });
 const gate = { blocks: true, project: { objective: "", protocol: { id: "p", version: 1, requirements: [] }, subjects: [] } };
 const campaign = (tasks: Task[], more: Partial<Campaign> = {}): Campaign => ({ id: "c", objective: "", paused: false, running: false, agents: ["a"], limits: { max_usd: null, max_attempts: null, attempt_seconds: 1, max_parallel: 1 }, charged_usd: 0, attempts_without_cost: 0, proposal: null, tasks, investigations: [{ id: "c/one", objective: "Q", abandoned: null }], launches: [], events: [], ...more });
@@ -53,20 +53,28 @@ test("tasks stay inside their investigation, and investigations do not overlap",
 });
 
 test("a proposed plan is drawn like a campaign, and as proposed", () => {
-  const step = (id: string, depends_on: string[] = []) => ({ id, prompt: "Do", depends_on, outputs: [], check: null, permissions: null, reserve_usd: 1 });
+  const step = (id: string, depends_on: string[] = []) => ({ id, prompt: "Do", model: null, depends_on, outputs: [], check: null, permissions: null, reserve_usd: 1 });
   const plan = { id: "p", objective: "Q", rationale: "R", questions: [], max_usd: 2, max_parallel: 1, investigations: [{ id: "i", objective: "O", tasks: [step("a"), step("b", ["a"])] }] };
   const view = researchView(proposed(campaign([]), plan), [], "p/i/b");
   assert.deepEqual(view.blocks.map((b) => [b.id, b.detail, b.selected]), [["p/i/a", "Proposed", false], ["p/i/b", "Proposed", true]]);
   assert.deepEqual(view.wires.map((w) => [w.from, w.to, w.kind]), [["p/i/a", "p/i/b", "needs"]]);
 });
 
+test("a model is named as the agent names it, and an unchosen one is not passed off as chosen", () => {
+  const models = [{ value: "default", name: "Default", description: "Large 2" }, { value: "small", name: "Small 1", description: "Cheap" }];
+  assert.equal(modelName("small", models, "default"), "Small 1");
+  assert.equal(modelName("default", models, "default"), "Default, Large 2");
+  assert.equal(modelName(null, models, "default"), "Not chosen. The agent would use: Default, Large 2");
+  assert.equal(modelName(null, [], null), "Not chosen. The agent decides");
+});
+
 test("each command to run is on its own line", () => {
-  const task = { id: "a", prompt: "Do", depends_on: [], outputs: [], check: null, reserve_usd: 1, permissions: { read: [], run: ["py a.py", "py b.py"], network: [] } };
+  const task = { id: "a", prompt: "Do", model: null, depends_on: [], outputs: [], check: null, reserve_usd: 1, permissions: { read: [], run: ["py a.py", "py b.py"], network: [] } };
   assert.deepEqual(permissionsOf(task), [["Run exactly", "py a.py\npy b.py"]]);
 });
 
 test("unstated permissions are never shown as none", () => {
-  const task = { id: "a", prompt: "Do", depends_on: [], outputs: ["x.csv"], check: null, reserve_usd: 1 };
+  const task = { id: "a", prompt: "Do", model: null, depends_on: [], outputs: ["x.csv"], check: null, reserve_usd: 1 };
   assert.deepEqual(permissionsOf({ ...task, permissions: null }).map(([k]) => k), ["Not stated", "Write"]);
   assert.deepEqual(permissionsOf({ ...task, permissions: { read: ["/d/a", "/d/b"], run: [], network: [] } }), [["Read", "/d/a, /d/b"], ["Write", "x.csv"]]);
 });

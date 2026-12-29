@@ -123,6 +123,39 @@ class _Session:
         await self._connection.cancel(session_id=self.id)
 
 
+def _select(options, category: str):
+    """The agent's setting of this kind and its current choice, or None twice."""
+    for option in options or []:
+        if option.type == "select" and option.category == category:
+            choices = [c for o in option.options for c in getattr(o, "options", [o])]
+            return option, choices
+    return None, []
+
+
+async def _configure(connection, session_id: str, options, model: str | None) -> dict[str, Any]:
+    """Choose the task's model, and report the models offered and how permissions are decided."""
+    option, choices = _select(options, "model")
+    if model is not None:
+        if option is None:
+            raise Refused(f"This agent does not let Kestrel choose the model {model}.")
+        if model not in {choice.value for choice in choices}:
+            raise Refused(f"This agent does not offer the model {model}. "
+                          f"It offers {', '.join(choice.value for choice in choices)}.")
+        answer = await connection.set_config_option(
+            config_id=option.id, session_id=session_id, value=model)
+        options = answer.config_options
+        option, choices = _select(options, "model")
+        if option is None or option.current_value != model:
+            raise Refused(f"The agent did not switch to the model {model}.")
+    mode, _ = _select(options, "mode")
+    return {
+        "model": option.current_value if option else None,
+        "models": [
+            {"value": c.value, "name": c.name, "description": c.description} for c in choices],
+        "permission_mode": mode.current_value if mode else None,
+    }
+
+
 def _signal_group(group: int, number: int) -> None:
     # macOS answers PermissionError when only a zombie is left in the group.
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -185,7 +218,8 @@ async def acp_agent(
                         f"The agent speaks ACP version {hello.protocol_version}; "
                         f"Kestrel supports version {PROTOCOL_VERSION}."
                     )
-                session_id, opened = await _open(connection, hello, attempt)
+                session_id, opened, options = await _open(connection, hello, attempt)
+                settings = await _configure(connection, session_id, options, attempt["model"])
         except RequestError as error:
             raise Refused(f"The agent refused to start a session: {error}") from error
         except TimeoutError as error:
@@ -195,7 +229,7 @@ async def acp_agent(
         info = hello.agent_info
         yield _Session(connection, client, session_id, {
             "opened": opened, "can_resume": _resumes(hello) is not None,
-            "protocol_version": hello.protocol_version,
+            "protocol_version": hello.protocol_version, **settings,
             "agent_name": info.name if info else None,
             "agent_version": info.version if info else None,
         })
@@ -216,15 +250,16 @@ def _resumes(hello) -> str | None:
     return "loaded" if offered and offered.load_session else None
 
 
-async def _open(connection, hello, attempt: dict[str, Any]) -> tuple[str, str]:
+async def _open(connection, hello, attempt: dict[str, Any]) -> tuple[str, str, Any]:
     cwd, previous = attempt["workspace"], attempt["resume_session"]
     if previous is None:
-        return (await connection.new_session(cwd=cwd, mcp_servers=[])).session_id, "new"
+        opened = await connection.new_session(cwd=cwd, mcp_servers=[])
+        return opened.session_id, "new", opened.config_options
     how = _resumes(hello)
     if how == "resumed":
-        await connection.resume_session(session_id=previous, cwd=cwd, mcp_servers=[])
+        opened = await connection.resume_session(session_id=previous, cwd=cwd, mcp_servers=[])
     elif how == "loaded":
-        await connection.load_session(session_id=previous, cwd=cwd, mcp_servers=[])
+        opened = await connection.load_session(session_id=previous, cwd=cwd, mcp_servers=[])
     else:
         raise Refused("This agent cannot resume sessions. Retry without resuming.")
-    return previous, how
+    return previous, how, opened.config_options
