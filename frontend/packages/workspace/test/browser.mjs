@@ -87,7 +87,10 @@ try {
   }));
   execFileSync(python, ["-m", "kestrel", "campaign", "create", join(root, "plan.yaml"), "--store", store]);
   execFileSync(python, ["-m", "kestrel", "campaign", "cancel", "binding/later/long", "--store", store]); // kept back for the last part
-  const server = spawn(python, ["-m", "kestrel", "workspace", "--store", store, "--no-open"], { env: { ...process.env, PYTHONUNBUFFERED: "1" }, stdio: ["ignore", "pipe", "inherit"] });
+  // The page offers the first agent it finds, so the test supplies one instead of depending on what this computer has.
+  await mkdir(join(root, "bin"));
+  await writeFile(join(root, "bin/claude-agent-acp"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const server = spawn(python, ["-m", "kestrel", "workspace", "--store", store, "--no-open"], { env: { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, PYTHONUNBUFFERED: "1" }, stdio: ["ignore", "pipe", "inherit"] });
   children.push(server);
   const link = await new Promise((resolve, reject) => { server.on("exit", () => reject(new Error("the workspace did not start"))); createInterface({ input: server.stdout }).on("line", (l) => { const m = /http:\S+/.exec(l); if (m) resolve(m[0]); }); });
   const home = new URL("/", link).href;
