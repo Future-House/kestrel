@@ -330,8 +330,30 @@ def test_resume_keeps_the_session_and_ignores_replayed_history(lab, feature, cal
     assert lab.lines(call) == [f"{call} {session}"]
     assert lab.store.artifact(second["reply_sha256"]).read_text() == "new"
     assert lab.events("tool_call") == []
-    # The agent reports a cumulative 0.5 both times, so the second attempt added nothing.
-    assert lab.store.snapshot("c")["charged_usd"] == 0.5
+    # The agent reports 0.5 both times. It may have spent that again, so both count.
+    assert lab.store.snapshot("c")["charged_usd"] == 1.0
+    assert [a["cost_at_most"] for a in lab.task()["attempts"]] == [False, True]
+
+
+@pytest.mark.parametrize("second, charged, at_most", [
+    ("cost 0.6", 1.0, True), ("cost 0.1", 0.5, False), ("cost 0.1\ncost 0.6", 1.0, True),
+], ids=["higher", "lower", "passes_the_first"])
+def test_a_resumed_session_is_never_undercharged(lab, second, charged, at_most):
+    """Some agents count from zero again when a session resumes, as Claude Code's does."""
+    lab.create(draft("cost 0.4\nerror no", reserve_usd=2), features=["resume"], max_usd=9)
+    lab.run()
+    lab.run(retry=True, resume=True, message=second)
+    assert lab.store.snapshot("c")["charged_usd"] == pytest.approx(charged)
+    assert lab.task()["attempts"][1]["cost_at_most"] is at_most
+    assert lab.store.snapshot("c")["attempts_without_cost"] == 0
+
+
+def test_a_resumed_session_is_stopped_at_its_reservation(lab):
+    lab.create(draft("cost 0.9\nerror no", reserve_usd=1), features=["resume"], max_usd=9,
+               attempt_seconds=5)
+    lab.run()
+    _, state, reason = lab.run(retry=True, resume=True, message="cost 1.5\nwait")
+    assert state == State.FAILED and "passed the $1.00 reservation" in reason
 
 
 def test_resume_is_refused_without_the_capability_or_with_another_agent(lab):
@@ -530,6 +552,18 @@ def test_active_attempt_prevents_abandoning(lab):
         lab.store.start(TASK)
         with pytest.raises(Refused, match="Cancel it first"):
             lab.store.abandon("c/main", by="Reviewer", reason="x", reopen_when="y")
+
+
+def test_upgrade_corrects_the_cost_of_resumed_sessions(lab):
+    lab.create(draft("cost 0.4\nerror no", reserve_usd=2), features=["resume"], max_usd=9)
+    lab.run()
+    lab.run(retry=True, resume=True, message="cost 0.6")
+    db = sqlite3.connect(lab.store.path)
+    db.execute("UPDATE attempts SET cost_usd = 0.2 WHERE resumes IS NOT NULL")  # As version 3 did.
+    db.execute("PRAGMA user_version = 3")
+    db.commit()
+    db.close()
+    assert lab.store.open().snapshot("c")["charged_usd"] == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize("version", [1, 2])

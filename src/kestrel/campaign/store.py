@@ -69,6 +69,11 @@ ALTER TABLE attempts ADD COLUMN checked TEXT;
 ALTER TABLE investigations ADD COLUMN abandoned TEXT;
 """,
     3: "ALTER TABLE campaigns ADD COLUMN proposal TEXT;",
+    # Earlier versions subtracted what the session had cost before it resumed.
+    4: """
+UPDATE attempts SET cost_usd = max(coalesce(cost_usd, 0), session_usd)
+WHERE resumes IS NOT NULL AND session_usd IS NOT NULL;
+""",
 }
 SCHEMA_VERSION = max(_UPGRADES)
 
@@ -352,6 +357,18 @@ class Store:
             return attempt["cost_usd"]
         return max(reserve or 0.0, attempt["cost_usd"] or 0.0)
 
+    @staticmethod
+    def _may_repeat(attempt: sqlite3.Row, attempts: list[sqlite3.Row]) -> bool:
+        """Whether the cost may include spending that an earlier attempt already counted."""
+        if attempt["resumes"] is None or attempt["cost_usd"] is None:
+            return False
+        before = next(a for a in attempts if a["id"] == attempt["resumes"])
+        # A total below the earlier one shows that the agent counted from zero again.
+        return not any(
+            before[key] is not None and attempt[key] is not None and attempt[key] < before[key]
+            for key in ("session_usd", "session_tokens")
+        )
+
     def _charged(self, db: sqlite3.Connection, campaign: str) -> float:
         rows = db.execute(
             "SELECT a.*, t.reserve_usd FROM attempts a JOIN tasks t ON t.id = a.task_id"
@@ -392,6 +409,7 @@ class Store:
                     )],
                     "attempts": [
                         {**dict(a), "handoff": json.loads(a["handoff"]) if a["handoff"] else None,
+                         "cost_at_most": self._may_repeat(a, attempts),
                          "checked": json.loads(a["checked"]) if a["checked"] else None,
                          "log": str(self.log_path(a["id"]))}
                         for a in attempts
@@ -576,7 +594,6 @@ class Store:
                 "inputs": inputs, "reserve_usd": task["reserve_usd"],
                 "seconds": limits.attempt_seconds,
                 "resume_session": last["session_id"] if resume else None,
-                "resume_session_usd": last["session_usd"] if resume else None,
             }
 
     def _inputs(self, db: sqlite3.Connection, task: str) -> dict[str, str]:
@@ -640,23 +657,21 @@ class Store:
 
     def usage(self, attempt: Mapping[str, Any], *, session_usd: float | None,
               session_tokens: int | None) -> float | None:
-        """Save the agent's cumulative session cost and return this attempt's share.
+        """Save the session's reported total and return what this attempt is charged.
 
-        A total that falls never lowers the recorded cost, so an agent cannot free up budget.
+        ACP defines the total over the whole session, but some agents count from zero again when
+        a session resumes. The two can look the same, so a resumed attempt is charged the full
+        total, which may count earlier spending twice but never misses any. A total that falls
+        never lowers the recorded cost, so an agent cannot free up budget.
         """
-        cost = session_usd
-        if session_usd is not None and attempt["resume_session"]:
-            before = attempt["resume_session_usd"]
-            # A total below the earlier one means the agent restarted its count.
-            cost = session_usd - before if before is not None and session_usd >= before else None
         with self.transaction() as db:
             db.execute(
                 "UPDATE attempts SET session_usd = coalesce(?, session_usd),"
                 " cost_usd = coalesce(max(coalesce(cost_usd, 0), ?), cost_usd),"
                 " session_tokens = coalesce(?, session_tokens)"
-                " WHERE id = ?", (session_usd, cost, session_tokens, attempt["id"]),
+                " WHERE id = ?", (session_usd, session_usd, session_tokens, attempt["id"]),
             )
-        return cost
+        return session_usd
 
     def abandon(self, investigation: str, *, by: str, reason: str, reopen_when: str) -> None:
         """Stop new attempts in an investigation and keep why, and what would reopen it."""
