@@ -48,6 +48,10 @@ class TaskSpec(StrictModel):
     on_failed_check: Literal["block", "record"] = Field(
         default="block", description="Whether an unsettled required check holds dependent tasks."
     )
+    model: str | None = Field(
+        default=None, min_length=1,
+        description="A model that the agent offers. Without it the agent uses its default.",
+    )
     reserve_usd: float | None = Field(
         default=None, gt=0, allow_inf_nan=False,
         description="Held against max_usd until the attempt's cost is known.",

@@ -4,7 +4,7 @@ import { Button } from "@volery/ui/button";
 import { api, type Campaign, type Event, type Overview, type Version } from "./api.ts";
 import { Resolve, type Shell } from "./inspector.tsx";
 import { Area, Dialog, Do, Facts, Field, Input, Link, Problem, Section, Text, Time, useName } from "./parts.tsx";
-import { active, conversation, last, permissionsOf, usd, withoutPlan } from "./research.ts";
+import { active, conversation, last, modelName, permissionsOf, usd, withoutPlan } from "./research.ts";
 
 const kept = (key: string, other: string) => { try { return localStorage.getItem(key) ?? other; } catch { return other; } };
 const keep = (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* asked again next time */ } };
@@ -33,7 +33,7 @@ export function Ask({ agents, act, done, byHand, close }: { agents: Overview["ag
 }
 
 export function ProposalPanel({ shell, version, versions, pick, selected, open }: { shell: Shell; version: Version | undefined; versions: Version[]; pick(attempt: string): void; selected: string | undefined; open(campaign: string): void }) {
-  const { campaign: c, events, act, select } = shell, { question, folder, decision } = c.proposal!, task = c.tasks[0]!, latest = last(task), working = c.running || active(task.status), plan = version?.plan;
+  const { campaign: c, events, act, select } = shell, { question, folder, decision, grants } = c.proposal!, task = c.tasks[0]!, latest = last(task), working = c.running || active(task.status), plan = version?.plan;
   const newest = versions.at(-1), old = version !== newest, chosen = plan?.investigations.flatMap((i) => i.tasks.map((t) => ({ ...t, at: `${plan.id}/${i.id}/${t.id}`, in: i.id }))).find((t) => t.at === selected), item = plan?.investigations.find((i) => `${plan.id}/${i.id}` === selected);
   return <div className="flex flex-col gap-4 p-4">
     <div><h2 className="text-base font-semibold wrap-anywhere">{plan ? plan.id : "Proposal"}</h2>
@@ -43,14 +43,15 @@ export function ProposalPanel({ shell, version, versions, pick, selected, open }
       {latest?.explanation && <p className="text-muted-foreground text-sm wrap-anywhere">{latest.explanation}</p>}
     </div>
     {chosen ? <section className="flex flex-col gap-2 border-b pb-4"><div className="flex justify-between gap-3"><h3 className="font-semibold">{chosen.in}/{chosen.id}</h3><Link onClick={() => select(undefined)}>Back to the plan</Link></div>
-      <Text>{chosen.prompt}</Text><Facts rows={[["Needs", chosen.depends_on.join(", ") || "Nothing"], ["Produces", chosen.outputs.join(", ") || "No declared files"], ["Check", chosen.check ?? "None"], ["Reserves", usd(chosen.reserve_usd)], ...permissionsOf(chosen)]} /></section>
+      <Text>{chosen.prompt}</Text><Facts rows={[["Model", modelName(chosen.model, version!.models, version!.model)], ["Needs", chosen.depends_on.join(", ") || "Nothing"], ["Produces", chosen.outputs.join(", ") || "No declared files"], ["Check", chosen.check ?? "None"], ["Reserves", usd(chosen.reserve_usd)], ...permissionsOf(chosen)]} /></section>
       : plan && <section className="flex flex-col gap-3 border-b pb-4"><p className="font-semibold">{plan.objective}</p>{item && <p className="text-sm">{item.id}: {item.objective}</p>}<Section title="Why this plan"><p className="text-sm whitespace-pre-wrap wrap-anywhere">{plan.rationale}</p></Section>
         {plan.questions.length > 0 && <Section title="Please confirm"><ul className="ml-4 list-disc text-sm">{plan.questions.map((q) => <li key={q}>{q}</li>)}</ul></Section>}
         <Facts rows={[["Limit", usd(plan.max_usd)], ["At once", `Up to ${plan.max_parallel}`], ["Folder", `${folder}/${plan.id}`]]} /></section>}
-    {plan && !decision && <Section title="Permissions to allow first">
-      <p className="text-sm">Kestrel grants none of these and denies every request while a task runs. Allow them in the agent's own settings before you run the campaign.</p>
-      {plan.investigations.flatMap((i) => i.tasks.map((t) => <div key={`${i.id}/${t.id}`} className="border-b pb-2"><Link onClick={() => select(`${plan.id}/${i.id}/${t.id}`)}>{t.id}</Link><Facts rows={permissionsOf(t).length ? permissionsOf(t) : [["Nothing", "It only answers in text"]]} /></div>))}
-      <p className="text-muted-foreground text-xs">The files to write come from the plan. The rest is what the planning agent expects, and it can be incomplete.</p>
+    {plan && !decision && <Section title={grants ? "Approval allows" : "Permissions to allow first"}>
+      <p className="text-sm">{grants ? "Approving writes these permissions into each task's Claude Code settings, and lets each task read and write in its own folder. Everything else that asks is denied, unless your own Claude Code settings allow it." : "Kestrel cannot set permissions for this agent, and denies every request while a task runs. Allow these in the agent's own settings before you run the campaign."}</p>
+      {grants && plan.investigations.some((i) => i.tasks.some((t) => t.permissions?.run.length)) && <p className="text-signal-violet text-sm">A command listed here can do anything that your account can, including using the network. Only the command is limited, not what it does.</p>}
+      {plan.investigations.flatMap((i) => i.tasks.map((t) => <div key={`${i.id}/${t.id}`} className="border-b pb-2"><Link onClick={() => select(`${plan.id}/${i.id}/${t.id}`)}>{t.id}</Link><Facts rows={[["Model", modelName(t.model, version!.models, version!.model)], ["Reserves", usd(t.reserve_usd)], ...(permissionsOf(t).length ? permissionsOf(t) : [["Nothing", "It only answers in text"] as [string, string]])]} /></div>))}
+      <p className="text-muted-foreground text-xs">The planning agent wrote this list, and it can be incomplete.</p>
     </Section>}
     {version?.problem && <Problem>{`Kestrel cannot create this plan. ${version.problem}`}</Problem>}
     {versions.length > 1 && <p className="flex flex-wrap gap-x-3 text-sm">Versions {versions.map((v, i) => <Link key={v.attempt} aria-pressed={v === version} className="aria-pressed:text-foreground aria-pressed:font-semibold" onClick={() => pick(v.attempt)}>{i + 1}</Link>)}</p>}
@@ -68,7 +69,7 @@ function Decide({ shell: { campaign: c, act }, version, old }: { shell: Shell; v
     {rejecting ? <><Field label="Your name"><Input value={by} onChange={(e) => setBy(e.target.value)} /></Field><Field label="Why reject it?"><Area value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
       <div className="flex flex-wrap gap-2"><Do variant="brand" disabled={!by.trim() || !reason.trim()} act={() => act("reject", { campaign: c.id, by, reason })}>Reject proposal</Do><Button type="button" size="sm" variant="ghost" onClick={() => setRejecting(false)}>Cancel</Button></div></>
       : <>{ready && <><Field label="Your name"><Input value={by} onChange={(e) => setBy(e.target.value)} /></Field>
-        <div className="flex flex-wrap items-center gap-2"><Do variant="brand" disabled={!by.trim()} act={() => act("approve", { campaign: c.id, by, reply_sha256: version.reply_sha256 })}>Approve plan</Do><span className="text-muted-foreground text-xs">Creates the campaign. Nothing starts until you run it.</span></div></>}
+        <div className="flex flex-wrap items-center gap-2"><Do variant="brand" disabled={!by.trim()} act={() => act("approve", { campaign: c.id, by, reply_sha256: version.reply_sha256 })}>Approve plan</Do><span className="text-muted-foreground text-xs">{c.proposal!.grants ? "Creates the campaign and allows the permissions above." : "Creates the campaign."} Nothing starts until you run it.</span></div></>}
         <Field label={version?.plan ? "Or ask for changes" : "Reply to the agent"}><Area value={message} onChange={(e) => setMessage(e.target.value)} /></Field>
         <div className="flex flex-wrap gap-2"><Do disabled={!message.trim()} act={() => act("revise", { campaign: c.id, message })}>{version?.plan ? "Revise" : "Send"}</Do><Button type="button" size="sm" variant="ghost" onClick={() => setRejecting(true)}>Reject</Button></div></>}
   </div>;

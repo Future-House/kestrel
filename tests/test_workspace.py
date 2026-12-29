@@ -1,5 +1,6 @@
 """The local workspace service, over real campaign stores and scripted agents."""
 
+import hashlib
 import http.client
 import json
 import os
@@ -211,7 +212,8 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
     old = view["proposal"]["versions"][-1]
     assert old["plan"]["id"] == "first" and old["problem"] is None
     fit, report = old["plan"]["investigations"][0]["tasks"]
-    assert fit["permissions"] == {"read": ["/data/rows.csv"], "run": ["python"], "network": []}
+    assert fit["permissions"] == {
+        "read": [str(AGENT.resolve())], "run": ["python analysis.py"], "network": []}
     assert report["permissions"] is None  # Unstated is not the same as none.
     assert client.get("/api/overview")["campaigns"][0]["proposal"]["question"] == "propose first"
     client.act("revise", campaign=name, message="propose second")
@@ -236,7 +238,9 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
     view = client.until(lambda v: all(t["status"] == "succeeded" for t in v["tasks"]),
                         name="second")
     denied = [e["data"]["title"] for e in view["events"] if e["kind"] == "permission_denied"]
-    assert denied == ["Read /data/rows.csv"] * 2  # Listing a permission does not grant it.
+    assert denied == ["Read /data/rows.csv"] * 2
+    # Kestrel cannot write settings for this agent.
+    assert not list(lab.root.rglob("settings*.json"))
     lab.root = home
 
 
@@ -258,6 +262,115 @@ def test_a_plan_that_cannot_be_created_says_why(lab, client, answer, problem):
                reply_sha256=version["reply_sha256"]) if version["plan"] else None
     assert client.get("/api/overview")["campaigns"][0]["id"] == name
     assert len(lab.store.campaigns()) == 1
+
+
+def plan_with(**permissions):
+    task = {"id": "t", "prompt": "say hi", "reserve_usd": 0.5, "permissions": permissions}
+    items = [{"id": "a", "objective": "x", "tasks": [task]}]
+    return "propose p " + json.dumps({"investigations": items})
+
+
+def test_approval_writes_only_what_the_plan_lists(lab, client):
+    work = lab.root / "work"
+    (work / "data").mkdir(parents=True)
+    rows = work / "rows.csv"
+    rows.write_text("1")
+    lab.root = work
+    name = propose(lab, client, plan_with(
+        read=[str(rows), str(work / "data")], run=["/bin/py analysis.py"],
+        network=["example.org"]), "claude")
+    view = settled(client, name)["proposal"]
+    assert view["grants"] is True and view["versions"][-1]["problem"] is None
+    settings = work / "p/a/t/.claude/settings.local.json"
+    assert not settings.exists()  # Proposing allows nothing.
+    client.act("approve", campaign=name, by="R",
+               reply_sha256=view["versions"][-1]["reply_sha256"])
+    rules = json.loads(settings.read_text())["permissions"]
+    real = work.resolve()
+    assert set(rules["allow"]) == {
+        "Read(./**)", "Write(./**)", "Edit(./**)", "Bash(/bin/py analysis.py)",
+        "WebFetch(domain:example.org)", f"Read(/{rows})", f"Read(/{work}/data/**)",
+        f"Read(/{real}/rows.csv)", f"Read(/{real}/data/**)"}
+    assert set(rules["deny"]) == {
+        "Write(./.claude/**)", "Edit(./.claude/**)", "WebSearch", "Agent"}
+    approval = client.get("/api/campaigns/p")["events"][0]["data"]["approves"]
+    digest = "sha256:" + hashlib.sha256(settings.read_bytes()).hexdigest()
+    assert approval["granted"] == {"a/t": digest}
+
+
+def test_unstated_permissions_allow_only_the_task_folder(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, "propose p", "claude")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    rules = json.loads((lab.root / "p/direct/report/.claude/settings.local.json").read_text())
+    assert rules["permissions"]["allow"] == ["Read(./**)", "Write(./**)", "Edit(./**)"]
+    assert "WebFetch" in rules["permissions"]["deny"]
+    assert rules["permissions"]["defaultMode"] == "default"  # Ask, so that Kestrel can deny.
+
+
+def test_a_plan_chooses_among_the_models_that_the_agent_offers(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    task = {"id": "t", "prompt": "say hi", "reserve_usd": 0.5}
+
+    def answer(model):
+        items = [{"id": "a", "objective": "x", "tasks": [{**task, "model": model}]}]
+        return "propose p " + json.dumps({"investigations": items})
+
+    name = propose(lab, client, answer("huge"), "models", "resume")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    assert "names the model huge" in version["problem"]
+    assert lab.lines("told of models")
+    assert (version["model"], version["models"][2]["value"]) == ("default", "small")
+    client.act("revise", campaign=name, message=answer("small"))
+    version = settled(client, name, 2)["proposal"]["versions"][-1]
+    assert version["problem"] is None
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    client.act("run", campaign="p")
+    view = client.until(lambda v: v["tasks"][0]["status"] == "succeeded", name="p")
+    assert view["tasks"][0]["model"] == "small" and lab.lines("set") == ["set m small"]
+
+
+@pytest.mark.parametrize("asked", [
+    {"read": ["rows.csv"]}, {"read": ["/no/such/file"]}, {"read": ["/etc/*"]}, {"read": ["/"]},
+    {"read": ["WORK"]}, {"read": ["STORE"]}, {"run": ["python *"]}, {"run": ["a && b"]},
+    {"run": ["a) , Bash(*"]}, {"run": [" "]}, {"network": ["*.org"]},
+    {"network": ["https://example.org"]}, {"run": ["python a.py\u202e yp.b"]},
+    {"run": ["python\ta.py"]}, {"read": ["/etc/hosts\u200b"]},
+], ids=lambda asked: json.dumps(asked))
+def test_vague_or_private_permissions_cannot_be_approved(lab, client, asked):
+    (lab.root / "work").mkdir()
+    store, lab.root = lab.store.root, lab.root / "work"
+    names = {"WORK": str(lab.root), "STORE": str(store)}
+    asked = {key: [names.get(x, x) for x in value] for key, value in asked.items()}
+    name = propose(lab, client, plan_with(**asked), "claude")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    assert "Task t asks to" in version["problem"]
+    client.act("approve", 409, campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    assert not list(lab.root.rglob("settings*.json"))
+
+
+def test_a_refused_approval_leaves_no_permissions(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    first = propose(lab, client, "propose p", "claude")
+    version = settled(client, first)["proposal"]["versions"][-1]
+    approval = {"campaign": first, "by": "R", "reply_sha256": version["reply_sha256"]}
+    own = lab.root / "p/direct/fit/.claude/settings.local.json"
+    own.parent.mkdir(parents=True)
+    own.write_text("{}")
+    assert "already exists" in client.act("approve", 409, **approval)["error"]
+    assert own.read_text() == "{}" and len(list(lab.root.rglob("settings*.json"))) == 1
+    shared = own.rename(own.parent / "settings.json")  # It could allow more than was approved.
+    assert "could allow more" in client.act("approve", 409, **approval)["error"]
+    shared.unlink()
+    with lab.store.transaction() as db:  # The name is taken, so creating the campaign fails last.
+        db.execute("INSERT INTO campaigns (id, objective, limits, agents)"
+                   " VALUES ('p', '', '{}', '{}')")
+    assert "already exists" in client.act("approve", 409, **approval)["error"]
+    assert not list(lab.root.rglob("settings*.json"))
 
 
 def test_a_question_is_not_a_plan_and_a_rejection_is_kept(lab, client):

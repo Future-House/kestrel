@@ -74,6 +74,7 @@ ALTER TABLE investigations ADD COLUMN abandoned TEXT;
 UPDATE attempts SET cost_usd = max(coalesce(cost_usd, 0), session_usd)
 WHERE resumes IS NOT NULL AND session_usd IS NOT NULL;
 """,
+    5: "ALTER TABLE tasks ADD COLUMN model TEXT;",
 }
 SCHEMA_VERSION = max(_UPGRADES)
 
@@ -219,12 +220,13 @@ class Store:
 
     def create(
         self, plan: Plan, *, proposal: Mapping[str, Any] | None = None,
-        approves: Mapping[str, str] | None = None,
+        approves: Mapping[str, Any] | None = None,
     ) -> None:
         """Record a plan.
 
         ``proposal`` marks a campaign in which an agent plans another one. ``approves`` names such
-        a campaign, the ``reply_sha256`` that a person read there, and who that was.
+        a campaign, the ``reply_sha256`` that a person read there, and who that was. ``granted``
+        in it holds the hash of the settings that this approval wrote for each task.
         """
         for task in (task for item in plan.investigations for task in item.tasks):
             if self.root.resolve().is_relative_to(Path(task.workspace).resolve()):
@@ -263,11 +265,11 @@ class Store:
                     gate = gates.get((item.id, task.id))
                     db.execute(
                         "INSERT INTO tasks (id, campaign_id, investigation_id, prompt, agent,"
-                        " workspace, outputs, reserve_usd, gate)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " workspace, outputs, reserve_usd, gate, model)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (identity, plan.id, investigation, task.prompt, task.agent,
                          task.workspace, json.dumps(task.outputs), task.reserve_usd,
-                         gate.model_dump_json() if gate else None),
+                         gate.model_dump_json() if gate else None, task.model),
                     )
                     db.executemany(
                         "INSERT INTO dependencies VALUES (?, ?)",
@@ -400,7 +402,7 @@ class Store:
                 tasks.append({
                     "id": task["id"], "investigation": task["investigation_id"],
                     "status": self._status(db, task), "prompt": task["prompt"],
-                    "agent": task["agent"], "workspace": task["workspace"],
+                    "agent": task["agent"], "model": task["model"], "workspace": task["workspace"],
                     "outputs": json.loads(task["outputs"]), "reserve_usd": task["reserve_usd"],
                     "gate": json.loads(task["gate"]) if task["gate"] else None,
                     "needs": [need["needs"] for need in db.execute(
@@ -590,7 +592,8 @@ class Store:
             )
             return {
                 "id": identity, "campaign_id": campaign["id"], "task_id": task_id, "agent": agent,
-                "prompt": prompt, "workspace": str(workspace), "outputs": outputs,
+                "prompt": prompt, "model": task["model"], "planning": proposal is not None,
+                "workspace": str(workspace), "outputs": outputs,
                 "inputs": inputs, "reserve_usd": task["reserve_usd"],
                 "seconds": limits.attempt_seconds,
                 "resume_session": last["session_id"] if resume else None,

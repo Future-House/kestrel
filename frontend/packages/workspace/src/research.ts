@@ -1,7 +1,7 @@
 // Turns a campaign into blocks and links to draw, and into words. No React here.
 import { layout } from "@volery/canvas/layout";
 import type { Block, Group, Tone, View, Wire } from "@volery/canvas/view";
-import type { Attempt, Campaign, Event, Plan, Status, Task } from "./api.ts";
+import type { Attempt, Campaign, Event, Model, Plan, Status, Task } from "./api.ts";
 
 export const short = (id: string) => id.slice(id.lastIndexOf("/") + 1);
 export const last = (task: Task): Attempt | undefined => task.attempts.at(-1);
@@ -62,7 +62,7 @@ export function researchView(c: Campaign, events: Event[], selected: string | un
       const spot = spots.get(task.id)!, status = statusOf(task, c.tasks), check = checkOf(task), tries = task.attempts.length;
       return {
         id: task.id, x: spot.x - left + EDGE, y: spot.y - HEIGHT / 2 - top + y + TITLE, width: SIZE.width, height: HEIGHT, code: false,
-        label: short(task.id), detail: status.text, detailTone: status.tone, mark: task.gate ? check : undefined,
+        label: short(task.id), detail: status.text, detailTone: status.tone, mark: task.gate ? check : task.status === "proposed" ? { text: task.model ?? "Model not chosen", tone: task.model ? "plain" : "violet" } : undefined,
         tone: task.status === "unknown" ? "unknown" : "main", selected: task.id === selected, dim: !!item.abandoned && task.id !== selected, go: task.id,
         about: { kind: `Task for ${task.agent}`, text: task.prompt, facts: [status.text, check.text, ...(tries ? [count(tries, "attempt")] : [])] },
       };
@@ -77,17 +77,23 @@ export function researchView(c: Campaign, events: Event[], selected: string | un
 }
 
 /** A proposed plan in the form of a campaign, so that both are drawn the same way. Nothing in it has run. */
-export function proposed(c: Campaign, plan: Plan): Campaign {
+export function proposed(c: Campaign, plan: Plan, models: Model[] = [], usual: string | null = null): Campaign {
   const at = (item: string, task?: string) => [plan.id, item, ...(task ? [task] : [])].join("/");
   return { ...c, id: plan.id, objective: plan.objective, events: [], launches: [],
     investigations: plan.investigations.map((i) => ({ id: at(i.id), objective: i.objective, abandoned: null })),
-    tasks: plan.investigations.flatMap((i) => i.tasks.map((t): Task => ({ id: at(i.id, t.id), investigation: at(i.id), status: "proposed", prompt: t.prompt, agent: "agent", workspace: "", outputs: t.outputs, needs: t.depends_on.map((n) => at(i.id, n)), reserve_usd: t.reserve_usd, gate: null, retryable: false, attempts: [] }))) };
+    tasks: plan.investigations.flatMap((i) => i.tasks.map((t): Task => ({ id: at(i.id, t.id), investigation: at(i.id), status: "proposed", prompt: t.prompt, agent: "agent", model: t.model && modelName(t.model, models, usual), workspace: "", outputs: t.outputs, needs: t.depends_on.map((n) => at(i.id, n)), reserve_usd: t.reserve_usd, gate: null, retryable: false, attempts: [] }))) };
 }
 
-/** What a proposed task needs from the agent's own settings. Writing its outputs follows from the plan; the rest is the planning agent's word. */
+/** The model in the agent's words. `usual` is what the agent uses when none is chosen. */
+export function modelName(chosen: string | null, models: Model[], usual: string | null): string {
+  const say = (value: string) => { const m = models.find((x) => x.value === value); return m ? `${m.name}${value === usual && m.description ? `, ${m.description}` : ""}` : value; };
+  return chosen ? say(chosen) : `Not chosen. ${usual ? `The agent would use: ${say(usual)}` : "The agent decides"}`;
+}
+
+/** What a proposed task needs besides reading and writing in its own folder. Writing its outputs follows from the plan; the rest is the planning agent's word. */
 export function permissionsOf(task: Plan["investigations"][number]["tasks"][number]): [string, string][] {
-  const { outputs, permissions: p } = task, rows: [string, string[]][] = [["Read", p?.read ?? []], ["Run", p?.run ?? []], ["Contact", p?.network ?? []], ["Write", outputs]];
-  return [...(p ? [] : [["Not stated", "The agent did not say what this task reads, runs or contacts"] as [string, string]]), ...rows.filter(([, list]) => list.length).map(([k, list]): [string, string] => [k, list.join(", ")])];
+  const { outputs, permissions: p } = task, rows: [string, string[]][] = [["Read", p?.read ?? []], ["Run exactly", p?.run ?? []], ["Contact", p?.network ?? []], ["Write", outputs]];
+  return [...(p ? [] : [["Not stated", "The agent did not say what this task reads, runs or contacts"] as [string, string]]), ...rows.filter(([, list]) => list.length).map(([k, list]): [string, string] => [k, list.join(k === "Run exactly" ? "\n" : ", ")])];
 }
 
 /** What the agent said besides the plan, which the page draws. */

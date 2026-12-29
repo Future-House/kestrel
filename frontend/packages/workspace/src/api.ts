@@ -13,13 +13,15 @@ export interface Attempt {
 export interface Requirement { id: string; obligation: string; applies_to: string; verifier: string; level: "required" | "recommended" }
 export interface Gate { blocks: boolean; project: { objective: string; protocol: { id: string; version: number; requirements: Requirement[] }; subjects: { id: string; kind: string; evidence: Record<string, string> }[] } }
 export interface Task {
-  id: string; investigation: string; status: Status; prompt: string; agent: string; workspace: string;
+  id: string; investigation: string; status: Status; prompt: string; agent: string; model: string | null; workspace: string;
   outputs: string[]; needs: string[]; reserve_usd: number | null; gate: Gate | null; retryable: boolean; attempts: Attempt[];
 }
-export interface ProposedTask { id: string; prompt: string; depends_on: string[]; outputs: string[]; check: string | null; permissions: { read: string[]; run: string[]; network: string[] } | null; reserve_usd: number }
+/** A model as the agent itself lists it. */
+export interface Model { value: string; name: string; description: string | null }
+export interface ProposedTask { id: string; prompt: string; model: string | null; depends_on: string[]; outputs: string[]; check: string | null; permissions: { read: string[]; run: string[]; network: string[] } | null; reserve_usd: number }
 export interface Plan { id: string; objective: string; rationale: string; questions: string[]; max_usd: number; max_parallel: number; investigations: { id: string; objective: string; tasks: ProposedTask[] }[] }
 /** `reply_sha256` names the answer that holds this plan, and an approval covers only that answer. */
-export interface Version { attempt: string; reply_sha256: string; plan: Plan | null; problem: string | null }
+export interface Version { attempt: string; reply_sha256: string; plan: Plan | null; problem: string | null; /** What the agent uses when a task names no model. */ model: string | null; models: Model[] }
 export interface Decision { outcome: "approved" | "rejected"; at: string; by: string; reason?: string; created?: string }
 export interface Investigation { id: string; objective: string; abandoned: { by: string; at: string; reason: string; reopen_when: string } | null }
 export interface Event { seq: number; subject: string; kind: string; at: string; data: Record<string, any> }
@@ -28,7 +30,7 @@ export interface Campaign {
   id: string; objective: string; paused: boolean; running: boolean; agents: string[];
   limits: { max_usd: number | null; max_attempts: number | null; attempt_seconds: number; max_parallel: number };
   charged_usd: number; attempts_without_cost: number;
-  proposal: { question: string; folder: string; decision: Decision | null; versions: Version[] } | null;
+  proposal: { question: string; folder: string; decision: Decision | null; versions: Version[]; /** Whether approval writes the permissions, which depends on the agent. */ grants: boolean } | null;
   tasks: Task[]; investigations: Investigation[]; launches: Launch[]; events: Event[];
 }
 export interface Overview {
