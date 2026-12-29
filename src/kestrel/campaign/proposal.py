@@ -9,6 +9,7 @@ contact, and only a person's approval allows that.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -24,7 +25,10 @@ from kestrel.models.common import StrictModel
 
 TASK = "plan/draft"
 CLAUDE = "claude-agent-acp"  # Part of the name that Claude Code's adapter reports.
-SETTINGS = Path(".claude/settings.json")
+# Claude Code ignores what settings.json allows until a person trusts the folder. It applies the
+# local file, which is a person's own, as long as Git does not track it.
+SETTINGS = Path(".claude/settings.local.json")
+SHARED = Path(".claude/settings.json")
 # Characters that would chain commands, or that have a meaning in a permission rule.
 _UNSAFE = re.compile(r"[*?()\[\]{}$`;&|<>\\\n\r]")
 _HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
@@ -192,6 +196,9 @@ def granted(proposal: Proposal, folder: Path) -> Iterator[dict[str, str]]:
         for item in proposal.investigations for task in item.tasks
     }
     for path, data in files.values():
+        shared = path.parent / SHARED.name
+        if os.path.lexists(shared):
+            raise ValueError(f"{shared} already exists, and could allow more. Move it first.")
         if path.is_symlink() or path.parent.is_symlink() or (
             path.exists() and path.read_bytes() != data
         ):

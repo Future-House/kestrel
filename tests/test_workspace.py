@@ -240,7 +240,7 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
     denied = [e["data"]["title"] for e in view["events"] if e["kind"] == "permission_denied"]
     assert denied == ["Read /data/rows.csv"] * 2
     # Kestrel cannot write settings for this agent.
-    assert not list(lab.root.rglob("settings.json"))
+    assert not list(lab.root.rglob("settings*.json"))
     lab.root = home
 
 
@@ -281,7 +281,7 @@ def test_approval_writes_only_what_the_plan_lists(lab, client):
         network=["example.org"]), "claude")
     view = settled(client, name)["proposal"]
     assert view["grants"] is True and view["versions"][-1]["problem"] is None
-    settings = work / "p/a/t/.claude/settings.json"
+    settings = work / "p/a/t/.claude/settings.local.json"
     assert not settings.exists()  # Proposing allows nothing.
     client.act("approve", campaign=name, by="R",
                reply_sha256=view["versions"][-1]["reply_sha256"])
@@ -304,7 +304,7 @@ def test_unstated_permissions_allow_only_the_task_folder(lab, client):
     name = propose(lab, client, "propose p", "claude")
     version = settled(client, name)["proposal"]["versions"][-1]
     client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
-    rules = json.loads((lab.root / "p/direct/report/.claude/settings.json").read_text())
+    rules = json.loads((lab.root / "p/direct/report/.claude/settings.local.json").read_text())
     assert rules["permissions"]["allow"] == ["Read(./**)", "Write(./**)", "Edit(./**)"]
     assert "WebFetch" in rules["permissions"]["deny"]
     assert rules["permissions"]["defaultMode"] == "default"  # Ask, so that Kestrel can deny.
@@ -348,7 +348,7 @@ def test_vague_or_private_permissions_cannot_be_approved(lab, client, asked):
     version = settled(client, name)["proposal"]["versions"][-1]
     assert "Task t asks to" in version["problem"]
     client.act("approve", 409, campaign=name, by="R", reply_sha256=version["reply_sha256"])
-    assert not list(lab.root.rglob("settings.json"))
+    assert not list(lab.root.rglob("settings*.json"))
 
 
 def test_a_refused_approval_leaves_no_permissions(lab, client):
@@ -357,17 +357,19 @@ def test_a_refused_approval_leaves_no_permissions(lab, client):
     first = propose(lab, client, "propose p", "claude")
     version = settled(client, first)["proposal"]["versions"][-1]
     approval = {"campaign": first, "by": "R", "reply_sha256": version["reply_sha256"]}
-    own = lab.root / "p/direct/fit/.claude/settings.json"
+    own = lab.root / "p/direct/fit/.claude/settings.local.json"
     own.parent.mkdir(parents=True)
     own.write_text("{}")
     assert "already exists" in client.act("approve", 409, **approval)["error"]
-    assert own.read_text() == "{}" and len(list(lab.root.rglob("settings.json"))) == 1
-    own.unlink()
+    assert own.read_text() == "{}" and len(list(lab.root.rglob("settings*.json"))) == 1
+    shared = own.rename(own.parent / "settings.json")  # It could allow more than was approved.
+    assert "could allow more" in client.act("approve", 409, **approval)["error"]
+    shared.unlink()
     with lab.store.transaction() as db:  # The name is taken, so creating the campaign fails last.
         db.execute("INSERT INTO campaigns (id, objective, limits, agents)"
                    " VALUES ('p', '', '{}', '{}')")
     assert "already exists" in client.act("approve", 409, **approval)["error"]
-    assert not list(lab.root.rglob("settings.json"))
+    assert not list(lab.root.rglob("settings*.json"))
 
 
 def test_a_question_is_not_a_plan_and_a_rejection_is_kept(lab, client):

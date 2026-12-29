@@ -250,7 +250,7 @@ try {
   await page.shows("Not chosen. The agent would use: Default, Large 2");
   await page.shows("A command listed here can do anything that your account can");
   await page.shot("9-allows");
-  const settings = join(root, "mine/allowed/direct/fit/.claude/settings.json");
+  const settings = join(root, "mine/allowed/direct/fit/.claude/settings.local.json");
   assert.ok(!existsSync(settings));
   await page.click("Approve plan");
   await page.click("Open allowed");
