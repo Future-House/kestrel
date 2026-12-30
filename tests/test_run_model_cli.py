@@ -59,6 +59,8 @@ def test_git_commit_only_records_shas(monkeypatch, tmp_path, out, expected):
     class Done:
         stdout = out
 
+    # platform.platform() may call subprocess.run too, and expects bytes from it.
+    monkeypatch.setattr(bench.platform, "platform", lambda: "test")
     monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: Done())
     assert environment_metadata(tmp_path)["git_commit"] == expected
     assert clean_git_commit(out) == expected
