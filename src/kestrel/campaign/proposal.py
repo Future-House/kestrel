@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -94,10 +96,15 @@ same investigation. outputs are files the task must create; a task never reuses 
 it depends on. max_usd limits the campaign, and reserve_usd is held for each attempt. The \
 scientist allows in advance whatever a task needs, because every permission request during a task \
 is denied. So give each task "permissions". "read" lists full paths of existing files outside its \
-own folder. "run" lists each exact command, written as the task must type it, without wildcards or \
-shell operators. "network" lists host names. A task may always read and write in its own folder. \
-Tell each task in its prompt to use exactly these commands, and name the packages that must \
-already be installed. Ask for as little as the task needs. A task may \
+own folder, including any package or program folder in the home folder that a command needs. \
+"run" lists each exact command, written as the task must type it, without wildcards, \
+shell operators or closing punctuation. "network" lists host names. A task may always read and \
+write in its own folder. \
+Tell each task in its prompt to use exactly these commands. Put each command on a line of its \
+own there, with nothing else on the line, so that no punctuation looks like part of it. Name the \
+packages that must already be installed. If you are not sure that one is, tell the task what to do \
+without it, and list in "outputs" only files that the task can create either way. \
+Ask for as little as the task needs. A task may \
 have "check", the path of an existing Kestrel verification project in the current folder. Do not \
 invent one. If the scientist asks for changes, answer with the whole new plan."""
 
@@ -151,7 +158,11 @@ def _refuse_unclear(task: ProposedTask, private: tuple[Path, ...]) -> None:
             raise ValueError(f"Task {task.id} asks to read {name}, which holds the work of other "
                              "tasks. Name the files it needs, or make it depend on those tasks.")
     for command in task.permissions.run:
-        if _unclear(command):
+        try:
+            clear = not _unclear(command) and shlex.split(command)
+        except ValueError:  # A quotation that does not end.
+            clear = False
+        if not clear:
             raise ValueError(f"Task {task.id} asks to run {command!r}, which is not one exact "
                              "command without wildcards or shell operators.")
     for host in task.permissions.network:
@@ -159,11 +170,54 @@ def _refuse_unclear(task: ProposedTask, private: tuple[Path, ...]) -> None:
             raise ValueError(f"Task {task.id} asks to contact {host}, which is not a host name.")
 
 
-def claude_settings(task: ProposedTask) -> dict[str, Any]:
+def _program(command: str) -> set[Path]:
+    """What a command's program must read to start: itself and the Python it belongs to."""
+    name = shlex.split(command)[0]
+    found = shutil.which(name) if "/" not in name or Path(name).is_absolute() else None
+    if found is None:
+        return set()
+    real = Path(found).resolve()
+    folders = {Path(found), real}
+    for root in (Path(found).parent.parent, real.parent.parent):
+        if (config := root / "pyvenv.cfg").is_file():
+            folders.add(root)
+            home = re.search(r"^home\s*=\s*(.+)$", config.read_text("utf-8"), re.MULTILINE)
+            if home:
+                base = Path(home[1].strip()).parent
+                folders |= {f for f in (base, base.resolve()) if [*f.glob("lib/python3*")]}
+    if [*real.parent.parent.glob("lib/python3*")]:
+        folders.add(real.parent.parent)
+    return {f for f in folders if not Path.home().is_relative_to(f)}
+
+
+def sandbox(task: ProposedTask, workspace: Path, private: tuple[Path, ...]) -> dict[str, list[str]]:
+    """What the task's commands cannot read, and the exceptions. A person sees it to approve it.
+
+    ``private`` holds the folder that the person named and the store. Outside the hidden folders
+    commands can read what the person can, because programs need system files.
+    """
+    asked = task.permissions or Permissions()
+    hidden = {Path.home(), Path.home().resolve(), *private, *(p.resolve() for p in private)}
+    if (disks := Path("/Volumes")).is_dir():
+        hidden.add(disks)
+    named = {p for name in asked.read for p in (Path(name), Path(name).resolve())}
+    programs = {p for command in asked.run for p in _program(command)}
+    shown = {
+        "hidden": hidden, "read": {workspace, workspace.resolve(), *named},
+        "programs": {p for p in programs if any(p.is_relative_to(h) for h in hidden)},
+    }
+    for path in set().union(*shown.values()):
+        if re.search(r"[*?\[\]{}]", str(path)):
+            raise ValueError(f"Task {task.id} would need {path} in its sandbox, where Claude Code "
+                             "would read some of its characters as a wildcard.")
+    return {key: sorted(map(str, paths)) for key, paths in shown.items()}
+
+
+def claude_settings(task: ProposedTask, limits: dict[str, list[str]]) -> dict[str, Any]:
     """Claude Code settings that allow a task its own folder and what its plan lists.
 
-    They add to the person's own Claude Code settings. They limit which command the agent may
-    run, and not what that command does.
+    They add to the person's own Claude Code settings, which can widen them. The rules limit which
+    command the agent may run, and ``limits``, from ``sandbox``, what that command can reach.
     """
     asked = task.permissions or Permissions()
     allow = ["Read(./**)", "Write(./**)", "Edit(./**)"]
@@ -177,13 +231,48 @@ def claude_settings(task: ProposedTask) -> dict[str, Any]:
     if not asked.network:
         deny.append("WebFetch")  # Denying the tool would also deny the hosts that are allowed.
     # Other modes let Claude decide for itself instead of asking, so nothing would be denied.
-    return {"permissions": {"defaultMode": "default", "allow": allow, "deny": deny}}
+    return {
+        "permissions": {"defaultMode": "default", "allow": allow, "deny": deny},
+        "sandbox": {
+            "enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": False,  # Only the commands that the plan lists may run.
+            "filesystem": {"denyRead": limits["hidden"],
+                           "allowRead": limits["read"] + limits["programs"]},
+            "network": {"allowedDomains": asked.network},
+        },
+    }
 
 
-def settings(proposal: Proposal) -> dict[str, dict[str, Any]]:
+def sandboxes(proposal: Proposal, folder: Path, store: Path) -> dict[str, dict[str, list[str]]]:
+    """What the commands of each task can read."""
+    return {
+        f"{item.id}/{task.id}": sandbox(
+            task, folder / proposal.id / item.id / task.id, (folder, store))
+        for item in proposal.investigations for task in item.tasks}
+
+
+def settings(proposal: Proposal, folder: Path, store: Path) -> dict[str, dict[str, Any]]:
     """What approval allows each task, in the form that Claude Code reads."""
-    return {f"{item.id}/{task.id}": claude_settings(task)
-            for item in proposal.investigations for task in item.tasks}
+    limits = sandboxes(proposal, folder, store)
+    tasks = [task for item in proposal.investigations for task in item.tasks]
+    return {name: claude_settings(task, limits[name])
+            for name, task in zip(limits, tasks, strict=True)}
+
+
+def permissions_note(settings: dict[str, Any]) -> str:
+    """Tell a task which commands were approved, because one that differs at all is refused."""
+    rules = settings["permissions"]["allow"]
+    commands = [rule[len("Bash("):-1] for rule in rules if rule.startswith("Bash(")]
+    if commands:
+        note = ("The scientist approved only these commands. Type each one exactly as its line "
+                "shows, including any final dot, one per call and with nothing added:\n"
+                + "\n".join(commands))
+    else:
+        note = "The scientist approved no commands."
+    return (f"\n\n{note}\nKestrel refuses other commands by itself, except simple ones that "
+            "only read, such as ls. A refusal is not a decision by the scientist about your work, "
+            "so continue with what is allowed. Use your file tools to read and write files, and "
+            "test for packages inside an approved script.")
 
 
 def written_settings(workspace: Path, digest: str) -> dict[str, Any]:

@@ -24,7 +24,7 @@ from typing import Any
 from kestrel.api.files import atomic_write_bytes, sha256_bytes
 from kestrel.campaign.gate import Checked, Gate, load_gate, run_gate, summarize
 from kestrel.campaign.plan import AgentSpec, Limits, Plan
-from kestrel.campaign.proposal import written_settings
+from kestrel.campaign.proposal import permissions_note, written_settings
 from kestrel.models.handoff import HandoffManifest, HandoffOutput
 
 _SCHEMA = """
@@ -583,6 +583,8 @@ class Store:
             prompt = task["prompt"]
             if message:
                 prompt = message if resume else f"{prompt}\n\n{message}"
+            if settings:
+                prompt += permissions_note(settings)
             at = self._event(
                 db, campaign["id"], identity, "starting", agent=agent, inputs=inputs,
                 resumes=last["id"] if resume else None, prompt=prompt,

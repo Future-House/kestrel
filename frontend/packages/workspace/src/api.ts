@@ -21,7 +21,8 @@ export interface Model { value: string; name: string; description: string | null
 export interface ProposedTask { id: string; prompt: string; model: string | null; depends_on: string[]; outputs: string[]; check: string | null; permissions: { read: string[]; run: string[]; network: string[] } | null; reserve_usd: number }
 export interface Plan { id: string; objective: string; rationale: string; questions: string[]; max_usd: number; max_parallel: number; investigations: { id: string; objective: string; tasks: ProposedTask[] }[] }
 /** `reply_sha256` names the answer that holds this plan, and an approval covers only that answer. */
-export interface Version { attempt: string; reply_sha256: string; plan: Plan | null; problem: string | null; /** What the agent uses when a task names no model. */ model: string | null; models: Model[] }
+export interface Version { attempt: string; reply_sha256: string; plan: Plan | null; problem: string | null; /** What the agent uses when a task names no model. */ model: string | null; models: Model[]; /** What each task's commands can reach, if Kestrel can limit them. */ sandboxes: Record<string, Sandbox> | null }
+export interface Sandbox { hidden: string[]; read: string[]; programs: string[] }
 export interface Decision { outcome: "approved" | "rejected"; at: string; by: string; reason?: string; created?: string }
 export interface Investigation { id: string; objective: string; abandoned: { by: string; at: string; reason: string; reopen_when: string } | null }
 export interface Event { seq: number; subject: string; kind: string; at: string; data: Record<string, any> }

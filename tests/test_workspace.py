@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from kestrel.campaign.acp import acp_agent
 from kestrel.campaign.controller import run_task
+from kestrel.campaign.proposal import Permissions, ProposedTask, sandbox
 from kestrel.campaign.store import Refused
 from kestrel.cli import app
 from kestrel.workspace.server import Server, Workspace
@@ -290,6 +291,16 @@ def test_approval_allows_only_what_the_plan_lists(lab, client):
                reply_sha256=view["versions"][-1]["reply_sha256"])
     approval = client.get("/api/campaigns/p")["events"][0]["data"]["approves"]
     assert list(approval["settings"]) == ["a/t"]
+    limits = approval["settings"]["a/t"]["sandbox"]
+    assert limits["enabled"] and limits["failIfUnavailable"]
+    assert not limits["allowUnsandboxedCommands"] and not limits["autoAllowBashIfSandboxed"]
+    assert limits["network"] == {"allowedDomains": ["example.org"]}
+    shown = view["versions"][-1]["sandboxes"]["a/t"]  # A person read the same limits.
+    assert limits["filesystem"] == {
+        "denyRead": shown["hidden"], "allowRead": shown["read"] + shown["programs"]}
+    assert {str(Path.home()), str(work), str(lab.store.root)} <= set(shown["hidden"])
+    assert {str(rows), str(work / "data"), str(work / "p/a/t")} <= set(shown["read"])
+    assert str(work) not in shown["read"]
     rules = approval["settings"]["a/t"]["permissions"]
     real = work.resolve()
     assert set(rules["allow"]) == {
@@ -298,6 +309,65 @@ def test_approval_allows_only_what_the_plan_lists(lab, client):
         f"Read(/{real}/rows.csv)", f"Read(/{real}/data/**)"}
     assert set(rules["deny"]) == {
         "Write(./.claude/**)", "Edit(./.claude/**)", "WebSearch", "Agent"}
+
+
+def test_a_task_is_told_the_exact_commands_that_were_approved(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, plan_with(run=["/bin/sh a.sh .", "/bin/sh b.sh"]), "claude")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    with lab.store.transaction() as db:
+        db.execute("UPDATE tasks SET prompt = 'error no' WHERE id = 'p/a/t'")
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent, retry=True, message="say again"))
+    sent = [e["data"]["prompt"] for e in lab.store.events("p") if e["kind"] == "starting"]
+    assert len(sent) == 2 and sent[1].startswith("error no\n\nsay again\n")
+    for prompt in sent:
+        assert "\n/bin/sh a.sh .\n/bin/sh b.sh\n" in prompt
+        assert "not a decision by the scientist" in prompt
+
+
+def test_a_task_without_commands_is_told_so(lab, client):
+    approved(lab, client)
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    prompt = next(e["data"]["prompt"] for e in lab.store.events("p") if e["kind"] == "starting")
+    assert "approved no commands" in prompt
+
+
+def limits(run, work, store):
+    task = ProposedTask(id="t", prompt="x", reserve_usd=1, permissions=Permissions(run=[run]))
+    return sandbox(task, work, (work.parent, store))
+
+
+def test_a_command_can_read_the_python_that_it_runs_and_no_more_of_the_home_folder(
+    tmp_path, monkeypatch
+):
+    home = tmp_path.resolve() / "home"
+    monkeypatch.setenv("HOME", str(home))
+    base, env, tools = home / "pythons/3.12", home / "study/.venv", home / "bin"
+    for folder in (base / "lib/python3.12", base / "bin", env / "bin", tools, home / "lib/python3"):
+        folder.mkdir(parents=True)
+    for program in (base / "bin/python3.12", tools / "plain"):
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
+    (env / "bin/python").symlink_to(base / "bin/python3.12")
+    (env / "pyvenv.cfg").write_text(f"home = {base}/bin\nversion = 3.12\n")
+
+    def programs(command):
+        return limits(command, home / "work/t", home / "store")["programs"]
+
+    python = base / "bin/python3.12"
+    assert programs(f"{env}/bin/python a.py") == sorted(
+        map(str, [env, env / "bin/python", base, python]))
+    # Its folder is the home folder itself, which stays hidden.
+    assert programs(f"{tools}/plain x") == [str(tools / "plain")]
+    assert programs("/bin/sh a.sh") == programs("./own.sh") == programs("no-such-program") == []
+
+
+def test_a_folder_that_reads_as_a_wildcard_cannot_be_sandboxed(tmp_path):
+    with pytest.raises(ValueError, match="as a wildcard"):
+        limits("/bin/sh a.sh", tmp_path / "study [1]/t", tmp_path / "store")
 
 
 def test_unstated_permissions_allow_only_the_task_folder(lab, client):
@@ -429,7 +499,7 @@ def test_a_campaign_approved_when_settings_were_files_still_starts_with_them(lab
 @pytest.mark.parametrize("asked", [
     {"read": ["rows.csv"]}, {"read": ["/no/such/file"]}, {"read": ["/etc/*"]}, {"read": ["/"]},
     {"read": ["WORK"]}, {"read": ["STORE"]}, {"run": ["python *"]}, {"run": ["a && b"]},
-    {"run": ["a) , Bash(*"]}, {"run": [" "]}, {"network": ["*.org"]},
+    {"run": ["a) , Bash(*"]}, {"run": [" "]}, {"run": ["python 'a.py"]}, {"network": ["*.org"]},
     {"network": ["https://example.org"]}, {"run": ["python a.py\u202e yp.b"]},
     {"run": ["python\ta.py"]}, {"read": ["/etc/hosts\u200b"]},
 ], ids=lambda asked: json.dumps(asked))
