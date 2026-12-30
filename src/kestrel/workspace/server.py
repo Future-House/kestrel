@@ -230,7 +230,7 @@ class Workspace:
             offered = sessions.get(attempt["id"], {})
             version = {"attempt": attempt["id"], "reply_sha256": attempt["reply_sha256"],
                        "plan": None, "problem": None, "model": offered.get("model"),
-                       "models": offered.get("models") or []}
+                       "models": offered.get("models") or [], "sandboxes": None}
             try:
                 found = proposal.read_reply(store.artifact(attempt["reply_sha256"]).read_text())
                 if found is None:
@@ -238,6 +238,8 @@ class Workspace:
                 version["plan"] = found.model_dump()
                 proposal.to_plan(found, agent, folder, self.root,
                                  {m["value"] for m in version["models"]})
+                if self._grants(store, view["id"]):
+                    version["sandboxes"] = proposal.sandboxes(found, folder, self.root)
             except (OSError, ValueError) as error:
                 version["problem"] = proposal.explain(error)
             versions.append(version)
@@ -397,7 +399,7 @@ class Workspace:
         approves = {"campaign": action.campaign, "by": action.by,
                     "reply_sha256": action.reply_sha256}
         if self._grants(store, action.campaign):
-            approves["settings"] = proposal.settings(found)
+            approves["settings"] = proposal.settings(found, folder, self.root)
         store.create(plan, approves=approves)
         return plan.id
 
