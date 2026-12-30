@@ -24,7 +24,7 @@ from typing import Any
 from kestrel.api.files import atomic_write_bytes, sha256_bytes
 from kestrel.campaign.gate import Checked, Gate, load_gate, run_gate, summarize
 from kestrel.campaign.plan import AgentSpec, Limits, Plan
-from kestrel.campaign.proposal import refuse_changed
+from kestrel.campaign.proposal import written_settings
 from kestrel.models.handoff import HandoffManifest, HandoffOutput
 
 _SCHEMA = """
@@ -226,8 +226,9 @@ class Store:
         """Record a plan.
 
         ``proposal`` marks a campaign in which an agent plans another one. ``approves`` names such
-        a campaign, the ``reply_sha256`` that a person read there, and who that was. ``granted``
-        in it holds the hash of the settings that this approval wrote for each task.
+        a campaign, the ``reply_sha256`` that a person read there, and who that was. ``settings``
+        in it holds what this approval allows each task, which its agent receives with every
+        session.
         """
         for task in (task for item in plan.investigations for task in item.tasks):
             if self.root.resolve().is_relative_to(Path(task.workspace).resolve()):
@@ -561,7 +562,7 @@ class Store:
                         f"Reserving ${task['reserve_usd']:.2f} would exceed the "
                         f"${limits.max_usd:.2f} limit, with ${charged:.2f} already charged."
                     )
-            granted = self._refuse_changed(db, task)
+            settings = self._settings(db, task)
             outputs = json.loads(task["outputs"])
             old = [n for n in outputs if os.path.lexists(workspace / n)] if not resume else []
             if old and not (retry and set_aside):
@@ -595,7 +596,7 @@ class Store:
             return {
                 "id": identity, "campaign_id": campaign["id"], "task_id": task_id, "agent": agent,
                 "prompt": prompt, "model": task["model"], "planning": proposal is not None,
-                "granted": granted,
+                "settings": settings,
                 "workspace": str(workspace), "outputs": outputs,
                 "inputs": inputs, "reserve_usd": task["reserve_usd"],
                 "seconds": limits.attempt_seconds,
@@ -603,21 +604,20 @@ class Store:
             }
 
     @staticmethod
-    def _refuse_changed(db: sqlite3.Connection, task: sqlite3.Row) -> bool:
-        """Whether approval wrote this task's permissions. Refuses if they are not the same now."""
+    def _settings(db: sqlite3.Connection, task: sqlite3.Row) -> dict[str, Any] | None:
+        """What a person allowed this task by approving its plan, or None without such a plan."""
         created = db.execute(
             "SELECT data FROM events WHERE campaign_id = ? AND kind = 'created'",
             (task["campaign_id"],),
         ).fetchone()
-        granted = json.loads(created["data"]).get("approves", {}).get("granted", {})
-        digest = granted.get(task["id"].partition("/")[2])
-        if digest is None:
-            return False
-        try:
-            refuse_changed(Path(task["workspace"]), digest)
-        except ValueError as error:
-            raise Refused(str(error)) from error
-        return True
+        approves = json.loads(created["data"]).get("approves", {})
+        name = task["id"].partition("/")[2]
+        if name in approves.get("granted", {}):  # Approved when Kestrel still wrote files.
+            try:
+                return written_settings(Path(task["workspace"]), approves["granted"][name])
+            except ValueError as error:
+                raise Refused(str(error)) from error
+        return approves.get("settings", {}).get(name)
 
     def _inputs(self, db: sqlite3.Connection, task: str) -> dict[str, str]:
         inputs: dict[str, str] = {}
@@ -666,8 +666,6 @@ class Store:
     def sending(self, attempt: Mapping[str, Any]) -> None:
         """Commit the intent to send. After this, an interruption leaves the outcome unknown."""
         with self.transaction() as db:
-            # Again, because another task's command could have changed them since the start.
-            self._refuse_changed(db, self._one(db, "tasks", attempt["task_id"]))
             at = self._event(db, attempt["campaign_id"], attempt["id"], "running")
             changed = db.execute(
                 "UPDATE attempts SET state = 'running', sent_at = ? WHERE id = ?"

@@ -2,34 +2,27 @@
 
 Planning is itself a campaign with one task, so it has the same limits, record and recovery as
 other work. The agent answers in text and needs no permission to write, and Kestrel starts Claude
-Code without the tools that could. It cannot choose agents,
-variables or workspaces: Kestrel fills those in. It asks for what each task must read, run and
-contact, and only a person's approval allows that.
+Code without the tools that could. It cannot choose agents, variables or workspaces: Kestrel fills
+those in. It asks for what each task must read, run and contact, and only a person's approval
+allows that.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from pydantic import Field, ValidationError
 
-from kestrel.api.files import atomic_write_bytes, sha256_bytes
+from kestrel.api.files import sha256_bytes
 from kestrel.campaign.gate import load_gate
 from kestrel.campaign.plan import AgentSpec, Name, Plan
 from kestrel.models.common import StrictModel
 
 TASK = "plan/draft"
 CLAUDE = "claude-agent-acp"  # Part of the name that Claude Code's adapter reports.
-# Claude Code ignores what settings.json allows until a person trusts the folder. It applies the
-# local file, which is a person's own, as long as Git does not track it.
-SETTINGS = Path(".claude/settings.local.json")
 # Characters that would chain commands, or that have a meaning in a permission rule.
 _UNSAFE = re.compile(r"[*?()\[\]{}$`;&|<>\\]")
 _HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
@@ -166,7 +159,7 @@ def _refuse_unclear(task: ProposedTask, private: tuple[Path, ...]) -> None:
             raise ValueError(f"Task {task.id} asks to contact {host}, which is not a host name.")
 
 
-def claude_settings(task: ProposedTask) -> str:
+def claude_settings(task: ProposedTask) -> dict[str, Any]:
     """Claude Code settings that allow a task its own folder and what its plan lists.
 
     They add to the person's own Claude Code settings. They limit which command the agent may
@@ -179,80 +172,28 @@ def claude_settings(task: ProposedTask) -> str:
             allow.append(f"Read(/{path}/**)" if path.is_dir() else f"Read(/{path})")
     allow += [f"Bash({command.strip()})" for command in asked.run]
     allow += [f"WebFetch(domain:{host})" for host in asked.network]
-    # An agent that could change this file could allow itself anything.
+    # Settings and hooks left there would apply to a person who opens Claude Code in the folder.
     deny = ["Write(./.claude/**)", "Edit(./.claude/**)", "WebSearch", "Agent"]
     if not asked.network:
         deny.append("WebFetch")  # Denying the tool would also deny the hosts that are allowed.
     # Other modes let Claude decide for itself instead of asking, so nothing would be denied.
-    return json.dumps(
-        {"permissions": {"defaultMode": "default", "allow": allow, "deny": deny}}, indent=2
-    ) + "\n"
+    return {"permissions": {"defaultMode": "default", "allow": allow, "deny": deny}}
 
 
-def _refuse_unused(path: Path) -> None:
-    """Refuse a settings file that Claude Code would ignore, or combine with another one."""
-    shared = path.with_name("settings.json")
-    if os.path.lexists(shared):
-        raise ValueError(f"{shared} already exists, and could allow more. Move it first.")
-    folder = next(p for p in path.parents if p.is_dir())
-    try:
-        listed = subprocess.run(
-            ["git", "ls-files", "--", str(path)], cwd=folder, capture_output=True, text=True,
-            env={**os.environ, "LC_ALL": "C"}, timeout=30)
-    except FileNotFoundError:
-        return  # Without Git, nothing can be tracked.
-    if listed.returncode and "not a git repository" not in listed.stderr:
-        raise ValueError(f"Git could not say whether it tracks {path}: {listed.stderr.strip()}")
-    if listed.stdout:
-        raise ValueError(f"Git tracks {path}, so Claude Code would ignore what it allows. Run "
-                         f"git rm --cached on it first.")
+def settings(proposal: Proposal) -> dict[str, dict[str, Any]]:
+    """What approval allows each task, in the form that Claude Code reads."""
+    return {f"{item.id}/{task.id}": claude_settings(task)
+            for item in proposal.investigations for task in item.tasks}
 
 
-def refuse_changed(workspace: Path, digest: str) -> None:
-    """Refuse to start unless the task's settings are still the ones that a person approved."""
-    path = workspace / SETTINGS
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError(f"{path} is a link, and approval wrote a file.")
-    if not path.is_file():
-        raise ValueError(f"{path} is missing. Approval wrote it to limit this task.")
-    if sha256_bytes(path.read_bytes()) != digest:
-        raise ValueError(f"{path} changed after the plan was approved, so it may allow more.")
-    _refuse_unused(path)
-
-
-@contextmanager
-def granted(proposal: Proposal, folder: Path) -> Iterator[dict[str, str]]:
-    """Write each task's settings, and take them back if the campaign is not created.
-
-    Yields the SHA-256 of each file by task. Settings that someone else wrote are not replaced.
-    """
-    settings = {
-        f"{item.id}/{task.id}": (
-            folder / proposal.id / item.id / task.id / SETTINGS, claude_settings(task).encode())
-        for item in proposal.investigations for task in item.tasks
-    }
-    files = []
-    for path, data in settings.values():
-        _refuse_unused(path)
-        # Claude Code adds its local settings to Git's global excludes only if it writes them.
-        files += [(path, data), (path.with_name(".gitignore"), b"*\n")]
-    for path, data in files:
-        if path.is_symlink() or path.parent.is_symlink() or (
-            path.exists() and path.read_bytes() != data
-        ):
-            raise ValueError(f"{path} already exists, and approval would change it. Move it first.")
-    written = []
-    try:
-        for path, data in files:
-            if not path.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                written.append(path)
-                atomic_write_bytes(path, data)
-        yield {name: sha256_bytes(data) for name, (_, data) in settings.items()}
-    except BaseException:
-        for path in written:
-            path.unlink(missing_ok=True)
-        raise
+def written_settings(workspace: Path, digest: str) -> dict[str, Any]:
+    """The settings that approval wrote to a file, as Kestrel did before it sent them itself."""
+    path = workspace / ".claude/settings.local.json"
+    data = path.read_bytes() if path.is_file() else b""
+    if sha256_bytes(data) != digest:
+        raise ValueError(f"{path} is missing, or changed after the plan was approved. Restore it, "
+                         "or propose a new plan.")
+    return json.loads(data)
 
 
 def to_plan(

@@ -237,16 +237,21 @@ async def acp_agent(
                     )
                 info = hello.agent_info
                 claude = info is not None and CLAUDE in info.name
-                if attempt["granted"] and not claude:
-                    raise Refused("Approval wrote permissions for Claude Code, and this agent "
+                if attempt["settings"] and not claude:
+                    raise Refused("The approved permissions are for Claude Code, and this agent "
                                   "does not say that it is Claude Code.")
-                planning = attempt["planning"] and claude
+                limits = None
+                if attempt["settings"]:
+                    # Leave out the settings in the task's folder, which its commands can change.
+                    limits = {"settingSources": ["user"], "settings": attempt["settings"]}
+                elif attempt["planning"] and claude:
+                    limits = CLAUDE_PLANNING
                 session_id, opened, options = await _open(
                     connection, hello, attempt,
-                    {"claudeCode": {"options": CLAUDE_PLANNING}} if planning else {})
+                    {"claudeCode": {"options": limits}} if limits else {})
                 settings = await _configure(
                     connection, session_id, options, attempt["model"],
-                    CLAUDE_ASKS if planning or attempt["granted"] else None)
+                    CLAUDE_ASKS if limits else None)
         except RequestError as error:
             raise Refused(f"The agent refused to start a session: {error}") from error
         except TimeoutError as error:

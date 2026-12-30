@@ -30,7 +30,7 @@ export interface Campaign {
   id: string; objective: string; paused: boolean; running: boolean; agents: string[];
   limits: { max_usd: number | null; max_attempts: number | null; attempt_seconds: number; max_parallel: number };
   charged_usd: number; attempts_without_cost: number;
-  proposal: { question: string; folder: string; decision: Decision | null; versions: Version[]; /** Whether approval writes the permissions, which depends on the agent. */ grants: boolean } | null;
+  proposal: { question: string; folder: string; decision: Decision | null; versions: Version[]; /** Whether approval gives the permissions, which depends on the agent. */ grants: boolean } | null;
   tasks: Task[]; investigations: Investigation[]; launches: Launch[]; events: Event[];
 }
 export interface Overview {

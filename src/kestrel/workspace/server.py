@@ -214,7 +214,7 @@ class Workspace:
 
     @staticmethod
     def _grants(store: Store, name: str) -> bool:
-        """Whether Kestrel knows how to write permissions for the agent that planned."""
+        """Whether Kestrel can give permissions to the agent that planned."""
         names = [e["data"].get("agent_name") for e in store.events(name) if e["kind"] == "session"]
         return bool(names) and proposal.CLAUDE in (names[-1] or "")
 
@@ -397,10 +397,8 @@ class Workspace:
         approves = {"campaign": action.campaign, "by": action.by,
                     "reply_sha256": action.reply_sha256}
         if self._grants(store, action.campaign):
-            with proposal.granted(found, folder) as files:
-                store.create(plan, approves={**approves, "granted": files})
-        else:
-            store.create(plan, approves=approves)
+            approves["settings"] = proposal.settings(found)
+        store.create(plan, approves=approves)
         return plan.id
 
     @staticmethod
