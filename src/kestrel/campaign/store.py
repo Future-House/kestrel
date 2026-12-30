@@ -24,6 +24,7 @@ from typing import Any
 from kestrel.api.files import atomic_write_bytes, sha256_bytes
 from kestrel.campaign.gate import Checked, Gate, load_gate, run_gate, summarize
 from kestrel.campaign.plan import AgentSpec, Limits, Plan
+from kestrel.campaign.proposal import refuse_changed
 from kestrel.models.handoff import HandoffManifest, HandoffOutput
 
 _SCHEMA = """
@@ -560,6 +561,7 @@ class Store:
                         f"Reserving ${task['reserve_usd']:.2f} would exceed the "
                         f"${limits.max_usd:.2f} limit, with ${charged:.2f} already charged."
                     )
+            granted = self._refuse_changed(db, task)
             outputs = json.loads(task["outputs"])
             old = [n for n in outputs if os.path.lexists(workspace / n)] if not resume else []
             if old and not (retry and set_aside):
@@ -593,11 +595,29 @@ class Store:
             return {
                 "id": identity, "campaign_id": campaign["id"], "task_id": task_id, "agent": agent,
                 "prompt": prompt, "model": task["model"], "planning": proposal is not None,
+                "granted": granted,
                 "workspace": str(workspace), "outputs": outputs,
                 "inputs": inputs, "reserve_usd": task["reserve_usd"],
                 "seconds": limits.attempt_seconds,
                 "resume_session": last["session_id"] if resume else None,
             }
+
+    @staticmethod
+    def _refuse_changed(db: sqlite3.Connection, task: sqlite3.Row) -> bool:
+        """Whether approval wrote this task's permissions. Refuses if they are not the same now."""
+        created = db.execute(
+            "SELECT data FROM events WHERE campaign_id = ? AND kind = 'created'",
+            (task["campaign_id"],),
+        ).fetchone()
+        granted = json.loads(created["data"]).get("approves", {}).get("granted", {})
+        digest = granted.get(task["id"].partition("/")[2])
+        if digest is None:
+            return False
+        try:
+            refuse_changed(Path(task["workspace"]), digest)
+        except ValueError as error:
+            raise Refused(str(error)) from error
+        return True
 
     def _inputs(self, db: sqlite3.Connection, task: str) -> dict[str, str]:
         inputs: dict[str, str] = {}
@@ -646,6 +666,8 @@ class Store:
     def sending(self, attempt: Mapping[str, Any]) -> None:
         """Commit the intent to send. After this, an interruption leaves the outcome unknown."""
         with self.transaction() as db:
+            # Again, because another task's command could have changed them since the start.
+            self._refuse_changed(db, self._one(db, "tasks", attempt["task_id"]))
             at = self._event(db, attempt["campaign_id"], attempt["id"], "running")
             changed = db.execute(
                 "UPDATE attempts SET state = 'running', sent_at = ? WHERE id = ?"

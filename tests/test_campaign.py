@@ -688,7 +688,7 @@ def test_a_task_uses_the_model_that_its_plan_names(lab):
     sessions = [e["data"] for e in lab.events("session")]
     assert [s["model"] for s in sessions] == ["small", "default", "small"]
     assert [m["value"] for m in sessions[0]["models"]] == ["default", "large", "small"]
-    assert sessions[0]["permission_mode"] == "ask"
+    assert sessions[0]["permission_mode"] == "auto"  # Its own, because no plan promised denials.
 
 
 @pytest.mark.parametrize("features, model, reason", [

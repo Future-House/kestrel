@@ -1,7 +1,8 @@
 """Let an agent propose a campaign that a person then approves, revises or rejects.
 
 Planning is itself a campaign with one task, so it has the same limits, record and recovery as
-other work. The agent answers in text and needs no permission to write. It cannot choose agents,
+other work. The agent answers in text and needs no permission to write, and Kestrel starts Claude
+Code without the tools that could. It cannot choose agents,
 variables or workspaces: Kestrel fills those in. It asks for what each task must read, run and
 contact, and only a person's approval allows that.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -187,33 +189,66 @@ def claude_settings(task: ProposedTask) -> str:
     ) + "\n"
 
 
+def _refuse_unused(path: Path) -> None:
+    """Refuse a settings file that Claude Code would ignore, or combine with another one."""
+    shared = path.with_name("settings.json")
+    if os.path.lexists(shared):
+        raise ValueError(f"{shared} already exists, and could allow more. Move it first.")
+    folder = next(p for p in path.parents if p.is_dir())
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "--", str(path)], cwd=folder, capture_output=True, text=True,
+            env={**os.environ, "LC_ALL": "C"}, timeout=30)
+    except FileNotFoundError:
+        return  # Without Git, nothing can be tracked.
+    if listed.returncode and "not a git repository" not in listed.stderr:
+        raise ValueError(f"Git could not say whether it tracks {path}: {listed.stderr.strip()}")
+    if listed.stdout:
+        raise ValueError(f"Git tracks {path}, so Claude Code would ignore what it allows. Run "
+                         f"git rm --cached on it first.")
+
+
+def refuse_changed(workspace: Path, digest: str) -> None:
+    """Refuse to start unless the task's settings are still the ones that a person approved."""
+    path = workspace / SETTINGS
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError(f"{path} is a link, and approval wrote a file.")
+    if not path.is_file():
+        raise ValueError(f"{path} is missing. Approval wrote it to limit this task.")
+    if sha256_bytes(path.read_bytes()) != digest:
+        raise ValueError(f"{path} changed after the plan was approved, so it may allow more.")
+    _refuse_unused(path)
+
+
 @contextmanager
 def granted(proposal: Proposal, folder: Path) -> Iterator[dict[str, str]]:
     """Write each task's settings, and take them back if the campaign is not created.
 
     Yields the SHA-256 of each file by task. Settings that someone else wrote are not replaced.
     """
-    files = {
+    settings = {
         f"{item.id}/{task.id}": (
             folder / proposal.id / item.id / task.id / SETTINGS, claude_settings(task).encode())
         for item in proposal.investigations for task in item.tasks
     }
-    for path, data in files.values():
-        shared = path.with_name("settings.json")
-        if os.path.lexists(shared):
-            raise ValueError(f"{shared} already exists, and could allow more. Move it first.")
+    files = []
+    for path, data in settings.values():
+        _refuse_unused(path)
+        # Claude Code adds its local settings to Git's global excludes only if it writes them.
+        files += [(path, data), (path.with_name(".gitignore"), b"*\n")]
+    for path, data in files:
         if path.is_symlink() or path.parent.is_symlink() or (
             path.exists() and path.read_bytes() != data
         ):
             raise ValueError(f"{path} already exists, and approval would change it. Move it first.")
     written = []
     try:
-        for path, data in files.values():
+        for path, data in files:
             if not path.exists():
                 path.parent.mkdir(parents=True, exist_ok=True)
                 written.append(path)
                 atomic_write_bytes(path, data)
-        yield {name: sha256_bytes(data) for name, (_, data) in files.items()}
+        yield {name: sha256_bytes(data) for name, (_, data) in settings.items()}
     except BaseException:
         for path in written:
             path.unlink(missing_ok=True)

@@ -1,5 +1,6 @@
 """The local workspace service, over real campaign stores and scripted agents."""
 
+import asyncio
 import hashlib
 import http.client
 import json
@@ -16,6 +17,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from kestrel.campaign.acp import acp_agent
+from kestrel.campaign.controller import run_task
+from kestrel.campaign.store import Refused, Store
 from kestrel.cli import app
 from kestrel.workspace.server import Server, Workspace
 from tests.test_campaign import AGENT, BAD, GOOD, NEXT, Lab, draft, gated
@@ -331,6 +335,143 @@ def test_a_plan_chooses_among_the_models_that_the_agent_offers(lab, client):
     client.act("run", campaign="p")
     view = client.until(lambda v: v["tasks"][0]["status"] == "succeeded", name="p")
     assert view["tasks"][0]["model"] == "small" and lab.lines("set") == ["set m small"]
+
+
+def approved(lab, client, *features):
+    """Approve a plan of one task, p/a/t, that says hi. Returns its settings file."""
+    (lab.root / "work").mkdir(exist_ok=True)
+    lab.root = lab.root / "work"
+    name = propose(lab, client, plan_with(), "claude", "models", *features)
+    version = settled(client, name)["proposal"]["versions"][-1]
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    return lab.root / "p/a/t/.claude/settings.local.json"
+
+
+def test_claude_code_plans_without_tools_that_act(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, "say Which assay?", "claude", "models", "resume")
+    settled(client, name)
+    client.act("revise", campaign=name, message="say more")
+    settled(client, name, 2)
+    given = [json.loads(line.partition(" ")[2]) for line in lab.lines("options")]
+    assert [g["options"]["tools"] for g in given] == [["Read", "Glob", "Grep"]] * 2
+    assert all(g["options"]["strictMcpConfig"] for g in given)  # Nor may connected services act.
+    assert lab.lines("set") == ["set p default"] * 2
+    sessions = [e["data"] for e in lab.store.events(name) if e["kind"] == "session"]
+    assert [s["permission_mode"] for s in sessions] == ["default"] * 2
+    assert list(lab.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("feature", ["no-default", "keeps-mode"])
+def test_planning_costs_nothing_if_claude_code_would_not_ask(lab, client, feature):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, "write a.txt x", "claude", "models", feature)
+    attempt = settled(client, name)["tasks"][0]["attempts"][0]
+    assert attempt["state"] == "failed" and "ask before it acts" in attempt["explanation"]
+    assert lab.lines("prompt") == [] and list(lab.root.iterdir()) == []
+
+
+def test_an_approved_task_starts_only_in_a_mode_that_asks(lab, client):
+    approved(lab, client)
+    before = len(lab.lines("set"))
+    assert asyncio.run(run_task(lab.store, "p/a/t", acp_agent))[1] == "succeeded"
+    assert lab.lines("set")[before:] == ["set p default"]
+    # Only planning loses the tools that act.
+    assert lab.lines("options")[-1] == "options null"
+
+
+def test_an_approved_task_does_not_start_if_claude_code_keeps_its_mode(lab, client):
+    approved(lab, client)
+    with lab.store.transaction() as db:  # The agent as it would be after its settings changed.
+        spec = json.loads(db.execute("SELECT agents FROM campaigns WHERE id = 'p'").fetchone()[0])
+        spec["agent"]["command"].append("keeps-mode")
+        db.execute("UPDATE campaigns SET agents = ? WHERE id = 'p'", (json.dumps(spec),))
+    before = len(lab.lines("prompt"))
+    _, state, reason = asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    assert state == "failed" and "ask before it acts" in reason
+    assert len(lab.lines("prompt")) == before
+
+
+def test_settings_changed_after_approval_stop_the_next_attempt(lab, client):
+    settings = approved(lab, client)
+    written = settings.read_bytes()
+    prompts = len(lab.lines("prompt"))
+
+    def refused(reason):
+        with pytest.raises(Refused, match=reason):
+            asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+        assert lab.store.snapshot("p")["tasks"][0]["attempts"] == []
+
+    settings.write_bytes(written.replace(b'"allow": [', b'"allow": ["Bash", '))
+    refused("changed after")
+    settings.unlink()
+    refused("is missing")
+    copy = lab.root / "copy.json"
+    copy.write_bytes(written)
+    settings.symlink_to(copy)
+    refused("is a link")
+    settings.unlink()
+    settings.write_bytes(written)
+    shared = settings.with_name("settings.json")
+    shared.write_text("{}")
+    refused("could allow more")
+    shared.unlink()
+    assert len(lab.lines("prompt")) == prompts
+    assert asyncio.run(run_task(lab.store, "p/a/t", acp_agent))[1] == "succeeded"
+
+
+def test_settings_changed_while_the_agent_starts_stop_the_prompt(lab, client, monkeypatch):
+    settings = approved(lab, client)
+    record = Store.session
+
+    def rewrite(self, *args, **kwargs):
+        record(self, *args, **kwargs)
+        settings.write_text("{}")
+
+    monkeypatch.setattr(Store, "session", rewrite)
+    prompts = len(lab.lines("prompt"))
+    _, state, reason = asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    assert state == "failed" and "changed after" in reason
+    assert len(lab.lines("prompt")) == prompts
+
+
+def git(folder, *arguments):
+    """Run Git without the excludes of whoever runs the tests, which may name these settings."""
+    return subprocess.run(["git", "-C", str(folder), "-c", "core.excludesFile=/dev/null",
+                           *arguments], check=True, text=True, capture_output=True).stdout
+
+
+def test_git_does_not_see_the_settings_and_tracking_them_stops_the_task(lab, client):
+    (lab.root / "work").mkdir()
+    git(lab.root / "work", "init", "-q")
+    settings = approved(lab, client)
+    git(lab.root, "add", "-A")
+    assert git(lab.root, "status", "--porcelain") == ""
+    assert not (lab.root / ".gitignore").exists()
+    git(lab.root, "add", "-f", str(settings))
+    with pytest.raises(Refused, match="Git tracks"):
+        asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    git(lab.root, "rm", "-q", "--cached", str(settings))
+    assert asyncio.run(run_task(lab.store, "p/a/t", acp_agent))[1] == "succeeded"
+
+
+def test_a_plan_cannot_be_approved_over_settings_that_git_tracks(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    git(lab.root, "init", "-q")
+    own = lab.root / "p/a/t/.claude/settings.local.json"
+    own.parent.mkdir(parents=True)
+    own.write_text("{}")
+    git(lab.root, "add", "-A")
+    own.unlink()  # Git still tracks the name.
+    name = propose(lab, client, plan_with(), "claude")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    answer = client.act("approve", 409, campaign=name, by="R",
+                        reply_sha256=version["reply_sha256"])
+    assert "Git tracks" in answer["error"]
+    assert not own.exists() and "p" not in lab.store.campaigns()
 
 
 @pytest.mark.parametrize("asked", [

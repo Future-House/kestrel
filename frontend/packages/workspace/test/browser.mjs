@@ -263,7 +263,7 @@ try {
   await page.click("fit");
   await page.click("Details");
   await page.shows("Small 1");
-  assert.match(await page.text(), /Permission mode\s+ask/);
+  assert.match(await page.text(), /Permission mode\s+default/);
   say("approving a plan wrote its permissions, and not before");
   say("an agent's plan was revised twice, approved and run, and another was rejected");
 
