@@ -100,8 +100,10 @@ own folder, including any package or program folder in the home folder that a co
 "run" lists each exact command, written as the task must type it, without wildcards, \
 shell operators or closing punctuation. "network" lists host names. A task may always read and \
 write in its own folder. \
-Tell each task in its prompt to use exactly these commands, and name the packages that must \
-already be installed. If you are not sure that they are, tell it to handle a missing one. \
+Tell each task in its prompt to use exactly these commands. Put each command on a line of its \
+own there, with nothing else on the line, so that no punctuation looks like part of it. Name the \
+packages that must already be installed. If you are not sure that one is, tell the task what to do \
+without it, and list in "outputs" only files that the task can create either way. \
 Ask for as little as the task needs. A task may \
 have "check", the path of an existing Kestrel verification project in the current folder. Do not \
 invent one. If the scientist asks for changes, answer with the whole new plan."""
