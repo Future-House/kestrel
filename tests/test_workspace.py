@@ -311,6 +311,30 @@ def test_approval_allows_only_what_the_plan_lists(lab, client):
         "Write(./.claude/**)", "Edit(./.claude/**)", "WebSearch", "Agent"}
 
 
+def test_a_task_is_told_the_exact_commands_that_were_approved(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, plan_with(run=["/bin/sh a.sh .", "/bin/sh b.sh"]), "claude")
+    version = settled(client, name)["proposal"]["versions"][-1]
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+    with lab.store.transaction() as db:
+        db.execute("UPDATE tasks SET prompt = 'error no' WHERE id = 'p/a/t'")
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent, retry=True, message="say again"))
+    sent = [e["data"]["prompt"] for e in lab.store.events("p") if e["kind"] == "starting"]
+    assert len(sent) == 2 and sent[1].startswith("error no\n\nsay again\n")
+    for prompt in sent:
+        assert "\n/bin/sh a.sh .\n/bin/sh b.sh\n" in prompt
+        assert "not a decision by the scientist" in prompt
+
+
+def test_a_task_without_commands_is_told_so(lab, client):
+    approved(lab, client)
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    prompt = next(e["data"]["prompt"] for e in lab.store.events("p") if e["kind"] == "starting")
+    assert "approved no commands" in prompt
+
+
 def limits(run, work, store):
     task = ProposedTask(id="t", prompt="x", reserve_usd=1, permissions=Permissions(run=[run]))
     return sandbox(task, work, (work.parent, store))

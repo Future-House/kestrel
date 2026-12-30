@@ -97,10 +97,12 @@ it depends on. max_usd limits the campaign, and reserve_usd is held for each att
 scientist allows in advance whatever a task needs, because every permission request during a task \
 is denied. So give each task "permissions". "read" lists full paths of existing files outside its \
 own folder, including any package or program folder in the home folder that a command needs. \
-"run" lists each exact command, written as the task must type it, without wildcards or \
-shell operators. "network" lists host names. A task may always read and write in its own folder. \
+"run" lists each exact command, written as the task must type it, without wildcards, \
+shell operators or closing punctuation. "network" lists host names. A task may always read and \
+write in its own folder. \
 Tell each task in its prompt to use exactly these commands, and name the packages that must \
-already be installed. Ask for as little as the task needs. A task may \
+already be installed. If you are not sure that they are, tell it to handle a missing one. \
+Ask for as little as the task needs. A task may \
 have "check", the path of an existing Kestrel verification project in the current folder. Do not \
 invent one. If the scientist asks for changes, answer with the whole new plan."""
 
@@ -253,6 +255,22 @@ def settings(proposal: Proposal, folder: Path, store: Path) -> dict[str, dict[st
     tasks = [task for item in proposal.investigations for task in item.tasks]
     return {name: claude_settings(task, limits[name])
             for name, task in zip(limits, tasks, strict=True)}
+
+
+def permissions_note(settings: dict[str, Any]) -> str:
+    """Tell a task which commands were approved, because one that differs at all is refused."""
+    rules = settings["permissions"]["allow"]
+    commands = [rule[len("Bash("):-1] for rule in rules if rule.startswith("Bash(")]
+    if commands:
+        note = ("The scientist approved only these commands. Type each one exactly as its line "
+                "shows, including any final dot, one per call and with nothing added:\n"
+                + "\n".join(commands))
+    else:
+        note = "The scientist approved no commands."
+    return (f"\n\n{note}\nKestrel refuses other commands by itself, except simple ones that "
+            "only read, such as ls. A refusal is not a decision by the scientist about your work, "
+            "so continue with what is allowed. Use your file tools to read and write files, and "
+            "test for packages inside an approved script.")
 
 
 def written_settings(workspace: Path, digest: str) -> dict[str, Any]:
