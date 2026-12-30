@@ -44,6 +44,7 @@ class ProposedTask(StrictModel):
     prompt: str = Field(min_length=1)
     depends_on: list[Name] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
+    optional_outputs: list[str] = Field(default_factory=list)  # The task succeeds without them.
     check: str | None = None
     model: str | None = Field(default=None, min_length=1)  # None means the agent's default.
     permissions: Permissions | None = None  # None means that the agent did not say.
@@ -86,14 +87,18 @@ Explain the plan briefly in plain words, then end with one fenced json block:
  "questions": ["What the scientist should confirm"], "max_usd": 5, "max_parallel": 2,
  "investigations": [{{"id": "short-name", "objective": "What it tests", "tasks": [
   {{"id": "short-name", "prompt": "Full instructions", "depends_on": [], "outputs": ["file.csv"],
+   "optional_outputs": [],
    "permissions": {{"read": ["/full/path/data.csv"], "run": ["/full/path/python analysis.py"],
     "network": []}},
    "model": "a model value", "reserve_usd": 1}}]}}]}}
 ```
 
 Names use letters, digits, dots, dashes and underscores. depends_on names earlier tasks of the \
-same investigation. outputs are files the task must create; a task never reuses a name from a task \
-it depends on. max_usd limits the campaign, and reserve_usd is held for each attempt. The \
+same investigation. "outputs" are files that the task must create, and it fails without them. \
+"optional_outputs" are files that it may be unable to create, and it succeeds without them. List \
+every file that the scientist asked for in one of the two. For each optional one, say in \
+"questions" that it may be missing, and why. A task never reuses a name from a task it depends on. \
+max_usd limits the campaign, and reserve_usd is held for each attempt. The \
 scientist allows in advance whatever a task needs, because every permission request during a task \
 is denied. So give each task "permissions". "read" lists full paths of existing files outside its \
 own folder, including any package or program folder in the home folder that a command needs. \
@@ -103,7 +108,7 @@ write in its own folder. \
 Tell each task in its prompt to use exactly these commands. Put each command on a line of its \
 own there, with nothing else on the line, so that no punctuation looks like part of it. Name the \
 packages that must already be installed. If you are not sure that one is, tell the task what to do \
-without it, and list in "outputs" only files that the task can create either way. \
+without it, and move each file that needs it from "outputs" to "optional_outputs". \
 Ask for as little as the task needs. A task may \
 have "check", the path of an existing Kestrel verification project in the current folder. Do not \
 invent one. If the scientist asks for changes, answer with the whole new plan."""
@@ -320,13 +325,12 @@ def to_plan(
         "investigations": investigations,
     })
     for item in plan.investigations:
-        outputs = {task.id: set(task.outputs) for task in item.tasks}
+        tasks = {task.id: task for task in item.tasks}
         for task in item.tasks:
             if task.reserve_usd > proposal.max_usd:
                 raise ValueError(f"Task {task.id} reserves more than the campaign's limit.")
             if task.check is not None:  # Nothing is archived until the campaign is created.
-                produced = outputs[task.id].union(*(outputs[n] for n in task.depends_on))
-                load_gate(task, produced, lambda _: "")
+                load_gate(task, [tasks[name] for name in task.depends_on], lambda _: "")
     return plan
 
 

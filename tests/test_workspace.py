@@ -244,6 +244,10 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
                         name="second")
     denied = [e["data"]["title"] for e in view["events"] if e["kind"] == "permission_denied"]
     assert denied == ["Read /data/rows.csv"] * 2
+    assert report["optional_outputs"] == ["figure.png"] and fit["optional_outputs"] == []
+    said = {t["id"]: t["attempts"][0]["explanation"] for t in view["tasks"]}
+    assert said["second/direct/report"] == "Missing: figure.png."
+    assert client.get("/api/files?task=second/direct/report") == {"figure.png": None}
     # Kestrel cannot set permissions for this agent, so it sends none.
     assert "settings" not in view["events"][0]["data"]["approves"]
     assert set(lab.lines("options")) == {"options null"}

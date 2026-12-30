@@ -41,6 +41,10 @@ class TaskSpec(StrictModel):
     outputs: list[str] = Field(
         default_factory=list, description="Files the attempt must create in its workspace."
     )
+    optional_outputs: list[str] = Field(
+        default_factory=list,
+        description="Files that the attempt may be unable to create. It succeeds without them.",
+    )
     check: str | None = Field(
         default=None,
         description="Verification project for the outputs, relative to the plan file.",
@@ -59,11 +63,12 @@ class TaskSpec(StrictModel):
 
     @model_validator(mode="after")
     def _outputs(self) -> TaskSpec:
-        for name in self.outputs:
+        names = [*self.outputs, *self.optional_outputs]
+        for name in names:
             path = artifact_path(name)
             if path is None or path.as_posix() != name:
                 raise ValueError(f"Output {name!r} must be a relative path inside the workspace.")
-        if len(set(self.outputs)) != len(self.outputs):
+        if len(set(names)) != len(names):
             raise ValueError(f"Task {self.id} declares an output twice.")
         if self.check is None and "on_failed_check" in self.model_fields_set:
             raise ValueError(f"Task {self.id} sets on_failed_check without a check.")
@@ -86,13 +91,14 @@ class InvestigationSpec(StrictModel):
                     f"Task {task.id} depends on {', '.join(sorted(missing))}, "
                     "which must be declared earlier."
                 )
+            names = {*task.outputs, *task.optional_outputs}
             for name in task.depends_on:
-                if shared := seen[name] & set(task.outputs):
+                if shared := seen[name] & names:
                     raise ValueError(
                         f"Task {task.id} would overwrite {', '.join(sorted(shared))} from "
                         f"{name}. Give the new version its own name."
                     )
-            seen[task.id] = set(task.outputs)
+            seen[task.id] = names
         return self
 
 

@@ -282,7 +282,7 @@ class Workspace:
     def files(self, name: str) -> dict[str, str | None]:
         """The hash that each declared output has in the workspace now, or null if it is gone."""
         task, found = self._task(name), {}
-        for output in task["outputs"]:
+        for output in (*task["outputs"], *task["optional_outputs"]):
             try:
                 found[output] = Store._file_hash(Path(task["workspace"]), output)
             except (OSError, ValueError):

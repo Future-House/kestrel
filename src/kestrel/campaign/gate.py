@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,12 +34,16 @@ def _evidence(project: Project) -> set[str]:
     }
 
 
-def load_gate(task: TaskSpec, produced: set[str], archive: Callable[[Path], str]) -> Gate:
+def load_gate(
+    task: TaskSpec, needs: Sequence[TaskSpec], archive: Callable[[Path], str]
+) -> Gate:
     """Read a task's project and archive the reference files beside it.
 
-    ``produced`` names the task's inputs and outputs, which take precedence over a file with the
+    The task's outputs and those of the tasks it ``needs`` take precedence over a file with the
     same name beside the project.
     """
+    produced = {name for item in (task, *needs) for name in item.outputs}
+    optional = {name for item in (task, *needs) for name in item.optional_outputs}
     manifest = Path(task.check)
     project = Project.model_validate_json(manifest.read_bytes())
     if unknown := {item.verifier for item in project.protocol.requirements} - BUILTINS.keys():
@@ -51,6 +55,11 @@ def load_gate(task: TaskSpec, produced: set[str], archive: Callable[[Path], str]
     ):
         raise ValueError(f"{manifest} applies no required check, so it could never fail.")
     evidence = _evidence(project)
+    if uncertain := evidence & optional - produced:
+        raise ValueError(
+            f"{manifest} reads {', '.join(sorted(uncertain))}, which may be missing. A check of "
+            f"task {task.id} can read only files that the plan requires."
+        )
     if not evidence & set(task.outputs):
         raise ValueError(f"{manifest} reads none of the outputs of task {task.id}.")
     references = {}

@@ -10,6 +10,12 @@ export const active = (status: Status) => status === "starting" || status === "r
 export const usd = (n: number) => (n > 0 && n < 0.01 ? "under $0.01" : `$${n.toFixed(2)}`);
 export const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** The optional files that the last attempt ended without. None are missing before it delivers its files. */
+export function missing(task: Task): string[] {
+  const made = last(task)?.handoff?.outputs.map((o) => o.name);
+  return made ? task.optional_outputs.filter((name) => !made.includes(name)) : [];
+}
+
 /** What happened to the work. It says nothing about the science. `all` holds the campaign's tasks. */
 export function statusOf(task: Task, all: Task[]): { text: string; tone: Tone } {
   switch (task.status) {
@@ -17,7 +23,7 @@ export function statusOf(task: Task, all: Task[]): { text: string; tone: Tone } 
     case "blocked": return { text: `Waiting for ${all.filter((t) => task.needs.includes(t.id) && t.status !== "succeeded").map((t) => short(t.id)).join(", ")}`, tone: "plain" };
     case "starting": return { text: "Starting", tone: "blue" };
     case "running": return { text: last(task)?.cancel_requested ? "Stopping" : "Running", tone: "blue" };
-    case "succeeded": return { text: "Finished", tone: "plain" };
+    case "succeeded": { const n = missing(task).length; return n ? { text: `Finished, ${count(n, "file")} missing`, tone: "violet" } : { text: "Finished", tone: "plain" }; }
     case "held": return { text: "Finished, held by a check", tone: "red" };
     case "failed": return { text: "Failed", tone: "red" };
     case "cancelled": return { text: "Cancelled", tone: "plain" };
@@ -81,7 +87,7 @@ export function proposed(c: Campaign, plan: Plan, models: Model[] = [], usual: s
   const at = (item: string, task?: string) => [plan.id, item, ...(task ? [task] : [])].join("/");
   return { ...c, id: plan.id, objective: plan.objective, events: [], launches: [],
     investigations: plan.investigations.map((i) => ({ id: at(i.id), objective: i.objective, abandoned: null })),
-    tasks: plan.investigations.flatMap((i) => i.tasks.map((t): Task => ({ id: at(i.id, t.id), investigation: at(i.id), status: "proposed", prompt: t.prompt, agent: "agent", model: t.model && modelName(t.model, models, usual), workspace: "", outputs: t.outputs, needs: t.depends_on.map((n) => at(i.id, n)), reserve_usd: t.reserve_usd, gate: null, retryable: false, attempts: [] }))) };
+    tasks: plan.investigations.flatMap((i) => i.tasks.map((t): Task => ({ id: at(i.id, t.id), investigation: at(i.id), status: "proposed", prompt: t.prompt, agent: "agent", model: t.model && modelName(t.model, models, usual), workspace: "", outputs: t.outputs, optional_outputs: t.optional_outputs, needs: t.depends_on.map((n) => at(i.id, n)), reserve_usd: t.reserve_usd, gate: null, retryable: false, attempts: [] }))) };
 }
 
 /** The model in the agent's words. `usual` is what the agent uses when none is chosen. */
@@ -90,9 +96,15 @@ export function modelName(chosen: string | null, models: Model[], usual: string 
   return chosen ? say(chosen) : `Not chosen. ${usual ? `The agent would use: ${say(usual)}` : "The agent decides"}`;
 }
 
+/** Every file that a plan declares, with the task that writes it. */
+export function filesOf(plan: Plan): [string, string][] {
+  const say = (key: "outputs" | "optional_outputs") => plan.investigations.flatMap((i) => i.tasks.flatMap((t) => t[key].map((name) => `${name} from ${i.id}/${t.id}`))).join("\n") || "None";
+  return [["Required", say("outputs")], ["May be missing", say("optional_outputs")]];
+}
+
 /** What a proposed task needs besides reading and writing in its own folder. Writing its outputs follows from the plan; the rest is the planning agent's word. */
 export function permissionsOf(task: Plan["investigations"][number]["tasks"][number]): [string, string][] {
-  const { outputs, permissions: p } = task, rows: [string, string[]][] = [["Read", p?.read ?? []], ["Run exactly", p?.run ?? []], ["Contact", p?.network ?? []], ["Write", outputs]];
+  const { outputs, optional_outputs, permissions: p } = task, rows: [string, string[]][] = [["Read", p?.read ?? []], ["Run exactly", p?.run ?? []], ["Contact", p?.network ?? []], ["Write", outputs], ["May be missing", optional_outputs]];
   return [...(p ? [] : [["Not stated", "The agent did not say what this task reads, runs or contacts"] as [string, string]]), ...rows.filter(([, list]) => list.length).map(([k, list]): [string, string] => [k, list.join(k === "Run exactly" ? "\n" : ", ")])];
 }
 
