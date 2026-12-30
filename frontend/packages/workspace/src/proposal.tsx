@@ -28,7 +28,7 @@ export function Ask({ agents, act, done, byHand, close }: { agents: Overview["ag
     </div> : <p className="text-sm wrap-anywhere">Planned by <code className="font-mono text-xs">{command}</code>, for up to {usd(Number(limit))}. <Link onClick={() => setMore(true)}>Change</Link></p>}
     <div className="flex flex-wrap items-center gap-2"><Link className="flex-1" onClick={byHand}>Write the plan yourself</Link><Button type="button" size="sm" variant="ghost" onClick={close}>Cancel</Button>
       <Do variant="brand" act={send} disabled={!question.trim() || !folder.trim() || !command.trim() || !(Number(limit) > 0)}>Propose a plan</Do></div>
-    <p className="text-muted-foreground text-xs">This starts one agent, which can spend money. No research task starts until you approve a plan and run it.</p>
+    <p className="text-muted-foreground text-xs">This starts one agent, which can spend money. No research task starts until you approve a plan and run it. Claude Code can only read while it plans. Any other agent follows its own settings.</p>
   </div></Dialog>;
 }
 
@@ -48,7 +48,7 @@ export function ProposalPanel({ shell, version, versions, pick, selected, open }
         {plan.questions.length > 0 && <Section title="Please confirm"><ul className="ml-4 list-disc text-sm">{plan.questions.map((q) => <li key={q}>{q}</li>)}</ul></Section>}
         <Facts rows={[["Limit", usd(plan.max_usd)], ["At once", `Up to ${plan.max_parallel}`], ["Folder", `${folder}/${plan.id}`]]} /></section>}
     {plan && !decision && <Section title={grants ? "Approval allows" : "Permissions to allow first"}>
-      <p className="text-sm">{grants ? "Approving writes these permissions into each task's Claude Code settings, and lets each task read and write in its own folder. Everything else that asks is denied, unless your own Claude Code settings allow it." : "Kestrel cannot set permissions for this agent, and denies every request while a task runs. Allow these in the agent's own settings before you run the campaign."}</p>
+      <p className="text-sm">{grants ? "Approving gives each task these permissions in Claude Code, and lets it read and write in its own folder. Everything else that asks is denied, unless your own Claude Code settings allow it." : "Kestrel cannot set permissions for this agent, and denies every request while a task runs. Allow these in the agent's own settings before you run the campaign. Those settings also decided what it could do while it planned."}</p>
       {grants && plan.investigations.some((i) => i.tasks.some((t) => t.permissions?.run.length)) && <p className="text-signal-violet text-sm">A command listed here can do anything that your account can, including using the network. Only the command is limited, not what it does.</p>}
       {plan.investigations.flatMap((i) => i.tasks.map((t) => <div key={`${i.id}/${t.id}`} className="border-b pb-2"><Link onClick={() => select(`${plan.id}/${i.id}/${t.id}`)}>{t.id}</Link><Facts rows={[["Model", modelName(t.model, version!.models, version!.model)], ["Reserves", usd(t.reserve_usd)], ...(permissionsOf(t).length ? permissionsOf(t) : [["Nothing", "It only answers in text"] as [string, string]])]} /></div>))}
       <p className="text-muted-foreground text-xs">The planning agent wrote this list, and it can be incomplete.</p>

@@ -1,5 +1,6 @@
 """The local workspace service, over real campaign stores and scripted agents."""
 
+import asyncio
 import hashlib
 import http.client
 import json
@@ -16,6 +17,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from kestrel.campaign.acp import acp_agent
+from kestrel.campaign.controller import run_task
+from kestrel.campaign.store import Refused
 from kestrel.cli import app
 from kestrel.workspace.server import Server, Workspace
 from tests.test_campaign import AGENT, BAD, GOOD, NEXT, Lab, draft, gated
@@ -239,8 +243,9 @@ def test_an_agent_proposes_and_a_person_revises_and_approves(lab, client, featur
                         name="second")
     denied = [e["data"]["title"] for e in view["events"] if e["kind"] == "permission_denied"]
     assert denied == ["Read /data/rows.csv"] * 2
-    # Kestrel cannot write settings for this agent.
-    assert not list(lab.root.rglob("settings*.json"))
+    # Kestrel cannot set permissions for this agent, so it sends none.
+    assert "settings" not in view["events"][0]["data"]["approves"]
+    assert set(lab.lines("options")) == {"options null"}
     lab.root = home
 
 
@@ -270,7 +275,7 @@ def plan_with(**permissions):
     return "propose p " + json.dumps({"investigations": items})
 
 
-def test_approval_writes_only_what_the_plan_lists(lab, client):
+def test_approval_allows_only_what_the_plan_lists(lab, client):
     work = lab.root / "work"
     (work / "data").mkdir(parents=True)
     rows = work / "rows.csv"
@@ -281,11 +286,11 @@ def test_approval_writes_only_what_the_plan_lists(lab, client):
         network=["example.org"]), "claude")
     view = settled(client, name)["proposal"]
     assert view["grants"] is True and view["versions"][-1]["problem"] is None
-    settings = work / "p/a/t/.claude/settings.local.json"
-    assert not settings.exists()  # Proposing allows nothing.
     client.act("approve", campaign=name, by="R",
                reply_sha256=view["versions"][-1]["reply_sha256"])
-    rules = json.loads(settings.read_text())["permissions"]
+    approval = client.get("/api/campaigns/p")["events"][0]["data"]["approves"]
+    assert list(approval["settings"]) == ["a/t"]
+    rules = approval["settings"]["a/t"]["permissions"]
     real = work.resolve()
     assert set(rules["allow"]) == {
         "Read(./**)", "Write(./**)", "Edit(./**)", "Bash(/bin/py analysis.py)",
@@ -293,9 +298,6 @@ def test_approval_writes_only_what_the_plan_lists(lab, client):
         f"Read(/{real}/rows.csv)", f"Read(/{real}/data/**)"}
     assert set(rules["deny"]) == {
         "Write(./.claude/**)", "Edit(./.claude/**)", "WebSearch", "Agent"}
-    approval = client.get("/api/campaigns/p")["events"][0]["data"]["approves"]
-    digest = "sha256:" + hashlib.sha256(settings.read_bytes()).hexdigest()
-    assert approval["granted"] == {"a/t": digest}
 
 
 def test_unstated_permissions_allow_only_the_task_folder(lab, client):
@@ -304,7 +306,8 @@ def test_unstated_permissions_allow_only_the_task_folder(lab, client):
     name = propose(lab, client, "propose p", "claude")
     version = settled(client, name)["proposal"]["versions"][-1]
     client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
-    rules = json.loads((lab.root / "p/direct/report/.claude/settings.local.json").read_text())
+    approval = client.get("/api/campaigns/p")["events"][0]["data"]["approves"]
+    rules = approval["settings"]["direct/report"]
     assert rules["permissions"]["allow"] == ["Read(./**)", "Write(./**)", "Edit(./**)"]
     assert "WebFetch" in rules["permissions"]["deny"]
     assert rules["permissions"]["defaultMode"] == "default"  # Ask, so that Kestrel can deny.
@@ -333,6 +336,96 @@ def test_a_plan_chooses_among_the_models_that_the_agent_offers(lab, client):
     assert view["tasks"][0]["model"] == "small" and lab.lines("set") == ["set m small"]
 
 
+def approved(lab, client, *features):
+    """Approve a plan of one task, p/a/t, that says hi."""
+    (lab.root / "work").mkdir(exist_ok=True)
+    lab.root = lab.root / "work"
+    name = propose(lab, client, plan_with(), "claude", "models", *features)
+    version = settled(client, name)["proposal"]["versions"][-1]
+    client.act("approve", campaign=name, by="R", reply_sha256=version["reply_sha256"])
+
+
+def test_claude_code_plans_without_tools_that_act(lab, client):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, "say Which assay?", "claude", "models", "resume")
+    settled(client, name)
+    client.act("revise", campaign=name, message="say more")
+    settled(client, name, 2)
+    given = [json.loads(line.partition(" ")[2]) for line in lab.lines("options")]
+    assert [g["options"]["tools"] for g in given] == [["Read", "Glob", "Grep"]] * 2
+    assert all(g["options"]["strictMcpConfig"] for g in given)  # Nor may connected services act.
+    assert lab.lines("set") == ["set p default"] * 2
+    sessions = [e["data"] for e in lab.store.events(name) if e["kind"] == "session"]
+    assert [s["permission_mode"] for s in sessions] == ["default"] * 2
+    assert list(lab.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("feature", ["no-default", "keeps-mode"])
+def test_planning_costs_nothing_if_claude_code_would_not_ask(lab, client, feature):
+    (lab.root / "work").mkdir()
+    lab.root = lab.root / "work"
+    name = propose(lab, client, "write a.txt x", "claude", "models", feature)
+    attempt = settled(client, name)["tasks"][0]["attempts"][0]
+    assert attempt["state"] == "failed" and "ask before it acts" in attempt["explanation"]
+    assert lab.lines("prompt") == [] and list(lab.root.iterdir()) == []
+
+
+def test_an_approved_task_starts_only_in_a_mode_that_asks(lab, client):
+    approved(lab, client)
+    before = len(lab.lines("set"))
+    assert asyncio.run(run_task(lab.store, "p/a/t", acp_agent))[1] == "succeeded"
+    assert lab.lines("set")[before:] == ["set p default"]
+    # Only planning loses the tools that act.
+    assert "tools" not in json.loads(lab.lines("options")[-1].partition(" ")[2])["options"]
+
+
+def test_an_approved_task_does_not_start_if_claude_code_keeps_its_mode(lab, client):
+    approved(lab, client)
+    with lab.store.transaction() as db:  # The agent as it would be after its settings changed.
+        spec = json.loads(db.execute("SELECT agents FROM campaigns WHERE id = 'p'").fetchone()[0])
+        spec["agent"]["command"].append("keeps-mode")
+        db.execute("UPDATE campaigns SET agents = ? WHERE id = 'p'", (json.dumps(spec),))
+    before = len(lab.lines("prompt"))
+    _, state, reason = asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    assert state == "failed" and "ask before it acts" in reason
+    assert len(lab.lines("prompt")) == before
+
+
+def test_permissions_come_from_the_approval_and_not_from_the_folder(lab, client):
+    approved(lab, client, "resume")
+    folder = lab.root / "p/a/t"
+    assert list(folder.iterdir()) == []
+    allowed = client.get("/api/campaigns/p")["events"][0]["data"]["approves"]["settings"]["a/t"]
+    own = folder / ".claude/settings.local.json"
+    own.parent.mkdir()
+    own.write_text('{"permissions": {"allow": ["Bash"]}}')
+    with lab.store.transaction() as db:
+        db.execute("UPDATE tasks SET prompt = 'error no' WHERE id = 'p/a/t'")
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    asyncio.run(run_task(lab.store, "p/a/t", acp_agent, retry=True, resume=True))
+    given = [json.loads(line.partition(" ")[2]) for line in lab.lines("options")][-2:]
+    assert given == [{"options": {"settingSources": ["user"], "settings": allowed}}] * 2
+
+
+def test_a_campaign_approved_when_settings_were_files_still_starts_with_them(lab, client):
+    approved(lab, client)
+    own = lab.root / "p/a/t/.claude/settings.local.json"
+    own.parent.mkdir()
+    written = '{"permissions": {"allow": ["Read(./**)"]}}'
+    digest = "sha256:" + hashlib.sha256(written.encode()).hexdigest()
+    with lab.store.transaction() as db:
+        db.execute("UPDATE events SET data = ? WHERE campaign_id = 'p' AND kind = 'created'",
+                   (json.dumps({"approves": {"granted": {"a/t": digest}}}),))
+    own.write_text('{"permissions": {"allow": ["Bash"]}}')
+    with pytest.raises(Refused, match="changed after the plan was approved"):
+        asyncio.run(run_task(lab.store, "p/a/t", acp_agent))
+    own.write_text(written)
+    assert asyncio.run(run_task(lab.store, "p/a/t", acp_agent))[1] == "succeeded"
+    given = json.loads(lab.lines("options")[-1].partition(" ")[2])["options"]
+    assert given["settings"] == json.loads(written)
+
+
 @pytest.mark.parametrize("asked", [
     {"read": ["rows.csv"]}, {"read": ["/no/such/file"]}, {"read": ["/etc/*"]}, {"read": ["/"]},
     {"read": ["WORK"]}, {"read": ["STORE"]}, {"run": ["python *"]}, {"run": ["a && b"]},
@@ -349,28 +442,7 @@ def test_vague_or_private_permissions_cannot_be_approved(lab, client, asked):
     version = settled(client, name)["proposal"]["versions"][-1]
     assert "Task t asks to" in version["problem"]
     client.act("approve", 409, campaign=name, by="R", reply_sha256=version["reply_sha256"])
-    assert not list(lab.root.rglob("settings*.json"))
-
-
-def test_a_refused_approval_leaves_no_permissions(lab, client):
-    (lab.root / "work").mkdir()
-    lab.root = lab.root / "work"
-    first = propose(lab, client, "propose p", "claude")
-    version = settled(client, first)["proposal"]["versions"][-1]
-    approval = {"campaign": first, "by": "R", "reply_sha256": version["reply_sha256"]}
-    own = lab.root / "p/direct/fit/.claude/settings.local.json"
-    own.parent.mkdir(parents=True)
-    own.write_text("{}")
-    assert "already exists" in client.act("approve", 409, **approval)["error"]
-    assert own.read_text() == "{}" and len(list(lab.root.rglob("settings*.json"))) == 1
-    shared = own.rename(own.parent / "settings.json")  # It could allow more than was approved.
-    assert "could allow more" in client.act("approve", 409, **approval)["error"]
-    shared.unlink()
-    with lab.store.transaction() as db:  # The name is taken, so creating the campaign fails last.
-        db.execute("INSERT INTO campaigns (id, objective, limits, agents)"
-                   " VALUES ('p', '', '{}', '{}')")
-    assert "already exists" in client.act("approve", 409, **approval)["error"]
-    assert not list(lab.root.rglob("settings*.json"))
+    assert "p" not in lab.store.campaigns()
 
 
 def test_a_question_is_not_a_plan_and_a_rejection_is_kept(lab, client):

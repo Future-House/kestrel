@@ -18,11 +18,17 @@ from kestrel import __version__
 from kestrel.agent_session import AGENT_SESSION_ENV
 from kestrel.campaign.controller import Journal, Turn, TurnRejected
 from kestrel.campaign.plan import AgentSpec
+from kestrel.campaign.proposal import CLAUDE
 from kestrel.campaign.store import Refused
 
 START_SECONDS = 120.0
 EXIT_SECONDS = 5.0
 STREAM_LIMIT = 50 * 1024 * 1024
+# The mode in which Claude Code asks before it acts. Its plan mode can still run commands.
+CLAUDE_ASKS = "default"
+# A planning session has no tool that writes or runs anything, whatever the person's own Claude
+# Code settings allow. Without strictMcpConfig it could also use the services they connected.
+CLAUDE_PLANNING = {"tools": ["Read", "Glob", "Grep"], "strictMcpConfig": True}
 
 
 class _Client:
@@ -132,8 +138,10 @@ def _select(options, category: str):
     return None, []
 
 
-async def _configure(connection, session_id: str, options, model: str | None) -> dict[str, Any]:
-    """Choose the task's model, and report the models offered and how permissions are decided."""
+async def _configure(
+    connection, session_id: str, options, model: str | None, mode: str | None
+) -> dict[str, Any]:
+    """Choose the model and permission mode, and report the models offered and the mode in use."""
     option, choices = _select(options, "model")
     if model is not None:
         if option is None:
@@ -147,12 +155,21 @@ async def _configure(connection, session_id: str, options, model: str | None) ->
         option, choices = _select(options, "model")
         if option is None or option.current_value != model:
             raise Refused(f"The agent did not switch to the model {model}.")
-    mode, _ = _select(options, "mode")
+    # After the model, because an agent may change its mode to suit a model.
+    asks, modes = _select(options, "mode")
+    if mode is not None:
+        if mode in {choice.value for choice in modes}:
+            answer = await connection.set_config_option(
+                config_id=asks.id, session_id=session_id, value=mode)
+            asks, _ = _select(answer.config_options, "mode")
+        if asks is None or asks.current_value != mode:
+            raise Refused(f"The agent did not switch to the mode {mode}, in which it must ask "
+                          "before it acts.")
     return {
         "model": option.current_value if option else None,
         "models": [
             {"value": c.value, "name": c.name, "description": c.description} for c in choices],
-        "permission_mode": mode.current_value if mode else None,
+        "permission_mode": asks.current_value if asks else None,
     }
 
 
@@ -218,15 +235,29 @@ async def acp_agent(
                         f"The agent speaks ACP version {hello.protocol_version}; "
                         f"Kestrel supports version {PROTOCOL_VERSION}."
                     )
-                session_id, opened, options = await _open(connection, hello, attempt)
-                settings = await _configure(connection, session_id, options, attempt["model"])
+                info = hello.agent_info
+                claude = info is not None and CLAUDE in info.name
+                if attempt["settings"] and not claude:
+                    raise Refused("The approved permissions are for Claude Code, and this agent "
+                                  "does not say that it is Claude Code.")
+                limits = None
+                if attempt["settings"]:
+                    # Leave out the settings in the task's folder, which its commands can change.
+                    limits = {"settingSources": ["user"], "settings": attempt["settings"]}
+                elif attempt["planning"] and claude:
+                    limits = CLAUDE_PLANNING
+                session_id, opened, options = await _open(
+                    connection, hello, attempt,
+                    {"claudeCode": {"options": limits}} if limits else {})
+                settings = await _configure(
+                    connection, session_id, options, attempt["model"],
+                    CLAUDE_ASKS if limits else None)
         except RequestError as error:
             raise Refused(f"The agent refused to start a session: {error}") from error
         except TimeoutError as error:
             raise Refused(f"The agent did not start within {START_SECONDS:g} seconds.") from error
         except ConnectionError as error:
             raise Refused("The agent exited before it started a session.") from error
-        info = hello.agent_info
         yield _Session(connection, client, session_id, {
             "opened": opened, "can_resume": _resumes(hello) is not None,
             "protocol_version": hello.protocol_version, **settings,
@@ -250,16 +281,21 @@ def _resumes(hello) -> str | None:
     return "loaded" if offered and offered.load_session else None
 
 
-async def _open(connection, hello, attempt: dict[str, Any]) -> tuple[str, str, Any]:
+async def _open(
+    connection, hello, attempt: dict[str, Any], extra: dict[str, Any]
+) -> tuple[str, str, Any]:
+    """Open or continue a session. ``extra`` is sent as ACP's ``_meta``."""
     cwd, previous = attempt["workspace"], attempt["resume_session"]
     if previous is None:
-        opened = await connection.new_session(cwd=cwd, mcp_servers=[])
+        opened = await connection.new_session(cwd=cwd, mcp_servers=[], **extra)
         return opened.session_id, "new", opened.config_options
     how = _resumes(hello)
     if how == "resumed":
-        opened = await connection.resume_session(session_id=previous, cwd=cwd, mcp_servers=[])
+        opened = await connection.resume_session(
+            session_id=previous, cwd=cwd, mcp_servers=[], **extra)
     elif how == "loaded":
-        opened = await connection.load_session(session_id=previous, cwd=cwd, mcp_servers=[])
+        opened = await connection.load_session(
+            session_id=previous, cwd=cwd, mcp_servers=[], **extra)
     else:
         raise Refused("This agent cannot resume sessions. Retry without resuming.")
     return previous, how, opened.config_options

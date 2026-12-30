@@ -57,25 +57,26 @@ def log(line):
         stream.write(line + "\n")
 
 
-def options(model):
-    if "models" not in FEATURES:
+def options(model, mode="auto"):
+    if not FEATURES & {"models", "claude"}:
         return None
     pick = [SessionConfigSelectOption(value=v, name=n, description=d) for v, n, d in (
         ("default", "Default", "Large 2"), ("large", "Large 2", None),
         ("small", "Small 1", "Cheap"),
     )]
-    modes = [SessionConfigSelectOption(value="ask", name="Ask")]
-    return [
-        SessionConfigOptionSelect(id="m", name="Model", category="model", type="select",
-                                  current_value=model, options=pick),
-        SessionConfigOptionSelect(id="p", name="Mode", category="mode", type="select",
-                                  current_value="ask", options=modes)]
+    modes = [SessionConfigSelectOption(value=v, name=v) for v in ("default", "auto")
+             if v == "auto" or "no-default" not in FEATURES]
+    models = SessionConfigOptionSelect(id="m", name="Model", category="model", type="select",
+                                       current_value=model, options=pick)
+    return [*([models] if "models" in FEATURES else []), SessionConfigOptionSelect(
+        id="p", name="Mode", category="mode", type="select", current_value=mode, options=modes)]
 
 
 class Agent:
     def on_connect(self, conn):
         self.conn = conn
         self.cancelled = asyncio.Event()
+        self.model, self.mode = "default", "auto"
 
     async def initialize(self, protocol_version, **_):
         log("start " + os.environ.get("KESTREL_AGENT_SESSION", "unset"))
@@ -90,8 +91,9 @@ class Agent:
                 name="claude-agent-acp" if "claude" in FEATURES else "scripted", version="1.0"),
         )
 
-    async def new_session(self, cwd, **_):
+    async def new_session(self, cwd, **more):
         log(f"new {cwd}")
+        log("options " + json.dumps(more.get("claudeCode")))
         if "login" in FEATURES:
             raise RequestError.auth_required()
         return NewSessionResponse(
@@ -99,8 +101,11 @@ class Agent:
 
     async def set_config_option(self, config_id, session_id, value, **_):
         log(f"set {config_id} {value}")
-        kept = "default" if "stubborn" in FEATURES else value
-        return SetSessionConfigOptionResponse(config_options=options(kept))
+        if config_id == "m" and "stubborn" not in FEATURES:
+            self.model = value
+        elif config_id == "p" and "keeps-mode" not in FEATURES:
+            self.mode = value
+        return SetSessionConfigOptionResponse(config_options=options(self.model, self.mode))
 
     async def load_session(self, cwd, session_id, **_):
         log(f"load {session_id}")
@@ -110,8 +115,9 @@ class Agent:
         )
         return LoadSessionResponse(config_options=options("default"))
 
-    async def resume_session(self, cwd, session_id, **_):
+    async def resume_session(self, cwd, session_id, **more):
         log(f"resume {session_id}")
+        log("options " + json.dumps(more.get("claudeCode")))
         return ResumeSessionResponse(config_options=options("default"))
 
     async def cancel(self, session_id, **_):
