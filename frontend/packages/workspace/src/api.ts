@@ -14,11 +14,11 @@ export interface Requirement { id: string; obligation: string; applies_to: strin
 export interface Gate { blocks: boolean; project: { objective: string; protocol: { id: string; version: number; requirements: Requirement[] }; subjects: { id: string; kind: string; evidence: Record<string, string> }[] } }
 export interface Task {
   id: string; investigation: string; status: Status; prompt: string; agent: string; model: string | null; workspace: string;
-  outputs: string[]; needs: string[]; reserve_usd: number | null; gate: Gate | null; retryable: boolean; attempts: Attempt[];
+  outputs: string[]; /** The task succeeds without these. */ optional_outputs: string[]; needs: string[]; reserve_usd: number | null; gate: Gate | null; retryable: boolean; attempts: Attempt[];
 }
 /** A model as the agent itself lists it. */
 export interface Model { value: string; name: string; description: string | null }
-export interface ProposedTask { id: string; prompt: string; model: string | null; depends_on: string[]; outputs: string[]; check: string | null; permissions: { read: string[]; run: string[]; network: string[] } | null; reserve_usd: number }
+export interface ProposedTask { id: string; prompt: string; model: string | null; depends_on: string[]; outputs: string[]; optional_outputs: string[]; check: string | null; permissions: { read: string[]; run: string[]; network: string[] } | null; reserve_usd: number }
 export interface Plan { id: string; objective: string; rationale: string; questions: string[]; max_usd: number; max_parallel: number; investigations: { id: string; objective: string; tasks: ProposedTask[] }[] }
 /** `reply_sha256` names the answer that holds this plan, and an approval covers only that answer. */
 export interface Version { attempt: string; reply_sha256: string; plan: Plan | null; problem: string | null; /** What the agent uses when a task names no model. */ model: string | null; models: Model[]; /** What each task's commands can reach, if Kestrel can limit them. */ sandboxes: Record<string, Sandbox> | null }

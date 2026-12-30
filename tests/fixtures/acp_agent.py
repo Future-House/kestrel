@@ -47,7 +47,7 @@ def proposal(name, **changes):
         "investigations": [
             {"id": "direct", "objective": "It binds.", "tasks": [fit, {
                 "id": "report", "prompt": "write report.txt x", "depends_on": ["fit"],
-                "reserve_usd": 0.5}]},
+                "optional_outputs": ["figure.png"], "reserve_usd": 0.5}]},
             {"id": "artifact", "objective": "The signal is an artifact.", "tasks": [fit]}],
         **changes}, indent=1) + "\n```"
 

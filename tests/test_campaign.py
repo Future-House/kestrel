@@ -561,19 +561,22 @@ def test_upgrade_corrects_the_cost_of_resumed_sessions(lab):
     db = sqlite3.connect(lab.store.path)
     db.execute("UPDATE attempts SET cost_usd = 0.2 WHERE resumes IS NOT NULL")  # As version 3 did.
     db.execute("ALTER TABLE tasks DROP COLUMN model")
+    db.execute("ALTER TABLE tasks DROP COLUMN optional_outputs")
     db.execute("PRAGMA user_version = 3")
     db.commit()
     db.close()
     assert lab.store.open().snapshot("c")["charged_usd"] == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 5])
 def test_older_store_is_upgraded_with_its_history(lab, version):
     lab.create(draft("say hi"))
     lab.run()
     db = sqlite3.connect(lab.store.path)
-    db.execute("ALTER TABLE campaigns DROP COLUMN proposal")
-    db.execute("ALTER TABLE tasks DROP COLUMN model")
+    db.execute("ALTER TABLE tasks DROP COLUMN optional_outputs")
+    if version < 5:
+        db.execute("ALTER TABLE campaigns DROP COLUMN proposal")
+        db.execute("ALTER TABLE tasks DROP COLUMN model")
     if version == 1:
         db.executescript("""
             ALTER TABLE tasks DROP COLUMN gate;
@@ -583,7 +586,7 @@ def test_older_store_is_upgraded_with_its_history(lab, version):
     db.execute(f"PRAGMA user_version = {version}")
     db.close()
     lab.store.open()
-    assert lab.task()["status"] == "succeeded"
+    assert lab.task()["status"] == "succeeded" and lab.task()["optional_outputs"] == []
     assert [e["kind"] for e in lab.store.events("c")][-1] == "ended"
     lab.store.abandon("c/main", by="Reviewer", reason="x", reopen_when="y")
 
@@ -714,7 +717,83 @@ def test_old_outputs_are_set_aside_and_kept(lab):
     assert "33" in (Path(moved["folder"]) / "quote.json").read_text()
 
 
+def test_a_task_succeeds_without_an_optional_file_and_says_so(lab):
+    lab.create(draft("write report.md x", outputs=["report.md"],
+                     optional_outputs=["figure.png", "table.csv"]),
+               {"id": "next", "prompt": "say hi", "depends_on": ["draft"]})
+    _, state, said = lab.run()
+    assert (state, said) == (State.SUCCEEDED, "Missing: figure.png, table.csv.")
+    assert lab.task()["optional_outputs"] == ["figure.png", "table.csv"]
+    assert lab.run("c/main/next")[1:] == (State.SUCCEEDED, None)
+    shown = CliRunner().invoke(app, ["campaign", "status", "c", "--store", str(lab.store.root)])
+    assert f"{TASK}: succeeded. Missing: figure.png, table.csv." in shown.output
+
+
+def test_an_optional_file_that_was_made_is_archived_and_delivered(lab):
+    lab.create(draft("write report.md x\nwrite figure.png y", outputs=["report.md"],
+                     optional_outputs=["figure.png"]),
+               {"id": "next", "prompt": "say hi", "depends_on": ["draft"]})
+    assert lab.run()[1:] == (State.SUCCEEDED, None)
+    handoff = lab.task()["attempts"][0]["handoff"]
+    assert [item["name"] for item in handoff["outputs"]] == ["report.md", "figure.png"]
+    lab.run("c/main/next")
+    assert (lab.root / "next/figure.png").read_text() == "y"
+
+
+def test_an_optional_file_does_not_replace_a_required_one(lab):
+    lab.create(draft("write figure.png y", outputs=["report.md"], optional_outputs=["figure.png"]))
+    _, state, said = lab.run()
+    assert state == State.FAILED and "report.md is missing" in said
+
+
+def test_an_optional_file_outside_the_workspace_is_refused(lab):
+    lab.create(draft("say hi", optional_outputs=["figure.png"]))
+    (lab.root / "secret.txt").write_text("secret")
+    # A link made after the attempt starts, as an agent could make one.
+    lab.store.place_inputs = lambda attempt: (
+        (lab.root / "draft/figure.png").symlink_to(lab.root / "secret.txt"))
+    _, state, said = lab.run()
+    assert state == State.FAILED and "not a file inside" in said
+
+
+def test_an_old_optional_file_cannot_pass_for_a_new_one(lab):
+    lab.create(draft("write figure.png old", outputs=["report.md"],
+                     optional_outputs=["figure.png"]))
+    assert lab.run()[1] == State.FAILED
+    with pytest.raises(Refused, match=r"Outputs already exist.*figure\.png"):
+        lab.run(retry=True)
+    with lab.store.transaction() as db:
+        db.execute("UPDATE tasks SET prompt = 'write report.md x'")
+    assert lab.run(retry=True, set_aside=True)[1:] == (State.SUCCEEDED, "Missing: figure.png.")
+    moved = lab.events("starting")[1]["data"]["set_aside"]
+    assert (Path(moved["folder"]) / "figure.png").read_text() == "old"
+
+
+def test_a_check_cannot_rely_on_an_optional_file(lab):
+    path = quote_check(lab)
+    (lab.root / "checks/quote.json").write_text("{}")  # Must not stand in for the missing file.
+    optional = {"outputs": ["a.txt"], "optional_outputs": ["quote.json"]}
+    with pytest.raises(ValueError, match=r"quote\.json, which may be missing"):
+        lab.create(draft("x", check=path, **optional))
+    text = (lab.root / "checks/check.json").read_text()
+    (lab.root / "checks/check.json").write_text(text.replace("source.txt", "b.txt"))
+    with pytest.raises(ValueError, match=r"b\.txt, which may be missing"):
+        lab.create(draft("x", optional_outputs=["b.txt"]),
+                   {"id": "b", "prompt": "x", "depends_on": ["draft"],
+                    "outputs": ["quote.json"], "check": path})
+
+
 def test_plan_rejects_unsafe_or_ambiguous_work(lab):
+    with pytest.raises(ValueError, match="must be a relative path"):
+        lab.create(draft("x", optional_outputs=["../a"]))
+    with pytest.raises(ValueError, match="declares an output twice"):
+        lab.create(draft("x", outputs=["a"], optional_outputs=["a"]))
+    with pytest.raises(ValueError, match="would overwrite"):
+        lab.create(draft("x", optional_outputs=["a"]),
+                   {"id": "b", "prompt": "x", "depends_on": ["draft"], "outputs": ["a"]})
+    with pytest.raises(ValueError, match="would overwrite"):
+        lab.create(draft("x", outputs=["a"]),
+                   {"id": "b", "prompt": "x", "depends_on": ["draft"], "optional_outputs": ["a"]})
     with pytest.raises(ValueError, match="must be a relative path"):
         lab.create(draft("x", outputs=["../a"]))
     with pytest.raises(ValueError, match="declared earlier"):

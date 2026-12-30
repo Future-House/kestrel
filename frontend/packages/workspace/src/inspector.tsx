@@ -116,7 +116,7 @@ const OUTCOME: Record<string, [string, string]> = { passed: ["Passed", TONE.gree
 function Checks({ task, attempt }: { task: Task; attempt?: Attempt }) {
   const digest = attempt?.checked?.report_sha256 ?? null, [open, setOpen] = useState<string | null>(null);
   const report = useAnswer(digest, () => api.artifact(digest!)), gate = task.gate;
-  if (!gate) return <p className="text-muted-foreground text-sm">The plan declares no check for this task, so Kestrel only confirmed that its files exist.</p>;
+  if (!gate) return <p className="text-muted-foreground text-sm">The plan declares no check for this task, so Kestrel only confirmed that its required files exist.</p>;
   let findings: Finding[] = [], problem = report.error;
   if (report.value) try { findings = JSON.parse(report.value.text ?? "").findings; } catch { problem = "The check report is too large or cannot be read."; }
   const required = gate.project.protocol.requirements.flatMap((r) => gate.project.subjects.filter((s) => s.kind === r.applies_to).map((s) => ({ r, s })));
@@ -162,9 +162,9 @@ function Files({ task, attempt, shell }: { task: Task; attempt?: Attempt; shell:
   const inputs = Object.entries(given ?? {});
   return <>
     <Section title="Received">{inputs.length ? <ul className="flex flex-col gap-2">{inputs.map(([name, sha]) => { const source = from(name, sha); return row(name, sha, source ? <>From <Link onClick={() => shell.select(source.id)}>{short(source.id)}</Link>.</> : "Source not found."); })}</ul> : <p className="text-muted-foreground text-sm">{attempt ? "Nothing from other tasks." : "This task has not started."}</p>}</Section>
-    <Section title="Produced">{task.outputs.length ? <ul className="flex flex-col gap-2">{task.outputs.map((name) => {
+    <Section title="Produced">{task.outputs.length + task.optional_outputs.length ? <ul className="flex flex-col gap-2">{[...task.outputs, ...task.optional_outputs].map((name) => {
       const sha = attempt?.handoff?.outputs.find((o) => o.name === name)?.sha256;
-      return row(name, sha, !sha ? "Declared. This attempt archived no version of it." : !now ? "" : now[name] === null ? "Archived. It is no longer in the workspace." : now[name] === sha ? "Archived, and unchanged in the workspace." : "Archived. The workspace now holds a different version.");
+      return row(name, sha, !sha ? task.optional_outputs.includes(name) ? attempt?.handoff ? <span className={TONE.violet}>Missing. The plan allowed for this.</span> : "The plan says that this file may be missing." : "Declared. This attempt archived no version of it." : !now ? "" : now[name] === null ? "Archived. It is no longer in the workspace." : now[name] === sha ? "Archived, and unchanged in the workspace." : "Archived. The workspace now holds a different version.");
     })}</ul> : <p className="text-muted-foreground text-sm">The plan declares no output files.</p>}</Section>
   </>;
 }

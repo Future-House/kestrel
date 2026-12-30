@@ -212,6 +212,8 @@ try {
   await page.shows("acp_agent.py");
   await page.shows("python analysis.py");
   await page.shows("The agent did not say what this task reads, runs or contacts");
+  assert.match(await page.text(), /May be missing\s+figure\.png from direct\/report/, "the plan says which files may be missing");
+  await page.shows("A file that you asked for but do not see here is not part of the plan.");
   await page.shot("6-proposal");
   await page.click("report");
   await page.shows("write report.txt x");
@@ -229,7 +231,12 @@ try {
   assert.match(await drawn("report"), /Waiting for fit$/);
   await page.click("Run");
   await page.click("Start agents");
-  await until("the approved campaign", async () => (await drawn("report")).includes("Finished"));
+  await until("the approved campaign", async () => (await drawn("report")).includes("Finished, 1 file missing"));
+  await page.click("report");
+  await page.shows("Missing: figure.png.");
+  await page.click("Files");
+  await page.shows("Missing. The plan allowed for this.");
+  await page.shot("10-missing");
   await page.click("fit");
   await page.shows("Kestrel denied 1 permission request: Read /data/rows.csv.");
   await page.click("New campaign");

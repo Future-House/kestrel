@@ -76,6 +76,7 @@ UPDATE attempts SET cost_usd = max(coalesce(cost_usd, 0), session_usd)
 WHERE resumes IS NOT NULL AND session_usd IS NOT NULL;
 """,
     5: "ALTER TABLE tasks ADD COLUMN model TEXT;",
+    6: "ALTER TABLE tasks ADD COLUMN optional_outputs TEXT NOT NULL DEFAULT '[]';",
 }
 SCHEMA_VERSION = max(_UPGRADES)
 
@@ -83,7 +84,7 @@ SCHEMA_VERSION = max(_UPGRADES)
 class State(StrEnum):
     STARTING = "starting"  # Recorded; the prompt has not been sent.
     RUNNING = "running"  # The prompt was sent, or was about to be.
-    SUCCEEDED = "succeeded"  # The turn ended and every declared output was archived.
+    SUCCEEDED = "succeeded"  # The turn ended and every required output was archived.
     FAILED = "failed"
     CANCELLED = "cancelled"  # The agent confirmed the cancellation.
     UNKNOWN = "unknown"  # Work may have happened. A person must resolve it.
@@ -238,11 +239,11 @@ class Store:
                 )
         gates = {}
         for item in plan.investigations:
-            outputs = {task.id: set(task.outputs) for task in item.tasks}
+            tasks = {task.id: task for task in item.tasks}
             for task in item.tasks:
                 if task.check is not None:
-                    produced = outputs[task.id].union(*(outputs[n] for n in task.depends_on))
-                    gates[item.id, task.id] = load_gate(task, produced, self._archive)
+                    needs = [tasks[name] for name in task.depends_on]
+                    gates[item.id, task.id] = load_gate(task, needs, self._archive)
         with self.transaction() as db:
             if approves:
                 self._decide(db, approves["campaign"], "approved", by=approves["by"],
@@ -267,10 +268,11 @@ class Store:
                     gate = gates.get((item.id, task.id))
                     db.execute(
                         "INSERT INTO tasks (id, campaign_id, investigation_id, prompt, agent,"
-                        " workspace, outputs, reserve_usd, gate, model)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " workspace, outputs, optional_outputs, reserve_usd, gate, model)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (identity, plan.id, investigation, task.prompt, task.agent,
-                         task.workspace, json.dumps(task.outputs), task.reserve_usd,
+                         task.workspace, json.dumps(task.outputs),
+                         json.dumps(task.optional_outputs), task.reserve_usd,
                          gate.model_dump_json() if gate else None, task.model),
                     )
                     db.executemany(
@@ -405,7 +407,9 @@ class Store:
                     "id": task["id"], "investigation": task["investigation_id"],
                     "status": self._status(db, task), "prompt": task["prompt"],
                     "agent": task["agent"], "model": task["model"], "workspace": task["workspace"],
-                    "outputs": json.loads(task["outputs"]), "reserve_usd": task["reserve_usd"],
+                    "outputs": json.loads(task["outputs"]),
+                    "optional_outputs": json.loads(task["optional_outputs"]),
+                    "reserve_usd": task["reserve_usd"],
                     "gate": json.loads(task["gate"]) if task["gate"] else None,
                     "needs": [need["needs"] for need in db.execute(
                         "SELECT needs FROM dependencies WHERE task_id = ? ORDER BY needs",
@@ -564,7 +568,9 @@ class Store:
                     )
             settings = self._settings(db, task)
             outputs = json.loads(task["outputs"])
-            old = [n for n in outputs if os.path.lexists(workspace / n)] if not resume else []
+            old = [] if resume else [
+                name for name in (*outputs, *json.loads(task["optional_outputs"]))
+                if os.path.lexists(workspace / name)]
             if old and not (retry and set_aside):
                 raise Refused(
                     f"Outputs already exist in {workspace}: {', '.join(old)}. "
@@ -750,11 +756,16 @@ class Store:
             return bool(self._one(db, "attempts", attempt)["cancel_requested"])
 
     def explanation(self, attempt: str) -> str | None:
-        """Why the attempt ended as it did, and which required checks remain unsettled."""
+        """Why the attempt ended as it did, and the optional files and required checks it lacks."""
         with self.transaction() as db:
             row = self._one(db, "attempts", attempt)
+            optional = json.loads(self._one(db, "tasks", row["task_id"])["optional_outputs"])
         checked = json.loads(row["checked"] or "{}")
         parts = [row["reason"]] if row["reason"] else []
+        if row["handoff"]:
+            made = {o.name for o in HandoffManifest.model_validate_json(row["handoff"]).outputs}
+            if missing := [name for name in optional if name not in made]:
+                parts.append(f"Missing: {', '.join(missing)}.")
         if checked.get("status") == "incomplete":
             parts.append(f"Required checks not passed: {'; '.join(checked['unsettled'])}.")
         return " ".join(parts) or None
@@ -763,10 +774,10 @@ class Store:
         self, attempt_id: str, state: State, *, reason: str | None = None,
         reply: str | None = None, by: str | None = None,
     ) -> State:
-        """End an attempt. Success requires every declared output, archived by hash.
+        """End an attempt. Success requires every declared output that is not optional.
 
-        ``by`` names the person who resolves an unknown outcome. Files are archived before the
-        transaction, so a large output does not block other controllers.
+        ``by`` names the person who resolves an unknown outcome. Files are archived by hash before
+        the transaction, so a large output does not block other controllers.
         """
         expected = (State.UNKNOWN,) if by else ACTIVE
         with self.transaction() as db:
@@ -886,7 +897,9 @@ class Store:
     def _handoff(self, attempt: str, row: sqlite3.Row, inputs: dict[str, str]) -> HandoffManifest:
         workspace = Path(row["workspace"])
         outputs = []
-        for name in json.loads(row["outputs"]):
+        made = [name for name in json.loads(row["optional_outputs"])
+                if os.path.lexists(workspace / name)]
+        for name in (*json.loads(row["outputs"]), *made):
             self._file_hash(workspace, name)  # Rejects links that leave the workspace.
             outputs.append(HandoffOutput(name=name, sha256=self._archive(workspace / name)))
         return HandoffManifest(
